@@ -1278,6 +1278,9 @@
     }
   },
   "scripts": {
+    "test": "node tests/framework/run.cjs",
+    "test:list": "node tests/framework/run.cjs --list",
+    "test:framework": "node tests/framework/run.cjs --suite framework",
     "test:peer-collaboration": "npm run build && node --test tests/test-portal-transport.js tests/test-chat-portal.js tests/test-peer-collaboration.js tests/test-portal-resume.js tests/test-portal-permissions.js tests/test-portal-files.js tests/test-chat-context-contracts.js tests/test-chat-multi-recipient.js tests/test-chat-magic-link.js tests/test-chat-join-approval.js",
     "test:portal-lifecycle:run": "node --test --test-concurrency=2 tests/test-peer-collaboration.js && python -B tests/test-api-chat-control.py",
     "vscode:prepublish": "node scripts/vscode-prepublish.js",

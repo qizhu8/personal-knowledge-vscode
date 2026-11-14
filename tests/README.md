@@ -1,5 +1,64 @@
 # Tests
 
+## Standard entrypoint and lifecycle
+
+Use `npm test` for the bounded unit group (framework checks and core regressions).
+Build first with `npm run build` when a suite needs `dist/`; missing prerequisites
+are failures, not skipped or successful tests.
+
+```sh
+npm run test:list
+npm test -- --suite framework
+npm test -- --group integration
+npm test -- --suite test:chat-context
+npm test -- --file tests/test-version-order.js --timeout 60
+```
+
+The registry reuses existing npm wrappers and their prerequisites rather than
+rediscovering every file or executing fixtures/controllers as tests. Curated
+groups are `unit`, `integration`, `browser` and `e2e`; remaining wrappers are
+explicitly labelled `legacy` until reviewed. Suites run sequentially, with a
+deadline (override using `--timeout 1..3600` seconds). There is no implicit full
+release run. JavaScript keeps Node's built-in runner; selected Python files use
+`PKM_TEST_PYTHON`, `PYTHON`, or `python3`, with bytecode generation disabled.
+
+The normalized entrypoint currently requires Linux x86-64/AArch64, a non-admin
+user, Python 3.8+, kernel pidfd support, user/PID/mount/network namespaces, and
+unprivileged OverlayFS.
+Unavailable isolation fails explicitly; it never falls back to shared-machine
+execution. The existing UID-preserving private-host namespace implementation is
+shared with this framework.
+
+Each suite gets a private, repository-external scratch directory and a writable
+copy-on-write checkout. Source files and installed dependencies are read from
+the original checkout, not copied into full duplicate workspaces. Existing
+hardcoded `.migration-test-work/`, `tests/.fixture-*`, build and cache writes go
+into the disposable layer; host Git/file watchers see no generated fixture tree.
+Builds performed inside a suite do not update the host checkout's `dist/`.
+Temporary directories follow the per-run `TMPDIR`/`TMP`/`TEMP`. Shared development
+tool caches remain separate; do not use production data or credentials as fixtures.
+
+Private namespace processes, including detached fixture daemons, stop before
+cleanup. Success, assertion failure, timeout and cancellation all reclaim the
+owned scratch tree. Permission-denied fixture directories are unlocked only
+after test execution and process shutdown, not during assertions. Ownership
+changes or cleanup errors fail the run and identify the retained directory;
+no broad stale-directory sweep or unrelated process termination is performed.
+
+Passing runs retain no logs or scratch data. Failures overwrite one
+`last-failure.json` per checkout under `~/.cache/pkm-tests/`, with bounded output
+tails and a total size of at most 64 KiB. `PKM_TEST_REPORTS` may select another
+repository-external report directory. Full environment archives and successful
+test transcripts are not retained.
+
+Direct legacy commands below remain available for their documented specialized
+workflows, but only the normalized entrypoint provides this lifecycle. Isolated
+fixture results **do not qualify production takeover, real shared-host exclusion,
+native installed upgrades, live-provider behavior, or Windows acceptance**.
+Keep those gates separate and do not refresh historical provenance pins from
+these runs. The same framework can live at the `pkm-v5` root; its `legacy/`
+compatibility snapshot is not edited or treated as the active test framework.
+
 - Release theme matrix: after `npm run build`, run `node --test --test-concurrency=2 tests/test-chat-activity-browser.js tests/test-native-harness-browser.js tests/test-panel-instances-browser.js tests/test-native-harness.js`. The browser fixtures share four VS Code palettes from `ui-theme-fixtures.js`: dark, light, high-contrast and high-contrast-light. Checks include theme foreground pairing, native control color schemes, visible/unobstructed Send, settings containment, reachable Dashboard tabs and narrow Panel controls after explicitly collapsing its category sidebar. Set `PKM_RELEASE_UI_SCREENSHOT` to capture the Chat/Dashboard theme fixtures. These are deterministic rendering tests, not a full accessibility certification.
 
 - Model settings readability: `node --test tests/test-chat-activity-browser.js tests/test-persona-profile-browser.js tests/test-persona-profile-ui.js tests/test-ui-build-artifacts.js` after a full build verifies long Profile-button text containment, checkbox sizing, labels not intersecting inputs, horizontal bounds at 1280/390/280px, and unchanged History message dispatch. Set `PKM_SETTINGS_SCREENSHOT` to capture those settings fixtures.
