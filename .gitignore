@@ -10,3 +10,4 @@ coverage/
 .vscode/mcp.json
 /next-step/
 /retrieval-solutions/
+.migration-test-work/
