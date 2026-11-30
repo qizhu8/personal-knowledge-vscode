@@ -5,7 +5,12 @@ const manifest = require("../package.json");
 
 const root = path.join(__dirname, "..");
 const rehearsal = process.env.PKM_PACKAGE_NEXT_REHEARSAL === "1";
-const output = path.join(root, `personal-knowledge-${manifest.version}.vsix`);
+const outputIndex = process.argv.indexOf("--out");
+if (outputIndex !== -1 && (!process.argv[outputIndex + 1] || process.argv[outputIndex + 1].startsWith("--"))) {
+  throw new Error("--out requires an explicit VSIX path.");
+}
+const output = outputIndex === -1 ? path.join(root, `personal-knowledge-${manifest.version}.vsix`)
+  : path.resolve(process.argv[outputIndex + 1]);
 const npx = process.platform === "win32" ? "npx.cmd" : "npx";
 
 // --prebuilt: the caller already ran the build and tests, so vsce's prepublish hook can skip rebuilding.
@@ -19,7 +24,7 @@ function run(command, args) {
 
 if (rehearsal) {
   require("./package-next-rehearsal").packageRehearsal(
-    path.join(root, `pkm-next-rehearsal-${manifest.version}.vsix`), { env });
+    outputIndex === -1 ? path.join(root, `pkm-next-rehearsal-${manifest.version}.vsix`) : output, { env });
 } else {
   const core = path.resolve(root, "..");
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";

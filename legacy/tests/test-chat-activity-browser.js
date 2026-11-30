@@ -6,6 +6,149 @@ const { chromium } = require(process.env.PKM_PLAYWRIGHT_PATH || "playwright");
 const { themes, applyTheme } = require("./ui-theme-fixtures");
 
 const webview = path.join(process.env.PKM_ACTIVITY_EXTENSION_ROOT || path.join(__dirname, ".."), "dist", "webview");
+const chatWebview = process.env.PKM_ACTIVITY_WEBVIEW_ROOT || webview;
+
+for (const width of [1280, 320]) test(`Task overview observes execution changes, preserves focus and opens owning Chat without execution actions (${width}px)`, async t => {
+  const { page, errors } = await open(t, width);
+  const ids = await page.evaluate(() => {
+    const entries = [
+      { id:"finished", title:"Same title", status:"completed" },
+      { id:"failed", title:"Failed work", status:"failed" },
+      { id:"paused", title:"Paused work", status:"paused" },
+      { id:"unknown", title:"Unknown work", status:"unmapped" },
+      { id:"blocked", title:"Blocked work", status:"blocked" },
+      { id:"delegated", title:"Delegated work", status:"awaiting-result" },
+      { id:"running", title:"Same title", status:"running" },
+      { id:"approval", title:"<img src=x onerror=alert(1)>", status:"awaiting-input", approvalCount:1 },
+    ].map(entry => ({ approvalCount:0, decisionCount:0, ...entry }));
+    __state.taskOverview = { namespace:"fixture-workspace", entries };
+    __state.approvals = [{ id:"own-approval", title:"Original pending approval", detail:"PRIVATE APPROVAL DETAIL", scope:"This tool", once:true }];
+    __state.chat.messages = [{ id:"secret", role:"assistant", status:"complete", content:"PRIVATE CHAT CONTENT" }];
+    __state.library.chats.push(...entries.map(entry => ({ id:entry.id, title:entry.title, status:entry.status, groupId:"ungroup" })));
+    __state.chats = structuredClone(__state.library.chats);
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+    __posts.length = 0;
+    return __state.library.chats.map(chat => chat.id);
+  });
+  await page.locator("#prompt").fill("Unsent original draft");
+  await page.locator("#chat-actions-toggle").focus();
+  await page.getByRole("button", { name:"Task overview", exact:true }).click();
+  const dialog = page.getByRole("dialog", { name:"Task overview", exact:true });
+  assert(await dialog.isVisible());
+  assert.equal(await dialog.locator("img, script").count(), 0);
+  assert.doesNotMatch(await dialog.textContent(), /PRIVATE CHAT CONTENT|PRIVATE APPROVAL DETAIL/);
+  assert.match(await page.locator("#task-overview-counts").textContent(), /Awaiting approval: 1.*Running: 1.*Needs attention: 3.*Unknown: 1.*Completed: 1/);
+  assert.deepEqual(await page.locator("#task-overview-list button").evaluateAll(nodes => nodes.map(node => node.dataset.chatId)),
+    ["approval", "running", "failed", "paused", "blocked", "delegated", "unknown", "finished"]);
+  for (const [status, approvalCount, decisionCount, label] of [
+    ["awaiting-input", 1, 0, "Awaiting approval"],
+    ["awaiting-input", 0, 1, "Waiting for Input"],
+    ["running", 0, 0, "Running"],
+    ["completed", 0, 0, "Completed"],
+    ["running", 0, 0, "Running"],
+  ]) {
+    await dialog.locator('[data-chat-id="running"]').focus();
+    await page.evaluate(({ status, approvalCount, decisionCount }) => {
+      Object.assign(__state.taskOverview.entries.find(entry => entry.id === "running"), { status, approvalCount, decisionCount });
+      window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+    }, { status, approvalCount, decisionCount });
+    assert.match(await dialog.locator('[data-chat-id="running"] .task-overview-state').textContent(), new RegExp(label));
+    assert(await dialog.locator('[data-chat-id="running"]').evaluate(node => node === document.activeElement), "state changes and priority reordering preserve focused row");
+  }
+  const blocked = dialog.locator('[data-chat-id="blocked"]');
+  await blocked.focus();
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) })));
+  assert(await blocked.evaluate(node => node === document.activeElement), "snapshot refresh preserves row focus");
+  assert.deepEqual(await page.evaluate(() => __state.library.chats.map(chat => chat.id)), ids, "overview ordering never rewrites Chat records");
+  for (const theme of Object.keys(themes)) {
+    await applyTheme(page, theme);
+    assert(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  }
+  await page.evaluate(() => { document.documentElement.dir = "rtl"; });
+  assert(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement === document.getElementById("chat-actions-toggle"));
+  assert(await page.locator("#chat-actions-toggle").evaluate(node => node === document.activeElement));
+  assert.equal(await page.locator("#prompt").inputValue(), "Unsent original draft");
+  assert.match(await page.locator(".approval").textContent(), /Original pending approval/);
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => !["chatVisibility", "hostHealth"].includes(post.type))), [], "opening and closing is observational");
+  await page.locator("#open-task-overview").click();
+  await page.evaluate(() => {
+    const approval = __state.taskOverview.entries.find(entry => entry.id === "approval");
+    approval.approvalCount = 0; approval.status = "failed";
+    __state.taskOverview.entries = __state.taskOverview.entries.filter(entry => entry.id !== "finished");
+    window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+  });
+  assert.equal(await dialog.locator('[data-chat-id="finished"]').count(), 0, "removed or archived entries do not remain navigable");
+  assert.match(await page.locator("#task-overview-counts").textContent(), /Awaiting approval: 0.*Needs attention: 4.*Completed: 0/);
+  const target = dialog.locator('[data-chat-id="running"]');
+  await target.focus(); await page.keyboard.press("Enter");
+  const select = await page.evaluate(() => __posts.find(post => post.type === "select"));
+  assert.equal(select.id, "running");
+  assert(select.requestId);
+  assert.equal(await page.locator("#messages").textContent(), "", "navigation clears the prior Chat's private history");
+  await page.evaluate(requestId => {
+    const next = structuredClone(__state);
+    next.chat = { ...next.chat, id:"running", title:"Same title", messages:[] };
+    next.approvals = [];
+    next.navigationRequestId = requestId;
+    window.dispatchEvent(new MessageEvent("message", { data:next }));
+  }, select.requestId);
+  assert.equal(await page.locator("#chats").inputValue(), "running");
+  assert.equal(await page.locator("#prompt").inputValue(), "");
+  assert.equal(await page.locator(".approval").count(), 0);
+  assert.equal(await page.evaluate(id => __saved.drafts[id], chatId), "Unsent original draft");
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => !["select", "chatVisibility", "hostHealth"].includes(post.type))), []);
+  assert.deepEqual(errors, []);
+});
+
+test("Task overview reload, workspace switch, unknown state and localized empty library never reuse stale task rows", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.taskOverview = { namespace:"original", entries:[{ id:"old", title:"Old workspace title", status:"running" }] };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await page.locator("#chat-actions-toggle").focus();
+  await page.locator("#open-task-overview").click();
+  assert.equal(await page.locator("#task-overview-list button").count(), 1);
+  await page.locator('#task-overview-list [data-chat-id="old"]').focus();
+  await page.evaluate(() => {
+    __state.taskOverview = { namespace:"other-workspace", entries:[{ id:"new", title:"Current workspace", status:"future-state" }] };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await page.locator("#task-overview-namespace").textContent(), "other-workspace");
+  assert(await page.locator("#task-overview-close").evaluate(node => node === document.activeElement), "removing a focused row returns focus to the dialog close control");
+  assert.equal(await page.locator('[data-chat-id="old"]').count(), 0);
+  assert.match(await page.locator("#task-overview-list").textContent(), /Unknown/);
+  assert.doesNotMatch(await page.locator("#task-overview-list").textContent(), /Completed/);
+  await page.evaluate(localization => {
+    delete __state.taskOverview;
+    __state.localization = localization;
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  }, { locale:"zh-hans", english:JSON.parse(fs.readFileSync(path.join(__dirname, "../resources/locales/en.json"))).strings,
+    strings:JSON.parse(fs.readFileSync(path.join(__dirname, "../resources/locales/zh-hans.json"))).strings });
+  assert.match(await page.locator("#task-overview-empty").textContent(), /任务概览暂不可用/);
+  assert.equal(await page.locator("#task-overview-list button").count(), 0);
+  await page.keyboard.press("Escape");
+  const restored = await page.evaluate(() => ({ saved:__saved, state:__state }));
+  const reopened = await open(t, 320, restored);
+  await reopened.page.locator("#chat-actions-toggle").focus();
+  await reopened.page.locator("#open-task-overview").click();
+  assert.equal(await reopened.page.locator("#task-overview-list button").count(), 0, "reload cannot restore stale execution status from webview state");
+  await reopened.page.keyboard.press("Escape");
+  await reopened.page.evaluate(() => {
+    __state = structuredClone(__state);
+    __state.chat = null; __state.library.chats = []; __state.chats = [];
+    __state.taskOverview = { namespace:"empty-workspace", entries:[] };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await reopened.page.locator("#list-task-overview").click();
+  assert.match(await reopened.page.locator("#task-overview-empty").textContent(), /此工作区没有聊天/);
+  assert.equal(await reopened.page.locator("#task-overview-namespace").textContent(), "empty-workspace");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(reopened.errors, []);
+});
 test("Chat group menus copy paths without selecting a Chat or collapsing the group", async t => {
   const {page, errors} = await open(t, 390);
   const id = "chat_group_" + "a".repeat(32);
@@ -25,6 +168,39 @@ test("Chat group menus copy paths without selecting a Chat or collapsing the gro
     await group.locator(":scope > summary").click({button:"right"});
     assert(await page.getByRole("menuitem", {name:"Copy Path", exact:true}).isVisible());
     await page.keyboard.press("Escape");
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("credit policy shows zero as Unlimited and saves zero while preserving positive Settings opt-in", async t => {
+  const { page, errors } = await open(t, 390);
+  await page.evaluate(() => {
+    __state.settings.activityCreditLimitDefault = 0;
+    __state.settings.activityCreditLimit = 0;
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+  });
+  assert.equal(await page.locator("#credit-limit-summary").textContent(), "Unlimited credits");
+  await page.locator("#options").click();
+  await page.locator("#credit-limit-open").click();
+  assert.equal(await page.locator("#credit-limit-mode").inputValue(), "default");
+  assert.equal(await page.locator("#credit-limit-default").textContent(), "Global default: Unlimited credits");
+  await page.selectOption("#credit-limit-mode", "unlimited");
+  await page.locator("#credit-limit-apply").click();
+  const saved = await page.evaluate(() => __posts.find(post => post.type === "activityCredits"));
+  assert.equal(saved.params.limit, 0);
+  assert.deepEqual(saved.params.chatIds, [chatId]);
+  await page.evaluate(saved => window.dispatchEvent(new MessageEvent("message", {
+    data: { type: "activityCreditsSaved", requestId: saved.requestId, saved: saved.params.chatIds },
+  })), saved);
+  for (const limit of [0, -1, undefined]) {
+    await page.evaluate(limit => {
+      __state.chat.activityCreditLimit = limit;
+      __state.settings.activityCreditLimitDefault = 25;
+      __state.settings.activityCreditLimit = limit ?? 25;
+      window.dispatchEvent(new MessageEvent("message", { data: __state }));
+    }, limit);
+    assert.equal(await page.locator("#credit-limit-summary").textContent(),
+      limit === undefined ? "Credit limit · 25 credits" : "Unlimited credits");
   }
   assert.deepEqual(errors, []);
 });
@@ -675,6 +851,65 @@ test("Activity waits with the input wizard and resumes its working wizard withou
   assert.deepEqual(errors, []);
 });
 
+test("Activity distinguishes pending approval, tool execution and terminal failure without automatic retry", async t => {
+  const { page, errors } = await open(t, 390, undefined, true);
+  await page.evaluate(() => {
+    const now = Date.now();
+    __state.busy = true;
+    __state.chat.progress = { attemptId:"diagnostic-attempt", startedAt:now, model:"fixture", status:"running",
+      steps:[{ label:"Approve web search", status:"waiting", at:now }] };
+    __state.approvals = [{ id:"approval", title:"Allow web search?", scope:"web", detail:"Provider confirmation", once:true }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const live = page.locator('.activity[data-attempt="diagnostic-attempt"]').first();
+  assert.match(await live.locator(".activity-diagnostic").innerText(), /Awaiting permission.*Allow web search/);
+  const executionRequests = () => page.evaluate(() => __posts.filter(post => ["send", "retry", "stop", "task", "approve"].includes(post.type)));
+  const before = await executionRequests();
+  await page.clock.fastForward(120_000);
+  assert.match(await live.locator(".activity-stage-age").innerText(), /2:00/);
+  assert.deepEqual(await executionRequests(), before, "Elapsed waiting must not submit, approve, stop or retry work.");
+  await page.evaluate(() => {
+    __state.approvals = [];
+    __state.chat.progress.steps.push({ label:"Executing web search", kind:"tool", toolCallId:"web-call", status:"running", at:Date.now() });
+    __state.chat.messages = [{ id:"diagnostic-message", role:"assistant", status:"streaming", content:"",
+      toolCalls:[{ id:"web-call", name:"web_search", status:"running", arguments:"{}" }], progress:__state.chat.progress }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.match(await live.locator(".activity-diagnostic").innerText(), /Tool running.*no automatic retry/);
+  await page.evaluate(() => {
+    __state.busy = false;
+    __state.chat.progress.status = "failed";
+    __state.chat.progress.finishedAt = Date.now();
+    __state.chat.messages[0].status = "failed";
+    __state.chat.messages[0].error = "Provider returned HTTP 429; request was not retried.";
+    __state.chat.messages[0].progress = structuredClone(__state.chat.progress);
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const ended = page.locator('[data-message-id="diagnostic-message"] .activity');
+  assert.match(await ended.locator(":scope > summary").innerText(), /Failed.*HTTP 429/);
+  await ended.locator(":scope > summary").click();
+  assert.match(await ended.locator(".activity-diagnostic").innerText(), /Effects are not undone/);
+  assert.equal(await ended.locator(".activity-stage-age").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a historical running record is unconfirmed, not reported as completed or a diagnosed stall", async t => {
+  const { page, errors } = await open(t);
+  await page.evaluate(() => {
+    const progress = { attemptId:"historical-running", startedAt:Date.now() - 60_000, model:"fixture", status:"running",
+      steps:[{ label:"Executing remote tool", status:"running", at:Date.now() - 60_000 }] };
+    __state.busy = false;
+    __state.chat.messages = [{ id:"historical-message", role:"assistant", status:"failed", content:"", progress }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const activity = page.locator('[data-message-id="historical-message"] .activity');
+  assert.match(await activity.locator(":scope > summary").innerText(), /Execution status unconfirmed/);
+  await activity.locator(":scope > summary").click();
+  assert.match(await activity.locator(".activity-diagnostic").innerText(), /Execution status unconfirmed.*No active execution is reported/);
+  assert.equal(await activity.locator(".activity-stage-age").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
 test("running activity is expanded and collapses once the run finishes", async t => {
   const { page, errors } = await open(t, 360);
   await page.evaluate(() => {
@@ -997,7 +1232,7 @@ async function open(t, width = 1280, restored, fakeClock = false) {
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  const html = fs.readFileSync(path.join(webview, "api-chat.html"), "utf8")
+  const html = fs.readFileSync(path.join(chatWebview, "api-chat.html"), "utf8")
     .replace(/<meta http-equiv[^>]*>/, "").replace(/<link[^>]*>/g, "").replace(/<script[^>]*><\/script>/g, "");
   await page.route("http://localhost/pkm-chat-fixture", route => route.fulfill({ contentType:"text/html", body:html }));
   await page.goto("http://localhost/pkm-chat-fixture");
@@ -1011,18 +1246,19 @@ async function open(t, width = 1280, restored, fakeClock = false) {
       chats:[{ id, title:"Activity fixture", groupId:"ungroup", status:"idle" }],
       library:{ groups:[], chats:[{ id, title:"Activity fixture", groupId:"ungroup", status:"idle" }] } };
   }, { id:chatId, restored });
-  await page.addStyleTag({ path:path.join(webview, "api-chat.css") });
+  await page.addStyleTag({ path:path.join(chatWebview, "api-chat.css") });
   await page.route("**/codicon.ttf*", route => route.fulfill({
     body:fs.readFileSync(path.join(webview, "codicon.ttf")), contentType:"font/ttf",
   }));
   await page.addStyleTag({ path:path.join(webview, "codicon.css") });
+  await page.addScriptTag({ path:path.join(webview, "host-health.js") });
   await page.addScriptTag({ path:path.join(webview, "marked.umd.js") });
   await page.addScriptTag({ path:path.join(webview, "purify.min.js") });
-  await page.addScriptTag({ path:path.join(webview, "api-chat-library.js") });
+  await page.addScriptTag({ path:path.join(chatWebview, "api-chat-library.js") });
   await page.addScriptTag({ path:path.join(webview, "agent-harness.js") });
   await page.addScriptTag({ path:path.join(webview, "chat-visualization.js") });
   await page.addScriptTag({ path:path.join(webview, "chat-retrieval-flow.js") });
-  await page.addScriptTag({ path:path.join(webview, "api-chat.js") });
+  await page.addScriptTag({ path:path.join(chatWebview, "api-chat.js") });
   assert(await page.evaluate(() => window.__posts.some(item => item.type === "ready")), "Chat renderer initialized");
   await page.evaluate(() => {
     window.dispatchEvent(new MessageEvent("message", { data:window.__state }));
@@ -1031,6 +1267,8 @@ async function open(t, width = 1280, restored, fakeClock = false) {
   await page.waitForTimeout(30);
   await page.evaluate(() => document.fonts.ready);
   assert.deepEqual(errors, []);
+  assert.equal(await page.evaluate(() => globalThis.PkmHostHealth?.unavailable), false,
+    "The production startup component must accept the delivered Chat state in both built and source fixtures");
   await page.locator("#prompt").waitFor({ state:"visible" });
   return { page, errors };
 }
@@ -1553,8 +1791,9 @@ test("Portal connectivity stays independent of local wizard states and only live
       __state.chat[key] = __state.chats[0][key] = "fixture";
       window.dispatchEvent(new MessageEvent("message", {data:__state}));
     }, key);
-    assert.equal(await page.locator("#chat-status > .chat-status-indicator").getAttribute("data-chat-role"), role);
-    assert.equal(await page.locator(".chat-list-open .chat-status-indicator").getAttribute("data-chat-role"), role);
+    assert.equal(await page.locator("#chat-status > .chat-status-indicator").getAttribute("data-clothing-role"), role);
+    assert.equal(await page.locator(".chat-list-open .chat-status-indicator").getAttribute("data-clothing-role"), role);
+    assert.equal(await page.locator("#chat-status > .chat-status-indicator").getAttribute("data-chat-role"), "controlled");
     await page.evaluate(key => { delete __state.chat[key]; delete __state.chats[0][key]; }, key);
   }
   await page.evaluate(() => {
@@ -2104,10 +2343,12 @@ test("old cancelled responses show an understandable stopped notice, not an erro
   const indicator = await page.evaluate(() => {
     const node = window.PkmChatStatusIndicator("stopped"); document.body.append(node);
     return { label:node.getAttribute("aria-label"), fill:getComputedStyle(node, "::before").backgroundImage,
-      resting:node.classList.contains("wizard-on-break"), light:getComputedStyle(node, "::before").backgroundColor };
+      held:node.classList.contains("wizard-held"), cauldron:!!node.querySelector(".wizard-cauldron"),
+      light:getComputedStyle(node, "::before").backgroundColor };
   });
   assert.equal(indicator.label, "Stopped"); assert.equal(indicator.fill, "none");
-  assert.equal(indicator.resting, true); assert.equal(indicator.light, "rgb(157, 163, 168)");
+  assert.equal(indicator.held, true); assert.equal(indicator.cauldron, true);
+  assert.equal(indicator.light, "rgb(239, 108, 108)");
   await page.evaluate(localization => {
     window.__state.localization = localization;
     window.__state.chat.messages[0].error = "Response stopped. Earlier tool actions were not undone. Review their results before retrying.";

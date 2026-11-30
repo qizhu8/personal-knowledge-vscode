@@ -6,7 +6,7 @@ const coreTools = new Set(["ask_user", "read_file", "find_files", "search_text",
   "run_process", "process_get", "process_output", "process_cancel", "session_info", "report_work", "record_harness",
   "get_plan", "submit_plan", "finish_debug"]);
 const nativeReads = new Set(["diagnostic_logs", "find_actions", "note_todo_read", "pkm_search", "pkm_read", "list_chats",
-  "read_chat_result", "find_vscode_tools", "memory_read"]);
+  "read_chat_result", "find_vscode_tools", "find_web_research_tools", "memory_read", "list_worker_models"]);
 
 export function nativeToolCapabilities(leaves: ApiChatTool[], definitions: readonly Capability[]): Capability[] {
   return leaves.filter(tool => !coreTools.has(tool.name) && !definitions.some(item => item.transportName === tool.name)).map(tool => {

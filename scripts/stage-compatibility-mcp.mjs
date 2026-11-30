@@ -8,6 +8,7 @@ import { build } from "esbuild";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const backendVersion = JSON.parse(await readFile(join(root, "package.json"), "utf8")).version;
 async function write(path, value) {
   const bytes = Buffer.from(JSON.stringify(value) + "\n");
   const fd = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -63,7 +64,7 @@ export async function stageCompatibilityMcp(input) {
     await write(join(destination, "active-generation.json"), { schema: "pkm.mcp.lifecycle/v1", generation });
     const targetPath = join(destination, "target.json");
     const target = { schema: "pkm.mcp-runtime-target/v1", knowledgeRoot, command: node, entry: entryPin,
-      args: [configPath, configSha256], cwd: destination, expectedVersion: "0.1.0", runtimeBuild };
+      args: [configPath, configSha256], cwd: destination, expectedVersion: backendVersion, runtimeBuild };
     const targetSha256 = await write(targetPath, target);
     const directory = await open(destination, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { await directory.sync(); } finally { await directory.close(); }

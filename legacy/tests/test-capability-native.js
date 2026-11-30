@@ -20,6 +20,29 @@ try {
   ({ captureExecutionContext } = require("../dist/chat/execution-context"));
 } finally { Module._load = load; }
 
+test("active approval may change permission policy but cannot retarget an owned request to another host", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-active-permission-host-"));
+  const provider = new ApiChatView({ secrets: { get: async () => "fixture" },
+    globalStorageUri: { fsPath: path.join(directory, "private") } }, async () => []);
+  t.after(() => { provider.dispose(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const chat = fixtures.conversation({ permissionMode: "ask" });
+  let hostId = provider.executionHostId, trusted = true;
+  provider.captureExecution = target => captureExecutionContext(hostId, [], directory, trusted, target.permissionMode);
+  const original = provider.captureExecution(chat);
+  chat.progress = { status: "running", executionContext: original };
+  provider.running.set(chat.id, new AbortController());
+  chat.permissionMode = "allow-all";
+  assert.doesNotThrow(() => provider.assertExecution(chat, original));
+  hostId = randomUUID();
+  assert.equal(provider.captureExecution(chat).contextId, original.contextId, "Environment identity remains stable across hosts.");
+  assert.throws(() => provider.assertExecution(chat, original), /execution context changed.*hostId/);
+  hostId = provider.executionHostId; trusted = false;
+  assert.throws(() => provider.assertExecution(chat, original), /execution context changed.*trusted/);
+  trusted = true;
+  provider.running.delete(chat.id);
+  assert.throws(() => provider.assertExecution(chat, original), /execution context changed.*permissionMode/);
+});
+
 test("activity admission: final at-limit output settles; pending work waits for explicit credit choice", { timeout:15000 }, async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-credit-admission-"));
   require("../dist/knowledge/filestore").setStorePath(directory);
@@ -32,13 +55,21 @@ test("activity admission: final at-limit output settles; pending work waits for 
   provider.captureExecution = target => captureExecutionContext(provider.executionHostId, [], directory, true, target.permissionMode);
   const errors = []; provider.notify = error => errors.push(String(error));
   const profile = { id:"fixture", label:"Fixture", model:"fixture", status:"active", contextWindow:64000, maxOutputTokens:4096, includeUsage:false };
+  let creditLimit = 1;
+  const originalInput = host.window.showInputBox;
+  host.window.showInputBox = async options => {
+    assert.equal(options.validateInput("0"), undefined);
+    return "0";
+  };
   provider.settings = () => ({ provider:"openai-compatible", endpoint:"https://example.test/v1", selectedProfile:profile, profiles:[profile],
     model:"fixture", contextWindow:64000, maxOutputTokens:4096, timeoutMs:10000, maxToolRounds:10,
-    loopReviewAfterMs:60000, activityReviewMs:1200000, activityCreditLimit:1 });
+    loopReviewAfterMs:60000, activityReviewMs:1200000, activityCreditLimit:creditLimit });
   t.after(() => { client.streamApiChat = originalStream; host.window.showWarningMessage = originalWarning;
-    capabilityProfile = previousCapabilityProfile;
+    capabilityProfile = previousCapabilityProfile; host.window.showInputBox = originalInput;
     provider.dispose(); fs.rmSync(directory, { recursive:true, force:true }); });
-  for (const mode of ["final", "tool", "inference", "cancel"]) {
+  for (const [limit, mode] of [[1, "final"], [1, "tool"], [1, "inference"], [1, "cancel"], [1, "disable"],
+    [0, "tool"], [0, "inference"], [-1, "tool"], [-1, "inference"]]) {
+    creditLimit = limit;
     const chat = fixtures.conversation({ includeHistory:false, permissionMode:"allow-all", builtinTools:["session_info"], vscodeTools:[] });
     provider.store.save(chat); provider.chat = chat; provider.chats.set(chat.id, chat);
     let choose, prompts = 0, admissions = 0, signalPrompt;
@@ -59,17 +90,18 @@ test("activity admission: final at-limit output settles; pending work waits for 
     capabilityProfile = "legacy";
     const sending = provider.send("Check activity admission.", chat);
     const result = await Promise.race([promptRequested.then(() => "prompted"), sending.then(() => "settled", () => "settled")]);
-    if (mode === "final") {
+    if (mode === "final" || limit <= 0) {
       if (result === "prompted") { choose?.("Cancel activity"); await sending.catch(() => undefined); }
       assert.equal(result, "settled", "Completed output must settle with the credit UI unanswered");
       assert.equal(prompts, 0, "No extra-credit decision for nonexistent next work");
+      assert.equal(admissions, mode === "final" ? 0 : 1, "Unlimited credit settings admit pending work without a prompt.");
       const completed = provider.store.load(chat.id, false).messages.at(-1);
       assert.equal(completed.status, "complete");
       assert.equal(completed.content, "Fixture answer.");
     } else {
       assert.equal(result, "prompted", "At-limit work must wait for an explicit choice");
       assert.equal(admissions, 0); assert.equal(prompts, 1);
-      choose(mode === "cancel" ? "Cancel activity" : "Continue (+50 credits)");
+      choose(mode === "cancel" ? "Cancel activity" : mode === "disable" ? "Set new total limit" : "Continue (+50 credits)");
       await sending;
       assert.equal(admissions, mode === "cancel" ? 0 : 1);
       assert.equal(provider.store.load(chat.id, false).messages.at(-1).status, mode === "cancel" ? "cancelled" : "complete");
@@ -591,7 +623,7 @@ async function withHostSummaryBudgetFixture(stream, run) {
 
 test("convergence stop diagnostics survive the actual Host callback and preserve the first-recovery boundary", async () => {
   const genericGoalFailure = "The user objective remains open; the response or tool budget ended without verified acceptance or a concrete blocker.";
-  for (const kind of ["first-recovery", "terminal", "generic", "debug-terminal"]) {
+  for (const kind of ["first-recovery", "terminal", "generic", "debug-terminal", "legacy-debug-terminal"]) {
     let decisions = [];
     await withHostSummaryBudgetFixture(async (request, onText) => {
       await request.beforeRound(request.messages, 1024);
@@ -599,20 +631,27 @@ test("convergence stop diagnostics survive the actual Host callback and preserve
       request.onTool({ id:"convergence-evidence", name:"read_file", arguments:'{"path":"fixture"}', status:"complete", result:"RETAINED_CONVERGENCE_EVIDENCE" });
       if (kind !== "generic") {
         decisions.push(await request.onToolLoopNotice({ reason:"repeated-failure", rounds:13, repeats:2 }, request.signal));
-        if (["terminal", "debug-terminal"].includes(kind))
+        if (["terminal", "debug-terminal", "legacy-debug-terminal"].includes(kind))
           decisions.push(await request.onToolLoopNotice({ reason:"no-progress", rounds:16, repeats:3 }, request.signal));
       }
     }, async ({ provider, chat }) => {
-      const input = kind === "debug-terminal" ? "Please debug this issue." : "Start a new task: Verify terminal convergence diagnostics.";
+      if (kind === "legacy-debug-terminal") {
+        chat.includeHistory = true;
+        chat.debugRequest = { inputId: randomUUID(), goal: "Existing investigation", status: "investigating" };
+        provider.store.save(chat);
+      }
+      const input = kind === "debug-terminal" ? "Please debug this issue."
+        : kind === "legacy-debug-terminal" ? "Continue the existing investigation."
+        : "Start a new task: Verify terminal convergence diagnostics.";
       await provider.send(input, chat);
       const saved = provider.store.load(chat.id, false), reply = saved.messages.at(-1);
       assert.equal(reply.status, "failed");
       assert.equal(reply.content, "Partial diagnostic output.");
       assert.equal(reply.toolCalls.find(call => call.id === "convergence-evidence")?.result, "RETAINED_CONVERGENCE_EVIDENCE");
-      if (kind === "terminal" || kind === "debug-terminal") {
+      if (kind === "terminal" || kind === "debug-terminal" || kind === "legacy-debug-terminal") {
         assert.deepEqual(decisions, ["continue", "summarize"]);
-        assert.equal(saved.workGoal?.status, kind === "terminal" ? "interrupted" : undefined);
-        assert.equal(saved.debugRequest?.status, kind === "debug-terminal" ? "investigating" : undefined);
+        assert.equal(saved.workGoal?.status, kind === "legacy-debug-terminal" ? undefined : "interrupted");
+        assert.equal(saved.debugRequest?.status, kind === "terminal" ? undefined : "investigating");
         assert.match(reply.error, /Inference convergence stop: no-progress; round 16, repeats 3\./);
         assert.match(reply.error, /Completed tool results and partial output are retained/);
         assert.match(reply.error, kind === "terminal" ? /objective remains unresolved/ : /debug request remains unresolved/);

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { assertApplicationEnabled } from "../runtime/application-policy";
 import * as fs from "fs";
 import * as path from "path";
 import { execFile } from "child_process";
@@ -429,6 +430,7 @@ function initializeAutomaticActionPreparation(context: vscode.ExtensionContext):
 }
 
 export function openActionWorkbenchTab(context: vscode.ExtensionContext, runId?: string, actionId?: string, library = false): void {
+  assertApplicationEnabled("automation");
   checkActionAccess();
   if (runId && !/^action_run_[0-9a-f]{32}$/.test(runId)) throw new Error("Invalid Action Run.");
   if (actionId && !/^[a-z][a-z0-9_.-]{2,100}$/.test(actionId)) throw new Error("Invalid Action identity.");
@@ -441,6 +443,7 @@ export function openActionWorkbenchTab(context: vscode.ExtensionContext, runId?:
 }
 
 export function openActionLibrary(context: vscode.ExtensionContext): void {
+  assertApplicationEnabled("automation");
   checkActionAccess();
   void vscode.commands.executeCommand("personalKnowledge.openEmbeddedActionLibrary");
 }
@@ -873,6 +876,7 @@ async function workbenchRequest(context: vscode.ExtensionContext, method: string
 }
 
 export async function openActionWorkbenchInBrowser(context: vscode.ExtensionContext, draft?: unknown): Promise<void> {
+  assertApplicationEnabled("automation");
   await workbenchRequest(context, "access", {});
   const store = getStorePath();
   if (!store) throw new Error("Configure a Knowledge Root before opening the Workbench.");
@@ -901,6 +905,7 @@ export async function openActionWorkbenchInBrowser(context: vscode.ExtensionCont
 }
 /** Legacy commands focus the main panel; the standalone renderer is retained for compatibility/tests. */
 export function openActionWorkbench(context: vscode.ExtensionContext, runId?: string, actionId?: string, library = false): void {
+  assertApplicationEnabled("automation");
   checkActionAccess();
   if (runId && !/^action_run_[0-9a-f]{32}$/.test(runId)) throw new Error("Invalid Action Run.");
   if (actionId && !/^[a-z][a-z0-9_.-]{2,100}$/.test(actionId)) throw new Error("Invalid Action identity.");

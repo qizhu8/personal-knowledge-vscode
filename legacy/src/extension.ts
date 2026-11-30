@@ -1,4 +1,6 @@
 import { PanelRegistry, clonePanelSnapshot as panelsSnapshot } from "./ui/panel-registry";
+import { initializeApplicationCenter } from "./ui/application-center";
+import { applicationEnabled, applicationForMessage, applicationForTab, OPTIONAL_APPLICATIONS, assertApplicationEnabled, automationApplication as actionApplication } from "./runtime/application-policy";
 import { closeNextManagedTrial, registerNextManagedTrial } from "./ui/next-managed-trial";
 import { registerPrivateNextMcp } from "./runtime/next-mcp-private-activation";
 import { adoptedRoomHostOwner, selectRoomHostHub, type RoomHostHub } from "./chatroom/room-host-owner";
@@ -142,7 +144,6 @@ import { PersonaProfileStore, type PersonaSnapshot } from "./chat/persona-profil
 import { configureUserProfile } from "./chat/persona-profile-ui";
 import { requestNativePortalInteraction } from "./chat/portal-native-interaction";
 import { authorizeGitHubSyncProfiles } from "./sync/github-sync-profiles";
-import { actionRequest, initializeActionCommands, openActionLibrary, openActionWorkbench, openActionWorkbenchInBrowser, renderEmbeddedActionWorkbench, renderEmbeddedActionLibrary, handleActionWorkbenchMessage, handleActionLibraryMessage } from "./ui/action-browser";
 import { createNativeHarnessServer } from "./runtime/native-harness-server";
 import { readHarnessActions } from "./runtime/native-harness-actions";
 import { projectCockpits } from "./workflows/project-cockpit";
@@ -604,7 +605,7 @@ async function agentSessionProjectStateData(): Promise<any> {
   });
   const agentSessionGroups = [...new Map([...storedGroups, ...apiChatGroupSnapshots(path.join(getStorePath(), ".pkm", "state"))].map(group => [group.groupId, group])).values()]
     .map(group => {
-      const portal = getChatMgr().portalStateForChat(group.hostSessionId);
+      const portal = applicationEnabled("collaboration") ? getChatMgr().portalStateForChat(group.hostSessionId) : undefined;
       return { ...group, portal: portal && { connected: portal.connected, binding: portal.binding } };
     });
   return {
@@ -1302,6 +1303,7 @@ function refreshKnowledgeInventory(context: vscode.ExtensionContext, afterMutati
 }
 
 function getSharedMarket(): SharedMarketManager {
+  assertApplicationEnabled("subscriptions");
   if (!sharedMarket) throw new Error("Subscription service is not initialized.");
   return sharedMarket;
 }
@@ -2703,6 +2705,7 @@ async function recoverGitHubSyncServiceResults(context: vscode.ExtensionContext,
 }
 
 function configureGitHubSyncScheduler(context: vscode.ExtensionContext): void {
+  if (!applicationEnabled("github-sync")) return;
   try { compatibilityRoute?.assertLaunchAdmission(); }
   catch (error) { log.warn(`PKM service startup refused by native admission: ${String(error)}`); return; }
   let createdCoordinator = false;
@@ -3852,6 +3855,7 @@ function publicContentIdentity(): { storeId: string; version: string } {
 }
 
 async function ensurePublicContentGateway(context: vscode.ExtensionContext): Promise<void> {
+  if (!applicationEnabled("subscriptions")) return;
   if (publicContentEnsure) return publicContentEnsure;
   const pending = withCrossProcessLock(
     path.join(context.globalStorageUri.fsPath, "services", "public-content.lock"),
@@ -4696,7 +4700,7 @@ async function openResolvedPkmLocator(context: vscode.ExtensionContext, target: 
     }
   } else if (target.kind === "entity") {
     if (target.area === "projects") openProjectCockpit(context, target.id);
-    else openActionWorkbench(context, undefined, target.id);
+    else actionApplication().openActionWorkbench(context, undefined, target.id);
   } else {
     await vscode.commands.executeCommand("personalKnowledge.openSubscribedServer", target.key);
   }
@@ -4744,7 +4748,7 @@ async function goToPkmPath(context: vscode.ExtensionContext, provided?: string):
       entityInventory.push({ area: "projects", relativePath: project.projectId, slug: project.projectId, title: project.name });
     }
   } else if (parsed.kind === "entity" || parsed.kind === "knowledge" && parsed.knowledgeId.startsWith("action_")) {
-    const catalog = await actionRequest(context, "catalog", {});
+    const catalog = await actionApplication().actionRequest(context, "catalog", {});
     for (const action of (catalog.actions || []) as { action_id: string; display_name?: string; knowledgeId?: string; source_id?: string }[]) {
       entityInventory.push({ area: action.source_id?.startsWith("pkm://components/") ? "components" : "actions",
         relativePath: action.action_id, slug: action.action_id, title: action.display_name || action.action_id, knowledgeId: action.knowledgeId });
@@ -4753,7 +4757,7 @@ async function goToPkmPath(context: vscode.ExtensionContext, provided?: string):
       && !entityInventory.some(entry => entry.area === "actions" && entry.slug === parsed.id)) {
       // Legacy platform Actions already have a logical provider but no editable
       // module file. Read that provider's contract; do not invent an executor.
-      const result = await actionRequest(context, "locator_read", { reference: parsed.locator });
+      const result = await actionApplication().actionRequest(context, "locator_read", { reference: parsed.locator });
       const document = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(result.definition, null, 2) });
       await vscode.window.showTextDocument(document, { preview: true });
       return;
@@ -4820,6 +4824,7 @@ async function closeNavigationSidebar(): Promise<void> {
 }
 
 function openChatroomPanel(context: vscode.ExtensionContext): void {
+  assertApplicationEnabled("collaboration");
   const chatPanel = getOrCreatePanel(context);
   chatPanel.reveal(vscode.ViewColumn.One);
   if (panelSession().ready) chatPanel.webview.postMessage({ command: "openTab", tab: "chatroom" });
@@ -4827,6 +4832,8 @@ function openChatroomPanel(context: vscode.ExtensionContext): void {
 }
 
 function openPanelTab(context: vscode.ExtensionContext, tab: string): void {
+  const application = applicationForTab(tab);
+  if (application) assertApplicationEnabled(application);
   const target = getOrCreatePanel(context);
   target.reveal(vscode.ViewColumn.One);
   if (panelSession().ready) target.webview.postMessage({ command: "openTab", tab });
@@ -4840,6 +4847,7 @@ function openProjectCockpit(context: vscode.ExtensionContext, projectId: string)
 }
 
 function openServerPanel(context: vscode.ExtensionContext, slug = ""): void {
+  assertApplicationEnabled("developer-tools");
   const target = getOrCreatePanel(context);
   target.reveal(vscode.ViewColumn.One);
   if (panelSession().ready) target.webview.postMessage({ command: "focusServer", slug });
@@ -4850,6 +4858,7 @@ function openServerPanel(context: vscode.ExtensionContext, slug = ""): void {
 }
 
 function openEnvironmentPanel(context: vscode.ExtensionContext, environmentId = ""): void {
+  assertApplicationEnabled("developer-tools");
   const target = getOrCreatePanel(context);
   target.reveal(vscode.ViewColumn.One);
   if (panelSession().ready) target.webview.postMessage({ command: "focusEnvironment", environmentId });
@@ -7711,6 +7720,7 @@ class ChatRoomManager {
   }
 
   async startHub(port: number, rotateOnConflict = false): Promise<{ ok: boolean; wsUrl?: string; httpUrl?: string; error?: string }> {
+    assertApplicationEnabled("collaboration");
     const report = (state: PortalHubPortStatus["state"], reason: PortalHubPortStatus["reason"], actualPort?: number, error?: string): void => {
       this.portalHubPort = { requestedPort: port, state, reason, at: Date.now(),
         ...(actualPort === undefined ? {} : { actualPort }), ...(error ? { error } : {}) };
@@ -7987,6 +7997,7 @@ let portalReviewReceiver: ((chatId: string, review: PortalReview) => Promise<voi
 let portalCommandRecorder: ((chatId: string, activity: import("./chat/portal-command-activity").PortalCommandActivity) => Promise<void>) | undefined;
 let portalTransferRecorder: ((chatId: string, status: PortalTransferStatus, peerName: string) => Promise<void>) | undefined;
 function getChatMgr(): ChatRoomManager {
+  assertApplicationEnabled("collaboration");
   if (!chatMgr) chatMgr = new ChatRoomManager();
   return chatMgr;
 }
@@ -8053,7 +8064,7 @@ async function updateExternalLinkHost(address: string): Promise<void> {
 
 function applyChatInviteHost(context: vscode.ExtensionContext): { selected: string; unavailable: boolean } {
   const result = chatInviteHostOptions(context);
-  if (result.selected && !result.unavailable) getChatMgr().setAdvertisedHost(result.selected);
+  if (applicationEnabled("collaboration") && result.selected && !result.unavailable) getChatMgr().setAdvertisedHost(result.selected);
   return result;
 }
 
@@ -8155,7 +8166,7 @@ async function confirmAndDeleteStoredRoom(context: vscode.ExtensionContext, room
 /** Set store paths, run the one-time DB→files migration, mark ready, refresh. */
 async function initStore(context: vscode.ExtensionContext, storePath: string): Promise<void> {
   invalidateSharedContentCatalog();
-  getChatMgr().invalidatePortalsForContextChange(storePath);
+  if (applicationEnabled("collaboration")) getChatMgr().invalidatePortalsForContextChange(storePath);
   fsSetStorePath(storePath);
   storageSetStorePath(storePath);
   setPrivacyStoreRoot(storePath);
@@ -8467,6 +8478,12 @@ function getWebviewHtml(webview: vscode.Webview, context: vscode.ExtensionContex
     ? vscode.Uri.joinPath(context.extensionUri, "dist", "webview")
     : vscode.Uri.joinPath(context.extensionUri, "src", "webview");
   let html = fs.readFileSync(path.join(webviewDir, "panel.html"), "utf-8");
+  const disabledTabs = OPTIONAL_APPLICATIONS.filter(app => !applicationEnabled(app.id)).flatMap(app => [...app.tabs]);
+  const applications = Buffer.from(JSON.stringify({
+    disabledTabs, visualization: applicationEnabled("visualization"),
+    disabledMessage: localizedText(context.extensionPath, "applications.disabledEntry"),
+  })).toString("base64");
+  html = html.replace("<head>", `<head><meta name="pkm-applications" content="${applications}">`);
 
   const panelJs = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "panel.js"));
   const panelCss = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "panel.css"));
@@ -8779,6 +8796,12 @@ async function handleMessageObserved(
   const session = panelSession();
   try {
   checkPanelEdit(msg);
+  if (msg.command === "openApplications") {
+    await vscode.commands.executeCommand("personalKnowledge.openApplications");
+    return;
+  }
+  const application = applicationForMessage(msg.command, msg.tab ?? msg.profileSurface);
+  if (application) assertApplicationEnabled(application);
   // Log user-meaningful actions at info level; noisy list/detail at debug
     if (["saveNote", "saveSkill", "deleteNote", "deleteSkill", "markDone",
       "export", "import", "startSync", "joinSync", "revokeSync", "generateMcp", "setSkillRouterSolutionEnabled"].includes(msg.command)) {
@@ -8814,13 +8837,14 @@ async function handleMessageObserved(
     case "actionWorkbenchDocument": {
       if (!panel) break;
       const surface = msg.surface === "actionLibrary" ? "actionLibrary" : "actions";
-      try { respond({ command: "actionWorkbenchDocument", surface, html: surface === "actionLibrary" ? renderEmbeddedActionLibrary(context, msg.state) : renderEmbeddedActionWorkbench(panel.webview, context, msg.state) }); }
+      try { const application = actionApplication(); respond({ command: "actionWorkbenchDocument", surface, html: surface === "actionLibrary" ? application.renderEmbeddedActionLibrary(context, msg.state) : application.renderEmbeddedActionWorkbench(panel.webview, context, msg.state) }); }
       catch (error) { respond({ command: "actionWorkbenchDocument", surface, error: error instanceof Error ? error.message : String(error) }); }
       break;
     }
     case "actionWorkbenchRequest": {
       const surface = msg.surface === "actionLibrary" ? "actionLibrary" : "actions";
-      const handler = surface === "actionLibrary" ? handleActionLibraryMessage : handleActionWorkbenchMessage;
+      const application = actionApplication();
+      const handler = surface === "actionLibrary" ? application.handleActionLibraryMessage : application.handleActionWorkbenchMessage;
       await handler(context, msg.message, message => respond({ command: "actionWorkbenchReply", surface, message }));
       panels.broadcast({ command: "sharedDataChanged" }, panel);
       break;
@@ -9586,8 +9610,8 @@ async function handleMessageObserved(
         await handleProjectCockpitRequest({
           store, root: getStorePath(), command: (operation, input) => projectCommand(store, operation, input),
           snapshot: agentSessionProjectStateData, respond,
-          action: (method, params) => actionRequest(context, method, params),
-          openSource: id => /^action_run_[0-9a-f]{32}$/.test(id) ? openActionWorkbench(context, id) : openPanelTab(context, "agentSessions"),
+          action: (method, params) => actionApplication().actionRequest(context, method, params),
+          openSource: id => /^action_run_[0-9a-f]{32}$/.test(id) ? actionApplication().openActionWorkbench(context, id) : openPanelTab(context, "agentSessions"),
         }, msg);
       } catch (error) {
         respond({ command: "projectState", data: await agentSessionProjectStateData() });
@@ -13397,7 +13421,7 @@ async function handleMessageObserved(
     }
 
     case "openActionLibrary": {
-      openActionLibrary(context);
+      actionApplication().openActionLibrary(context);
       break;
     }
 
@@ -14009,6 +14033,7 @@ function maintainPkmIntegration(context: vscode.ExtensionContext): Promise<void>
 
 // ── Sidebar tree provider ──────────────────────────────────────────────────
 type PkNodeType =
+  | 'page-applications'
   | 'module-knowledge' | 'module-tools' | 'module-automation' | 'module-projects' | 'module-settings'
   | 'page-user-profile' | 'page-agent-sessions' | 'page-agent-snapshots' | 'page-recipes' | 'page-action-library' | 'page-actions' | 'page-projects' | 'page-portal-connections' | 'page-skill-router' | 'page-github-sync' | 'page-background-tasks'
   | 'recipe-folder' | 'recipe'
@@ -14116,6 +14141,7 @@ class PkTreeProvider implements vscode.TreeDataProvider<PkTreeItem> {
     this._onChange.fire();
   }
   async refreshServerStatus(): Promise<void> {
+    if (!applicationEnabled("developer-tools")) return;
     if (this.serverStatusRefresh) return this.serverStatusRefresh;
     this.serverStatusRefresh = (async () => {
       try { this.serverRows = await serverList(); this.serverStatus = summarizeServerNavigation(this.serverRows); }
@@ -14174,47 +14200,50 @@ class PkTreeProvider implements vscode.TreeDataProvider<PkTreeItem> {
       servers.command = { command: "personalKnowledge.openServers", title: "Open Servers" };
       const environments = new PkTreeItem(this.text("tabs.environments"), "root-environments", C);
       environments.command = { command: "personalKnowledge.openEnvironments", title: "Open Environments" };
-      return [
+      return this.gatedItems([
         new PkTreeItem(this.text("tabs.prompts"), "root-prompts", C),
         new PkTreeItem(this.text("tabs.scripts"), "root-scripts", C),
         new PkTreeItem(this.text("tabs.packages"), "root-packages", C),
         environments,
         servers,
-      ];
+      ]);
     }
     if (element.nodeType === "module-automation") {
       const recipes = new PkTreeItem("Recipe Library", "page-recipes", C);
       recipes.command = { command: "personalKnowledge.openPanelTab", title: "Open Recipe Library", arguments: ["recipes"] };
-      return [
+      return this.gatedItems([
         this._panelPage("User Profile", "page-user-profile", "userProfile"),
         this._panelPage("Agent Sessions", "page-agent-sessions", "agentSessions"),
         this._panelPage("Agent Snapshot", "page-agent-snapshots", "agentSnapshots"),
         recipes,
         this._panelPage("Action Library", "page-action-library", "actionLibrary"),
         this._panelPage("Action Workbench", "page-actions", "actions"),
-      ];
+      ]);
     }
     if (element.nodeType === "module-projects") {
       const chatroom = new PkTreeItem("Threads", "root-chatroom", C);
       chatroom.command = { command: "personalKnowledge.openChatroom", title: "Open Threads" };
-      return [
+      return this.gatedItems([
         this._panelPage("Overview", "page-projects", "projects"),
         chatroom,
         this._panelPage("Portal Connections", "page-portal-connections", "portalConnections"),
-      ];
+      ]);
     }
     if (element.nodeType === "module-settings") {
       const mcp = new PkTreeItem("General & MCP", "root-mcp", vscode.TreeItemCollapsibleState.None);
       mcp.command = { command: "personalKnowledge.setupMcp", title: "Open General & MCP" };
       const subscriptions = new PkTreeItem("Network & Sharing", "root-subscriptions", C);
       subscriptions.command = { command: "personalKnowledge.openSubscriptions", title: "Open Network & Sharing" };
-      return [
+      const applications = new PkTreeItem(this.text("applications.title"), "page-applications", vscode.TreeItemCollapsibleState.None);
+      applications.command = { command: "personalKnowledge.openApplications", title: this.text("applications.title") };
+      return this.gatedItems([
+        applications,
         mcp,
         this._panelPage("Router", "page-skill-router", "skillRouter"),
         subscriptions,
         this._panelPage("GitHub Sync", "page-github-sync", "githubSync"),
         this._panelPage("Background Tasks", "page-background-tasks", "backgroundTasks"),
-      ];
+      ]);
     }
     try {
       switch (element.nodeType) {
@@ -14267,6 +14296,20 @@ class PkTreeProvider implements vscode.TreeDataProvider<PkTreeItem> {
     const item = new PkTreeItem(label, nodeType, vscode.TreeItemCollapsibleState.None);
     item.command = { command: "personalKnowledge.openPanelTab", title: `Open ${label}`, arguments: [tab] };
     return item;
+  }
+
+  private gatedItems(items: PkTreeItem[]): PkTreeItem[] {
+    for (const item of items) {
+      const tab = item.command?.command === "personalKnowledge.openPanelTab" ? item.command.arguments?.[0]
+        : item.nodeType.replace(/^root-/, "");
+      const application = applicationForTab(tab);
+      if (!application || applicationEnabled(application)) continue;
+      item.collapsibleState = vscode.TreeItemCollapsibleState.None;
+      item.description = this.text("applications.disabled");
+      item.tooltip = this.text("applications.disabledEntry");
+      item.command = { command: "personalKnowledge.openApplications", title: this.text("applications.title") };
+    }
+    return items;
   }
 
   private _markdownAssets(area: MarkdownAssetArea, documentPath: string): PkTreeItem[] {
@@ -15288,6 +15331,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     registerProtectedSubscriptionFixture(context);
     return;
   }
+  await initializeApplicationCenter(context);
   const earlyRoot = resolvedStorePath(context)?.path || "";
   let earlyManagedProfile: ReturnType<typeof registerManagedProfile> | undefined;
   let earlyInstallations: ReturnType<typeof observeManagedProfileInstallations> | undefined;
@@ -15340,6 +15384,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       service: () => ({ knowledgeRoot: getStorePath(), globalStoragePath: context.globalStorageUri.fsPath,
         extensionVersion: String(context.extension.packageJSON.version),
         serviceEntryPath: path.join(context.extensionPath, "dist/runtime/pkm-service-entry.js") }),
+      connectionScope() {
+        const binding = readAccountMcpBinding(), root = getStorePath(), stat = fs.lstatSync(root);
+        if (!binding || binding.registrationOwner !== "native-provider" || binding.knowledgeRoot !== root)
+          throw new Error("MCP reconnect requires the current native account binding.");
+        return { accountId: binding.accountId, targetId: binding.targetId, knowledgeRoot: root,
+          rootIdentity: `${stat.dev}:${stat.ino}`,
+          slotId: createHash("sha256").update(context.storageUri?.toString() || vscode.env.sessionId).digest("hex"),
+          authorizationId: createHash("sha256").update(JSON.stringify({
+            registrationOwner: binding.registrationOwner, domains: configuredMcpFeatureDomains().slice().sort(),
+            trusted: vscode.workspace.isTrusted,
+          })).digest("hex"),
+          writable: true };
+      },
       live: { assertAdmittedRoot() {
         const root = getStorePath(), binding = readAccountMcpBinding();
         const stat = fs.lstatSync(root);
@@ -15367,6 +15424,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     "_personalKnowledge.pkmCompatibilityRouteStatus", () => gatewayRoute.status()));
   setChatStartupTrace(message => log.startup(`${message} (activation+${Date.now() - activationStartedAt}ms)`));
   try {
+    const { registerChatPluginRuntime } = await import("./chat/chat-plugin-vscode");
+    registerChatPluginRuntime(context, message => log.startup(message));
     apiChat = registerApiChatShell(context, async signal => {
       const { registerApiChat } = await import("./chat/api-chat-view");
       if (signal.aborted) throw new Error("PKM Chat backend loading was cancelled.");
@@ -15384,8 +15443,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         ? observeHostChatCancellation(work) : observeHostWriter("chat", work));
       return chat;
     });
-    if (gatewayRoute) registerOriginalBrowserActivation(context, { root: getStorePath, select: gatewayRoute.launch,
-      bindBrowserReads: gatewayRoute.bindBrowserReads, chat: apiChat });
     portalChatContext = (chatId, label) => {
       if (!apiChat) throw new Error("PKM Chat is unavailable.");
       return apiChat.portalContext(chatId, label);
@@ -15424,6 +15481,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     log.error(`PKM Chat initialization failed: ${error instanceof Error ? error.stack || error.message : String(error)}`);
     void vscode.window.showErrorMessage("PKM Chat could not initialize. Other PKM features remain available. See the Personal Knowledge Manager log for details.");
   }
+  if (gatewayRoute) registerOriginalBrowserActivation(context, { root: getStorePath, select: gatewayRoute.launch,
+    bindBrowserReads: gatewayRoute.bindBrowserReads, chat: apiChat });
   githubSyncDiagnostics.init(context);
   loadProfiler.init(context);
   loadProfiler.record("host.activation.started");
@@ -15441,12 +15500,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(backgroundTaskRegistry.subscribe(snapshot => {
     if (panels.instances.size) void postToPanel({ command: "backgroundTasks", data: snapshot });
   }));
-  context.subscriptions.push(new ActionBackgroundTasks(backgroundTaskRegistry, getStorePath, {
+  if (applicationEnabled("automation")) context.subscriptions.push(new ActionBackgroundTasks(backgroundTaskRegistry, getStorePath, {
     enabled: () => _storeReady && vscode.workspace.isTrusted && configuredMcpFeatureDomains().includes("automation") && mcpRuntimeStatus().healthy,
-    scan: () => actionRequest(context, "safety_scan", {}),
+    scan: () => actionApplication().actionRequest(context, "safety_scan", {}),
     report: error => log.warn(`Action safety scan failed: ${(error as Error).message || String(error)}`),
   }));
-  initializeActionCommands(context);
+  if (applicationEnabled("automation")) actionApplication().initializeActionCommands(context);
   registerNativePluginWorkspace(context, getStorePath);
   const userPortConfiguration = vscode.workspace.getConfiguration("personalKnowledge");
   const missingUserPorts = (["serversProxyPort", "contentGatewayPort", "chatHubPort"] as const)
@@ -15461,10 +15520,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     invalidate: id => getChatMgr().invalidatePortal(id),
     chatRemoved: id => getChatMgr().portalChatRemoved(id),
   });
-  await migrateChatRecents(context);
+  if (applicationEnabled("collaboration")) await migrateChatRecents(context);
   recordActivationPhase("chat-recents");
-  await registerNextCollaboration(context, () => resolvedStorePath(context)?.path || "", () => getChatMgr().stopHub());
+  if (applicationEnabled("collaboration"))
+    await registerNextCollaboration(context, () => resolvedStorePath(context)?.path || "", () => getChatMgr().stopHub());
   const applyChatArchiveCfg = () => {
+    if (!applicationEnabled("collaboration")) return;
     const c = vscode.workspace.getConfiguration("personalKnowledge");
     const mb = Math.max(0, c.get<number>("chatHistoryLimitMB") ?? 10);
     const dir = path.join(context.globalStorageUri.fsPath, "chat-history");
@@ -15475,7 +15536,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     getChatMgr().configurePersistentPortals(context);
   };
   applyChatArchiveCfg();
-  void getChatMgr().cleanupPortalPersistence(context).catch(error => {
+  if (applicationEnabled("collaboration")) void getChatMgr().cleanupPortalPersistence(context).catch(error => {
     log.error(`Portal legacy cleanup failed: ${String(error)}`);
     void vscode.window.showErrorMessage(`PKM Portal legacy cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -15491,6 +15552,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return projectId;
     }),
     registerHostWriterCommand("personalKnowledge.promoteChatToProject", async (source: { chatId: string; sessionId?: string; title?: string }) => {
+      assertApplicationEnabled("projects");
       if (!_storeReady) throw new Error("Configure a Knowledge Root before promoting Chat.");
       const store = currentProjectStore();
       const projectId = await promoteChatProject(store, source,
@@ -15526,8 +15588,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (session.ready) void instance.webview.postMessage({ command: "openEmbeddedActions", state: session.snapshot.actions });
       else session.pendingActions = next;
     }),
-    vscode.commands.registerCommand("personalKnowledge.openActions", () => openActionWorkbench(context)),
-    vscode.commands.registerCommand("personalKnowledge.openActionLibrary", () => openActionLibrary(context)),
+    vscode.commands.registerCommand("personalKnowledge.openActions", () => actionApplication().openActionWorkbench(context)),
+    vscode.commands.registerCommand("personalKnowledge.openActionLibrary", () => actionApplication().openActionLibrary(context)),
     vscode.commands.registerCommand("personalKnowledge.portalControl", async (args: Record<string, unknown>, external = false) => getChatMgr().portalControl(context, args, external)),
     vscode.commands.registerCommand("personalKnowledge.portalPermissions", async (id: string) => getChatMgr().authorizePortalForChat(id)),
     vscode.commands.registerCommand("personalKnowledge.portalDiagnostics", async () => {
@@ -15543,8 +15605,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       catch (error) { log.error(`peer collaboration: ${String(error)}`); await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error)); }
     }),
-    vscode.commands.registerCommand("personalKnowledge.openActionsInBrowser", () => openActionWorkbenchInBrowser(context)),
+    vscode.commands.registerCommand("personalKnowledge.openActionsInBrowser", () => actionApplication().openActionWorkbenchInBrowser(context)),
     vscode.commands.registerCommand("personalKnowledge.configureActionWorkspace", async () => {
+      assertApplicationEnabled("automation");
       const platformKey = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
       const configuration = vscode.workspace.getConfiguration("personalKnowledge");
       const roots = configuration.get<Record<string, string>>("actions.workspaceRoots", {});
@@ -15653,8 +15716,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       path.join(context.globalStorageUri.fsPath, "inventory"),
       path.join(__dirname, "knowledge-inventory-worker.js"),
     );
-    publicContentTimer = setInterval(() => { void ensurePublicContentGateway(context).catch(() => {}); }, 5_000);
-    publicContentTimer.unref?.();
+    if (applicationEnabled("subscriptions"))
+      publicContentTimer = setInterval(() => { void ensurePublicContentGateway(context).catch(() => {}); }, 5_000);
+    publicContentTimer?.unref?.();
     context.subscriptions.push({ dispose: () => {
       if (publicContentTimer) clearInterval(publicContentTimer);
       publicContentTimer = undefined;
@@ -15977,7 +16041,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     getOrCreatePanel(context);
     activePanel()?.webview.postMessage({ command: "loadingProgress", data: { stage: "framework", percent: 3, message: "The library doors are opening…", detail: "Preparing each collection in turn…" } });
   }
-  if (configuredPath) {
+  if (configuredPath && applicationEnabled("collaboration")) {
     const chatroomsRoot = path.join(getStorePath(), "chatrooms");
     const chatroomWatcher = createKnowledgeFileWatcher([chatroomsRoot]);
     let chatroomRefreshTimer: NodeJS.Timeout | undefined;
@@ -16000,13 +16064,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   try {
     const stateBase = context.globalStorageUri.fsPath;
     initPyenvs(path.join(stateBase, "environments"), m => log.info(`[env] ${m}`));
-    if (configuredPath) {
+    if (configuredPath && applicationEnabled("developer-tools")) {
       const pport = vscode.workspace.getConfiguration("personalKnowledge").get<number>("serversProxyPort", 39501);
       initializeServers = () => initServers(path.join(getStorePath(), "servers"), path.join(stateBase, "servers"), pport, m => log.info(`[servers] ${m}`));
     }
   } catch (e: any) { log.warn(`servers/env init failed: ${e?.message}`); }
 
   try {
+    if (applicationEnabled("subscriptions")) {
     sharedMarket = new SharedMarketManager(
       path.join(context.globalStorageUri.fsPath, "subscriptions"),
       path.join(context.extensionPath, "dist", "subscription-gateway.js"),
@@ -16037,6 +16102,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         .then(() => sharedMarket?.startBackground())
         .catch(error => log.warn(`Subscription host update failed: ${(error as Error).message}`));
     } else sharedMarket.startBackground();
+    }
   } catch (error: any) { log.warn(`subscription init failed: ${error?.message || error}`); }
   const startConfiguredNativeMcp = registerNativeMcpProvider(context, gatewayRoute);
   if (process.env.PKM_EXPERIMENTAL_NEXT_MCP_WORKSPACE !== undefined
@@ -16234,7 +16300,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       gitCommit(`privacy(${type}): ${name} private`);
       const changed = await sharedMarket?.refreshPublishedShares() || 0;
       treeProvider.refresh();
-      if (activePanel()) await handleMessage({ command: "subscriptionState" }, message => postToPanel(message), context);
+      if (applicationEnabled("subscriptions") && activePanel()) await handleMessage({ command: "subscriptionState" }, message => postToPanel(message), context);
       vscode.window.setStatusBarMessage(`$(lock) ${name} is private${changed ? `; refreshed ${changed} Broker${changed === 1 ? "" : "s"}` : ""}`, 5000);
     }),
 
@@ -16246,7 +16312,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       gitCommit(`privacy(${type}): ${name} public`);
       const changed = await sharedMarket?.refreshPublishedShares() || 0;
       treeProvider.refresh();
-      if (activePanel()) await handleMessage({ command: "subscriptionState" }, message => postToPanel(message), context);
+      if (applicationEnabled("subscriptions") && activePanel()) await handleMessage({ command: "subscriptionState" }, message => postToPanel(message), context);
       vscode.window.setStatusBarMessage(`$(unlock) ${name} is public${changed ? `; refreshed ${changed} Broker${changed === 1 ? "" : "s"}` : ""}`, 5000);
     }),
 
@@ -16437,6 +16503,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     // ── Add new item at a folder (right-click on container) ────────────────
     registerHostWriterCommand("personalKnowledge.addRecipeHere", async (item?: PkTreeItem) => {
+      assertApplicationEnabled("automation");
       if (!(await ensureSetup(context))) return;
       const category = item?.nodeType === "recipe-folder" ? String(item.nodeData.relPath || "") : "";
       const name = await vscode.window.showInputBox({ prompt: "New Recipe name", placeHolder: "e.g. Publish release" });
@@ -16450,6 +16517,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.newRecipeSubfolder", async (item?: PkTreeItem) => {
+      assertApplicationEnabled("automation");
       if (!(await ensureSetup(context))) return;
       const parent = item?.nodeType === "recipe-folder" ? String(item.nodeData.relPath || "") : "";
       const value = await vscode.window.showInputBox({
@@ -16472,6 +16540,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.deleteRecipeFolder", async (item?: PkTreeItem) => {
+      assertApplicationEnabled("automation");
       if (!(await ensureSetup(context))) return;
       const folder = item?.nodeType === "recipe-folder" ? String(item.nodeData.relPath || "") : "";
       if (!folder) { vscode.window.showWarningMessage("Select a Recipe folder to delete."); return; }
@@ -16878,6 +16947,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand("personalKnowledge.openServerLink", async (item?: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const slug = String(item?.nodeData?.slug || "");
       const server = (await serverListForUi(context)).find(row => row.slug === slug);
       const link = server?.networkLinks?.find((candidate: any) => candidate.kind === "hostname") || server?.networkLinks?.[0];
@@ -16892,6 +16962,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand("personalKnowledge.startServerItem", async (item: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const slug = String(item?.nodeData?.slug || "");
       if (!slug) return;
       const result = startServer(slug);
@@ -16901,6 +16972,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand("personalKnowledge.stopServerItem", async (item: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const slug = String(item?.nodeData?.slug || "");
       if (!slug) return;
       stopServer(slug);
@@ -16908,6 +16980,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand("personalKnowledge.restartServerItem", async (item: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const slug = String(item?.nodeData?.slug || "");
       if (!slug) return;
       const result = await restartServer(slug);
@@ -16917,6 +16990,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.moveServerToGroup", async (item: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const slug = String(item?.nodeData?.slug || "");
       if (!slug) return;
       const server = (await serverList()).find(row => row.slug === slug);
@@ -16949,6 +17023,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.createServerGroupFromNavigation", async (item?: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const parent = item?.nodeType === "server-group" ? (item.nodeData.path || []).join("/") : "";
       const value = await vscode.window.showInputBox({
         title: "New Server Subgroup", prompt: `Create inside ${parent || "Servers"}; slash-separated paths create multiple levels`, placeHolder: "e.g. Research/Vision",
@@ -16967,6 +17042,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.renameServerGroupFromNavigation", async () => {
+      assertApplicationEnabled("developer-tools");
       const groups = serverGroupList().filter(group => group !== "Hidden");
       if (!groups.length) { vscode.window.showInformationMessage("No renameable Server subgroups."); return; }
       const picked = await vscode.window.showQuickPick(groups.map(group => ({ label: `$(folder) ${group}`, group })), {
@@ -16993,6 +17069,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.deleteServerGroupFromNavigation", async () => {
+      assertApplicationEnabled("developer-tools");
       const groups = serverGroupList().filter(group => group !== "Hidden");
       if (!groups.length) { vscode.window.showInformationMessage("No deletable Server subgroups."); return; }
       const rows = await serverList();
@@ -17024,6 +17101,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     registerHostWriterCommand("personalKnowledge.renameServerGroup", async (item: PkTreeItem) => {
+      assertApplicationEnabled("developer-tools");
       const parts = [...(item?.nodeData?.path || [])];
       const currentName = String(parts.pop() || "");
       if (!currentName) return;
@@ -17197,11 +17275,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       startFileWatcher(context);
       recordActivationPhase("watchers");
       if (githubSyncStartupTimer) clearTimeout(githubSyncStartupTimer);
-      githubSyncStartupTimer = setTimeout(() => {
+      if (applicationEnabled("github-sync")) githubSyncStartupTimer = setTimeout(() => {
         githubSyncStartupTimer = undefined;
         configureGitHubSyncScheduler(context);
       }, 10_000);
-      githubSyncStartupTimer.unref?.();
+      githubSyncStartupTimer?.unref?.();
       if (!scopedSyncRefreshState()?.pending && !scopedSyncRefreshState()?.active) {
         treeProvider.refresh();
         postToPanel({ command: "saved" }); // re-fetch if panel already open

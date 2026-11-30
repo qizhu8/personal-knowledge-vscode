@@ -256,6 +256,86 @@
     if (node.namespaceURI === 'http://www.w3.org/2000/svg') { const title = document.createElementNS(node.namespaceURI, 'title'); title.textContent = label; node.append(title); }
     return node;
   };
+  window.PkmChatTaskOverview = ({ post }) => {
+    const dialog = document.getElementById("task-overview-dialog");
+    const list = document.getElementById("task-overview-list");
+    const counts = document.getElementById("task-overview-counts");
+    const empty = document.getElementById("task-overview-empty");
+    const rows = new Map();
+    const groups = ["approval", "running", "attention", "waiting", "unknown", "completed", "idle"];
+    const groupLabels = { approval:"Awaiting approval", running:"Running", attention:"Needs attention", waiting:"Waiting", unknown:"Unknown", completed:"Completed", idle:"Idle" };
+    const statusLabels = { running:"Running", "awaiting-input":"Waiting for Input", "awaiting-result":"Waiting for delegated result",
+      paused:"Paused", failed:"Failed", blocked:"Blocked", stopped:"Stopped", completed:"Completed", "new-result":"Completed: unread result", idle:"Idle" };
+    let snapshot;
+    let origin;
+    const presentation = entry => {
+      if (entry.approvalCount > 0) return { group:"approval", label:"Awaiting approval" };
+      if (entry.decisionCount > 0) return { group:"waiting", label:"Waiting for Input" };
+      if (entry.status === "running") return { group:"running", label:"Running" };
+      if (["blocked", "failed", "paused", "stopped"].includes(entry.status)) return { group:"attention", label:statusLabels[entry.status] };
+      if (["awaiting-input", "awaiting-result"].includes(entry.status)) return { group:"waiting", label:statusLabels[entry.status] };
+      if (["completed", "new-result"].includes(entry.status)) return { group:"completed", label:statusLabels[entry.status] };
+      if (entry.status === "idle") return { group:"idle", label:"Idle" };
+      return { group:"unknown", label:"Unknown" };
+    };
+    const render = () => {
+      if (!dialog.open) return;
+      const focused = document.activeElement;
+      const entries = snapshot?.entries || [];
+      document.getElementById("task-overview-namespace").textContent = snapshot?.namespace || t("Unknown");
+      const totals = new Map(groups.map(group => [group, 0]));
+      const ordered = entries.map((entry, index) => ({ entry, index, ...presentation(entry) }));
+      for (const item of ordered) totals.set(item.group, totals.get(item.group) + 1);
+      const summary = groups.filter(group => totals.get(group) || ["running", "approval", "attention", "completed"].includes(group))
+        .map(group => `${t(groupLabels[group])}: ${totals.get(group)}`).join(" · ");
+      counts.hidden = !snapshot;
+      if (counts.textContent !== summary) counts.textContent = summary;
+      empty.hidden = !!entries.length;
+      empty.textContent = t(snapshot ? "No Chats in this workspace." : "Task overview unavailable. Wait for a current Chat snapshot.");
+      const ids = new Set(entries.map(entry => entry.id));
+      let focusRemoved = false;
+      for (const [id, row] of rows) if (!ids.has(id)) {
+        focusRemoved ||= row.node.contains(document.activeElement);
+        row.node.remove(); rows.delete(id);
+      }
+      ordered.sort((left, right) => groups.indexOf(left.group) - groups.indexOf(right.group) || left.index - right.index);
+      for (const [index, item] of ordered.entries()) {
+        const { entry, group, label } = item;
+        let row = rows.get(entry.id);
+        if (!row) {
+          const node = document.createElement("li"), button = document.createElement("button");
+          const title = document.createElement("strong"), status = document.createElement("span"), id = document.createElement("code");
+          button.type = "button"; button.dataset.chatId = entry.id;
+          button.onclick = () => {
+            if (!snapshot?.entries.some(current => current.id === entry.id)) return;
+            dialog.close(); post("select", { id:entry.id });
+          };
+          status.className = "task-overview-state"; id.className = "task-overview-id"; id.textContent = entry.id;
+          button.append(title, status, id); node.append(button);
+          row = { node, button, title, status }; rows.set(entry.id, row);
+        }
+        row.title.textContent = entry.title || entry.id;
+        const status = t(label);
+        const recorded = Object.prototype.hasOwnProperty.call(statusLabels, entry.status) ? t(statusLabels[entry.status]) : t("Unknown");
+        row.status.textContent = status === recorded ? status : `${status} · ${recorded}`;
+        row.node.dataset.state = group;
+        row.button.setAttribute("aria-label", `${t("Open Chat")}: ${entry.title || entry.id} · ${row.status.textContent} · ${entry.id}`);
+        if (list.children[index] !== row.node) list.insertBefore(row.node, list.children[index] || null);
+      }
+      if (focusRemoved) document.getElementById("task-overview-close").focus({ preventScroll:true });
+      else if (focused?.isConnected && dialog.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll:true });
+    };
+    for (const id of ["open-task-overview", "list-task-overview"]) document.getElementById(id).onclick = event => {
+      origin = event.currentTarget; dialog.showModal(); render();
+    };
+    document.getElementById("task-overview-close").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => {
+      if (!origin?.isConnected) return;
+      const target = origin.id === "open-task-overview" ? document.getElementById("chat-actions-toggle") : origin;
+      target.focus({ preventScroll:true });
+    });
+    return { update(next) { snapshot = next; render(); } };
+  };
   window.PkmChatLibrary = ({ post, save, saved, configureCredits }) => {
     const root = document.getElementById("chat-list");
     const collapsed = new Set(saved.collapsedChatGroups || []);
@@ -263,6 +343,17 @@
     const order = [...(saved.chatListOrder || [])];
     const rows = new Map();
     const sections = new Map();
+    const selected = new Set();
+    const selectionBar = document.createElement("div"); selectionBar.className = "chat-list-selection"; selectionBar.hidden = true;
+    const selectionCount = document.createElement("span");
+    const selectedTargets = trash => [...selected].filter(id => !!latestLibrary?.chats.find(chat => chat.id === id)?.trashedAt === trash);
+    const trashSelected = document.createElement("button"); trashSelected.type = "button"; trashSelected.textContent = t("Move selected to Trash");
+    trashSelected.onclick = () => post("trashChats", { ids: selectedTargets(false) });
+    const deleteSelected = document.createElement("button"); deleteSelected.type = "button"; deleteSelected.textContent = t("Delete selected permanently");
+    deleteSelected.onclick = () => post("deleteChats", { ids: selectedTargets(true) });
+    const clearSelected = document.createElement("button"); clearSelected.type = "button"; clearSelected.textContent = t("Clear selection");
+    clearSelected.onclick = () => { selected.clear(); controller.render(latestLibrary); };
+    selectionBar.append(selectionCount, trashSelected, deleteSelected, clearSelected); root.before(selectionBar);
     let pickerGroups = [];
     let latestLibrary;
     let lastTraceSize;
@@ -318,6 +409,11 @@
         latestLibrary = library;
         const scroll = root.scrollTop;
         const ids = new Set(library.chats.map(chat => chat.id));
+        for (const id of selected) if (!ids.has(id)) selected.delete(id);
+        selectionBar.hidden = !selected.size;
+        selectionCount.textContent = `${selected.size} ${t("selected")}`;
+        trashSelected.disabled = !selectedTargets(false).length;
+        deleteSelected.disabled = !selectedTargets(true).length;
         for (let index = order.length - 1; index >= 0; index--) if (!ids.has(order[index])) order.splice(index, 1);
         const known = new Set(order);
         const fresh = library.chats.filter(chat => !known.has(chat.id)).map(chat => chat.id);
@@ -369,6 +465,12 @@
           if (!cached) {
             const node = document.createElement("div"); node.className = "chat-list-node"; node.dataset.nodeChatId = chat.id;
             const row = document.createElement("div"); row.className = "chat-list-row";
+            const select = document.createElement("input"); select.type = "checkbox"; select.className = "chat-list-select";
+            select.onclick = event => event.stopPropagation();
+            select.onchange = () => {
+              select.checked ? selected.add(chat.id) : selected.delete(chat.id);
+              controller.render(latestLibrary);
+            };
             const open = document.createElement("button"); open.className = "chat-list-open"; open.dataset.chatId = chat.id;
             const name = document.createElement("strong");
             open.onclick = () => post("select", { id: chat.id });
@@ -388,8 +490,8 @@
             const childList = document.createElement("div"); childList.className = "chat-list-children"; childList.id = `worker-children-${chat.id}`;
             const actionsButton = button("ellipsis", "Chat actions", event => cached.menuActions(event));
             row.oncontextmenu = event => cached.menuActions(event);
-            row.append(open, toggle, actionsButton); node.append(row, childList);
-            cached = { node, row, open, name, toggle, count, children: childList, menuActions }; rows.set(chat.id, cached);
+            row.append(select, open, toggle, actionsButton); node.append(row, childList);
+            cached = { node, row, select, open, name, toggle, count, children: childList, menuActions }; rows.set(chat.id, cached);
           }
           const indicator = cached.open.querySelector(".chat-status-indicator");
           const clothingRole = window.PkmChatClothingRole(chat) || (children.has(chat.id) ? "manager" : undefined);
@@ -404,6 +506,9 @@
           }
           if (!cached.name.isConnected) cached.open.append(cached.name);
           cached.name.textContent = chat.title;
+          cached.select.setAttribute("aria-label", `${t("Select Chat")}: ${chat.title}`);
+          cached.select.checked = selected.has(chat.id);
+          cached.select.disabled = active(chat) || !selected.has(chat.id) && selected.size >= 100;
           cached.open.disabled = trash;
           cached.row.draggable = !trash && !parent(chat);
           cached.menuActions = event => {

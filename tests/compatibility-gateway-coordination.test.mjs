@@ -3,20 +3,82 @@ import { fork, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { joinCompatibilityGatewayPeer, prepareCompatibilityGatewayAdmission, requestCompatibilityOwner, startOrJoinCompatibilityGateway } from "../dist/compatibility-gateway-coordination.js";
+import { CompatibilityPrivateResponseError, joinCompatibilityGatewayPeer, prepareCompatibilityGatewayAdmission, requestCompatibilityOwner, startOrJoinCompatibilityGateway } from "../dist/compatibility-gateway-coordination.js";
 import { acquireCompatibilityGatewayCustody } from "../dist/compatibility-gateway-custody.js";
 import { createNativePublicFacade } from "../dist/native-public-mcp.js";
+import { CompatibilityParticipantFreshnessError, startCompatibilityGatewayAuthority } from "../dist/compatibility-gateway-authority.js";
+import { publishRelayRendezvous } from "../dist/shared-relay-rendezvous.js";
+import { sharedManagedRequest } from "../dist/shared-managed-client.js";
 import { compatibilityMcpFixture as fixture, compatibilityMcpValue as value } from "./compatibility-mcp-fixture.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const { acquireLinuxRootWriterFence } = createRequire(import.meta.url)("../legacy/dist/runtime/linux-root-writer-fence.js");
+
+test("one real MCP session survives a clean native Original authority restart with exact attribution and no replay",
+  { timeout: 120000 }, async t => {
+    const f = await fixture(t);
+    const config = JSON.parse(await readFile(f.target.args[0], "utf8"));
+    const managedRoot = join(f.base, "reconnecting-gateway"), generation = randomUUID();
+    await mkdir(managedRoot, { mode: 0o700 });
+    const runtimeFile = new URL("../dist/native-public-mcp.js", import.meta.url);
+    const runtimeBuild = hash(readFileSync(runtimeFile));
+    const bundled = { generation, runtimeBuild, managedRoot, createFacade: createNativePublicFacade,
+      assertVerified() { assert.equal(hash(readFileSync(runtimeFile)), runtimeBuild); } };
+    await writeFile(join(managedRoot, "active-generation.json"),
+      JSON.stringify({ schema: "pkm.mcp.lifecycle/v1", generation }), { mode: 0o600 });
+    config.managedRoot = managedRoot; config.legacy.compatibleUpdates = false;
+    config.gateway = { generation, runtimeBuild };
+    const attribution = { schema: "pkm.mcp.attribution/v1", source: "vscode-provider", scope: "shared-host",
+      hostId: randomUUID(), editorSessionId: randomUUID(), extensionHostPid: process.pid };
+    const host = { workbenchAttribution: attribution, chatAttribution: { ...attribution, source: "pkm-chat" },
+      acquireLegacyFence(root) {
+        const fence = acquireLinuxRootWriterFence(root, "exclusive", 500);
+        try { fence.assertHeld(); } finally { fence.release(); }
+        return acquireLinuxRootWriterFence(root, "shared", 500);
+      }, async confirm() { return true; } };
+    let authority = await startCompatibilityGatewayAuthority(config, bundled, host, "original");
+    const rootStat = await stat(f.root);
+    const scope = { accountId: hash("fixture-account"), targetId: hash("fixture-target"), knowledgeRoot: f.root,
+      rootIdentity: `${rootStat.dev}:${rootStat.ino}`, slotId: hash("same-native-window"),
+      authorizationId: hash("same-native-approval"), role: "workbench", writable: true };
+    const directory = join(f.base, "reconnect-publications");
+    const publication = publishRelayRendezvous(directory, scope, authority.relay("workbench"));
+    const initial = authority.relay("workbench");
+    const client = new Client({ name: "persistent-native-session", version: "1" });
+    const transport = new StdioClientTransport({ command: process.execPath,
+      args: [new URL("../dist/compatibility-gateway-relay.js", import.meta.url).pathname],
+      env: { PKM_SHARED_ORIGIN: initial.origin, PKM_SHARED_SERVICE_ID: initial.serviceId, PKM_SHARED_TOKEN: initial.token,
+        PKM_RELAY_RENDEZVOUS: publication.filename, PKM_RELAY_SCOPE: JSON.stringify(scope) }, stderr: "inherit" });
+    f.retainCleanup(async () => { await client.close(); await authority.close(); });
+    await client.connect(transport);
+    const pid = transport.pid, before = value(await client.callTool({ name: "check_version", arguments: {} }));
+    await authority.close();
+    const successorAttribution = { ...attribution, hostId: randomUUID() };
+    authority = await startCompatibilityGatewayAuthority(config, bundled,
+      { ...host, workbenchAttribution: successorAttribution }, "original");
+    publishRelayRendezvous(directory, scope, authority.relay("workbench"));
+    const deadline = Date.now() + 15000;
+    let connected;
+    while (Date.now() < deadline) {
+      const status = value(await client.callTool({ name: "mcp_connection_status", arguments: {} }));
+      if (status.phase === "connected" && status.reconnects === 1) { connected = status; break; }
+      await pause(100);
+    }
+    assert(connected, "The actual stdio session must re-enroll with the successor native authority.");
+    assert.equal(transport.pid, pid);
+    const after = value(await client.callTool({ name: "check_version", arguments: {} }));
+    assert.equal(after.originalConnection.attribution.hostId, successorAttribution.hostId);
+    assert.notEqual(after.originalConnection.instanceId, before.originalConnection.instanceId);
+    assert.equal(after.runtime.extensionVersion, before.runtime.extensionVersion);
+    assert.equal(connected.uncertainCalls, 0); assert.equal(connected.automaticReplay, false);
+  });
 
 async function idleOwner(t) {
   const worker = spawn(process.execPath, ["-e", `
@@ -28,6 +90,22 @@ async function idleOwner(t) {
       if (req.url === "/host/switch") {
         mutations++;
         res.socket.destroy();
+        return;
+      }
+      if (req.url === "/host/empty-switch") {
+        mutations++;
+        res.writeHead(408);
+        res.end();
+        return;
+      }
+      if (req.url === "/host/truncated-probe") {
+        res.writeHead(200);
+        res.end("{");
+        return;
+      }
+      if (req.url === "/host/nonobject-probe") {
+        res.writeHead(200);
+        res.end("null");
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json",
@@ -76,12 +154,45 @@ test("private owner RPC does not reuse an idle socket whose timeout expired whil
   assert.equal(second.requests, 2);
 });
 
+test("public MCP relay does not reuse an expired idle socket or retry an admitted call", { timeout: 10000 }, async t => {
+  const endpoint = await idleOwner(t);
+  const first = await sharedManagedRequest(endpoint, "/shared/tools", { clientId: randomUUID() });
+  await endpoint.stall();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+  const second = await sharedManagedRequest(endpoint, "/shared/tools", { clientId: randomUUID() });
+  assert.equal(first.connections, 1); assert.equal(second.connections, 2);
+  assert.equal(second.requests, 2);
+});
+
 test("private owner RPC never replays an admitted mutation whose response connection is lost", { timeout: 10000 }, async t => {
   const endpoint = await idleOwner(t);
   await assert.rejects(requestCompatibilityOwner(endpoint, "/host/switch", {}), /Private owner request \/host\/switch failed/);
   const observed = await requestCompatibilityOwner(endpoint, "/host/probe", {});
   assert.equal(observed.mutations, 1);
   assert.equal(observed.requests, 2);
+});
+
+test("private owner RPC retains HTTP status for empty and malformed responses without replay", { timeout: 10000 }, async t => {
+  const endpoint = await idleOwner(t);
+  for (const [route, status, detail] of [
+    ["/host/empty-switch", 408, "empty JSON response"],
+    ["/host/truncated-probe", 200, "invalid JSON response"],
+    ["/host/nonobject-probe", 200, "expected a JSON object response"],
+  ]) {
+    await assert.rejects(requestCompatibilityOwner(endpoint, route, {}), error => {
+      assert(error instanceof CompatibilityPrivateResponseError);
+      assert.equal(error.status, status);
+      assert.equal(error.route, route);
+      assert(error.message.includes(`HTTP ${status}`));
+      assert(error.message.includes(detail));
+      assert(error.message.includes("No result was inferred or replayed"));
+      assert(!error.message.includes(endpoint.token));
+      return true;
+    });
+  }
+  const observed = await requestCompatibilityOwner(endpoint, "/host/probe", {});
+  assert.equal(observed.requests, 4);
+  assert.equal(observed.mutations, 1);
 });
 
 test("authenticated native and external peers share selection, writability, drain and honest Original attribution", { timeout: 120_000 }, async t => {
@@ -128,8 +239,18 @@ test("authenticated native and external peers share selection, writability, drai
   const script = join(f.base, "peer.mjs");
   await writeFile(script, `
 import { randomUUID } from "node:crypto";
+import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { joinCompatibilityGatewayPeer } from ${JSON.stringify(new URL("../dist/compatibility-gateway-coordination.js", import.meta.url).href)};
-let busy = false, confirmed = true, confirmations = 0;
+let busy = false, confirmed = true, confirmations = 0, probeUnavailable = false;
+const createServer = http.createServer;
+http.createServer = handler => createServer((req, res) => {
+  if (req.url === "/peer/probe" && probeUnavailable) {
+    res.writeHead(408); res.end(); return;
+  }
+  return handler(req, res);
+});
+syncBuiltinESMExports();
 const workbenchAttribution = { schema:"pkm.mcp.attribution/v1",source:"vscode-provider",scope:"shared-host",
 hostId:randomUUID(),editorSessionId:randomUUID(),extensionHostPid:process.pid };
 const host = { workbenchAttribution,chatAttribution:{...workbenchAttribution,source:"pkm-chat"},
@@ -141,6 +262,7 @@ process.on("message",async input=>{
 try {
  let result;
  if(input.command==="busy"){busy=input.value;result={};}
+ if(input.command==="probeUnavailable"){probeUnavailable=input.value;result={};}
  if(input.command==="confirm"){confirmed=input.value;result={};}
  if(input.command==="status")result={...await peer.status(),confirmations};
  if(input.command==="switch")result=await peer.approveSwitch(input.expected,input.target);
@@ -189,6 +311,70 @@ try {
   const ownerClients = await Promise.all(["workbench", "chat"].map(role => connect(role, owner.relay(role))));
   const peerClients = await Promise.all(["workbench", "chat"].map(role => connect(role, peer[role])));
   const call = (item, name, args = {}) => item.client.callTool({ name, arguments: args }, undefined, { timeout: 10_000 });
+  const staleClientId = randomUUID();
+  const enrolled = await sharedManagedRequest(peer.workbench, "/shared/enroll", { clientId: staleClientId });
+  await sharedManagedRequest(peer.workbench, "/shared/ack", {
+    clientId: staleClientId, dispatchGeneration: enrolled.dispatchGeneration,
+  });
+  const beforeStale = await owner.status();
+  const observedNow = Date.now;
+  const staleWarnings = [];
+  const warning = t.mock.method(console, "warn", (...args) => { staleWarnings.push(args.join(" ")); });
+  try {
+    Date.now = () => observedNow() + 6000;
+    const refused = await sharedManagedRequest(peer.workbench, "/shared/call", {
+      clientId: staleClientId, dispatchGeneration: enrolled.dispatchGeneration,
+      name: "note_modify", arguments: { slug: "Entry", content: "Freshness must not dispatch this mutation." },
+    });
+    assert.equal(refused.result.isError, true);
+    assert.match(JSON.stringify(refused.result), /no call dispatched/);
+    await sharedManagedRequest(peer.workbench, "/shared/call", {
+      clientId: staleClientId, name: "mcp_lifecycle_status", arguments: {},
+    });
+  } finally {
+    Date.now = observedNow;
+    warning.mock.restore();
+  }
+  assert.equal(staleWarnings.length, 1, "Repeated stale checks report one explicit, nonfatal refusal.");
+  const afterStale = await owner.status();
+  assert.equal(afterStale.phase, "accepting", "A verified probe restores admission without replacing custody.");
+  assert.equal(afterStale.uncertain, false);
+  assert.equal(afterStale.selectionRevision, beforeStale.selectionRevision);
+  assert.match(JSON.stringify(await call(peerClients[0], "note_read", { slug: "Entry" })), /Original business content/);
+  await rpc("busy", { value: true });
+  assert.equal((await owner.status()).backgroundActive, 1);
+  const custodyDirectory = join(f.root, ".pkm/state/compatibility-gateway");
+  const evidenceDirectory = join(custodyDirectory,
+    (await readdir(custodyDirectory)).find(name => name.startsWith("evidence-")));
+  const begins = await Promise.all((await readdir(evidenceDirectory)).filter(name => name.endsWith(".begin.json"))
+    .map(async name => JSON.parse(await readFile(join(evidenceDirectory, name), "utf8"))));
+  const background = begins.find(entry => entry.category === "operation" && entry.label.startsWith("peer-background:"));
+  assert(background);
+  const backgroundEnd = join(evidenceDirectory, background.id + ".end.json");
+  await rpc("probeUnavailable", { value: true });
+  try {
+    await assert.rejects(owner.status(), error => error instanceof CompatibilityParticipantFreshnessError
+      && error.cause instanceof CompatibilityPrivateResponseError && error.cause.status === 408);
+    const refused = await call(peerClients[0], "note_modify",
+      { slug: "Entry", content: "An unavailable probe must not dispatch or replay this mutation." });
+    assert.equal(refused.isError, true);
+    assert.match(JSON.stringify(refused), /no call dispatched/i);
+    await assert.rejects(stat(backgroundEnd), { code: "ENOENT" },
+      "A timed-out probe must not fabricate completion of admitted background work.");
+  } finally {
+    await rpc("probeUnavailable", { value: false });
+  }
+  const afterUnavailable = await owner.status();
+  assert.equal(afterUnavailable.phase, "accepting");
+  assert.equal(afterUnavailable.uncertain, false);
+  assert.equal(afterUnavailable.selectionRevision, beforeStale.selectionRevision);
+  assert.equal(afterUnavailable.backgroundActive, 1);
+  await assert.rejects(stat(backgroundEnd), { code: "ENOENT" });
+  await rpc("busy", { value: false });
+  assert.equal((await owner.status()).backgroundActive, 0);
+  await stat(backgroundEnd);
+  assert.match(JSON.stringify(await call(peerClients[0], "note_read", { slug: "Entry" })), /Original business content/);
+  await sharedManagedRequest(peer.workbench, "/shared/leave", { clientId: staleClientId });
   const versions = await Promise.all([...ownerClients, ...peerClients].map(item => call(item, "check_version").then(value)));
   assert.equal(new Set(versions.map(item => item.originalConnection.instanceId)).size, 4);
   assert.deepEqual(versions.map(item => item.originalConnection.attribution.hostId),
@@ -317,13 +503,20 @@ try {
   clients.push({ client: crashed, transport: crashedTransport });
   await crashed.connect(crashedTransport);
   assert.equal((await restarted.status()).members, 2);
-  process.kill(crashedTransport.pid, "SIGKILL"); // This fixture's own enrolled CLI, not a user process.
+  const failures = [];
+  const diagnostic = t.mock.method(console, "error", (...args) => { failures.push(args); });
+  const crashedPid = crashedTransport.pid;
+  process.kill(crashedPid, "SIGKILL"); // This fixture's own enrolled CLI, not a user process.
   let denied = false;
   for (let i = 0; i < 200 && !denied; i++) {
     try { await restarted.status(); } catch { denied = true; }
     if (!denied) await pause(10);
   }
   assert(denied, "A crashed peer must fence the shared root, not silently drop its work ledger.");
+  assert.equal(failures.length, 1, "Repeated probes must preserve the first causal diagnostic, not flood the log.");
+  assert.match(failures[0][1].message, new RegExp(`PID ${crashedPid}.*(?:check|probe) failed`));
+  assert(failures[0][1].cause instanceof Error, "The original failure must remain available in the private diagnostic.");
+  diagnostic.mock.restore();
   await assert.rejects(prepareCompatibilityGatewayAdmission(f.root, async () => { throw Error("Must not reclaim"); }), /requires recovery/);
   await assert.rejects(restarted.close(), /requires explicit recovery/); restartedClosed = true;
   assert.match(await readFile(join(f.root, ".pkm/state/compatibility-gateway/owner-pending.json"), "utf8"), /custody/);

@@ -7,6 +7,7 @@ const esbuild = require("esbuild");
 const { runtimeRelative, writeCompatibilityBridges, verifyLayout } = require("./organize-source");
 
 const distPath = path.join(__dirname, "..", "dist");
+require("./build-chat-plugin").buildChatPlugin();
 esbuild.buildSync({
   entryPoints: [path.join(__dirname, "..", "src", "runtime", "pkm-service-entry.ts")],
   bundle: true,

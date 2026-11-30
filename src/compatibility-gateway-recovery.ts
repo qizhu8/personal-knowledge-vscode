@@ -20,6 +20,13 @@ const markerSchema = z.strictObject({ schema: z.literal("pkm.compatibility-gatew
   recoverySchema: z.literal("pkm.compatibility-recovery/v1"), owner: z.uuid(),
   root: z.string(), device: z.string(), inode: z.string(), process: pinSchema,
   launchGrantSha256: z.string().regex(/^[a-f0-9]{64}$/) });
+const unknownReviewSchema = z.strictObject({
+  decision: z.literal("abandon-without-replay"),
+  operationIds: z.array(z.uuid()).min(1).max(256)
+    .refine(ids => new Set(ids).size === ids.length, "Operation identities must be unique."),
+  reason: z.string().trim().min(1).max(4096),
+});
+export type CompatibilityGatewayUnknownReview = z.infer<typeof unknownReviewSchema>;
 
 /** Absence alone is insufficient: a different boot, replaced PID or unreadable procfs is not death proof. */
 async function processState(pin: z.infer<typeof pinSchema>) {
@@ -87,7 +94,7 @@ export async function inspectCompatibilityGatewayRecovery(root: string) {
   if ([...ends].some(id => !begins.has(id))) throw new Error("Recovery terminal has no admission evidence.");
   const outstanding = [...begins.values()].filter(event => !ends.has(event.id));
   const processes = await Promise.all([{ label: "custody-owner", process: marker.process },
-    ...outstanding.filter(event => event.category === "participant")].map(async event => ({
+    ...outstanding].map(async event => ({
     label: event.label, process: event.process, state: await processState(event.process),
   })));
   const unresolved = outstanding.filter(event => event.category === "operation")
@@ -107,7 +114,9 @@ export async function inspectCompatibilityGatewayRecovery(root: string) {
   return { schema: "pkm.compatibility-recovery-review/v1" as const, root, owner: marker.owner,
     device: marker.device, inode: marker.inode, processes, unresolved, blockers, files,
     reviewSha256: hash(JSON.stringify({ root, device: marker.device, inode: marker.inode, files, processes, unresolved, blockers })),
-    recoverable: reasons.length === 0, reasons, automaticReplay: false };
+    recoverable: reasons.length === 0,
+    abandonableUnknown: unresolved.length > 0 && processes.every(item => item.state === "dead") && blockers.length === 0,
+    reasons, automaticReplay: false };
 }
 
 async function syncDirectory(path: string) {
@@ -116,8 +125,10 @@ async function syncDirectory(path: string) {
 }
 
 /** Exact confirmation is revalidated under both kernel guards; release is a final atomic marker archive. */
-export async function recoverCompatibilityGateway(root: string, reviewSha256: string) {
+export async function recoverCompatibilityGateway(root: string, reviewSha256: string,
+  unknownReview?: CompatibilityGatewayUnknownReview) {
   if (!/^[a-f0-9]{64}$/.test(reviewSha256)) throw new Error("An explicit inspect review SHA-256 confirmation is required.");
+  const decision = unknownReview === undefined ? undefined : unknownReviewSchema.parse(unknownReview);
   const { directory } = await compatibilityGatewayRootDirectory(root);
   const guard = await acquireSharedManagerControlGuard(join(directory, "owner.guard"));
   let fence: Awaited<ReturnType<typeof acquireLinuxRootWriterFence>> | undefined;
@@ -126,7 +137,11 @@ export async function recoverCompatibilityGateway(root: string, reviewSha256: st
       guard.assertHeld(); fence?.assertHeld();
       const review = await inspectCompatibilityGatewayRecovery(root);
       if (review.reviewSha256 !== reviewSha256) throw new Error("Recovery review changed; inspect and confirm again.");
-      if (!review.recoverable) throw new Error(`Recovery refused:\n${review.reasons.join("\n")}`);
+      if (decision && (decision.operationIds.length !== review.unresolved.length
+        || !review.unresolved.every(item => decision.operationIds.includes(item.id))))
+        throw new Error("UNKNOWN review must explicitly name exactly all unresolved operations; inspect and confirm again.");
+      if (!review.recoverable && !(decision && review.abandonableUnknown))
+        throw new Error(`Recovery refused:\n${review.reasons.join("\n")}`);
       return review;
     };
     await check();
@@ -135,7 +150,15 @@ export async function recoverCompatibilityGateway(root: string, reviewSha256: st
     const archive = join(directory, `recovered-${review.owner}-${randomUUID()}`);
     await mkdir(archive, { mode: 0o700 });
     const receipt = await open(join(archive, "review.json"), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { await receipt.writeFile(JSON.stringify(review, null, 2)); await receipt.sync(); } finally { await receipt.close(); }
+    const unknownResolution = decision ? {
+      schema: "pkm.compatibility-unknown-resolution/v1" as const,
+      ...decision, effects: "UNKNOWN" as const, reviewSha256, reviewedAt: new Date().toISOString(),
+      automaticReplay: false,
+    } : undefined;
+    try {
+      await receipt.writeFile(JSON.stringify({ ...review, ...(unknownResolution ? { unknownResolution } : {}) }, null, 2));
+      await receipt.sync();
+    } finally { await receipt.close(); }
     await syncDirectory(archive);
     await syncDirectory(directory);
     // Recheck after all asynchronous preparation. The original evidence directory is retained.
@@ -147,6 +170,7 @@ export async function recoverCompatibilityGateway(root: string, reviewSha256: st
     await rename(join(directory, "owner-pending.json"), join(archive, "owner-pending.json"));
     await syncDirectory(archive);
     await syncDirectory(directory);
-    return { recovered: true, archive, reviewSha256, automaticReplay: false };
+    return { recovered: true, archive, reviewSha256, automaticReplay: false,
+      abandonedUnknown: decision ? review.unresolved : [] };
   } finally { try { await fence?.release(); } finally { await guard.release(); } }
 }

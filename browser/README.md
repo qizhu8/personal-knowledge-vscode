@@ -1,5 +1,120 @@
 # Browser migration boundary
 
+## Product release identity
+
+Chat credit limiting is opt-in. `personalKnowledge.apiChatActivityCreditLimit`
+defaults to `0` (unlimited); a positive integer enables a per-response credit
+limit. Per-Chat overrides are preserved, and legacy `-1` still means unlimited.
+The UI saves `0` for Unlimited. Disabling credit limiting does not disable
+token, time, permission or provider limits, or stop recording reported usage.
+
+When an explicit Task or debug request stops after the permitted convergence
+recovery, its terminal diagnostic retains the actual stop reason, round and
+repeat count rather than replacing them with a generic unfinished-work error.
+Partial output and original tool results remain available for reconciliation;
+the stop neither grants acceptance nor automatically continues or replays work.
+
+Persistent shared-manager MCP relays ACK the exact generation/build/catalog.
+After a handoff, an old-ticket call returns a not-committed MCP tool error and
+refreshes the catalog for a later explicit call; the failed call is not resent.
+Admission errors use text error content rather than a success-shaped structured
+result, so strict capability output-schema validation does not hide the refusal.
+Private owner/peer RPC errors retain the HTTP status and route even when the
+response is empty or malformed JSON. They do not infer a completed operation,
+retry a mutation, or echo the raw response body into diagnostics.
+
+Chat's `find_web_research_tools` discovers selected, registered web-search/fetch
+providers and exact schemas; `invoke_web_research_tool` uses that provider through
+the existing Chat approval and native confirmation path. Discovery itself sends
+no network request. Enable a provider in Chat Tools first; local PKM search is not
+web research. Results preserve bounded original text and source URLs, explicitly
+mark truncation, and remain untrusted evidence. Calls are not automatically
+retried, including attempts made through the generic native-tool entry point.
+Native web-provider response waits have a 60-second deadline after approval;
+timeout cancels the native token and reports possible execution, not empty
+successful results. Inspect the provider before deciding on an explicit new call.
+An active approval may change the request's permission policy, but cannot
+retarget its owning Host or trust/workspace environment. Cross-window environment
+identity is not permission to transfer an in-flight request.
+
+With `spawn_workers` enabled, Chat can discover available models using
+`list_worker_models` and select an exact `tasks[].modelId` for independent
+specialist research or read-only exploration (`writeScope: []`). Omission
+preserves the manager model. Model selection never changes existing assigned
+Chats. An unavailable requested model rejects the whole batch before any
+worker reservation or inference; no substitute model is selected.
+Discovery reports transport-supported modalities, not capabilities inferred
+from model names. Raw audio is not currently supported by these Chat transports,
+even when a Gemini model appears in the catalog.
+
+Workspace `find_files` and `search_text` discovery is bounded to 30 seconds.
+Timeout and caller cancellation cancel the native search token; neither reports
+an empty successful search. Globs remain relative to the selected workspace;
+use an authorized absolute `read_file` path for a separate implementation root.
+
+Chat library rows support selection of up to 100 Chats. Batch Trash and
+permanent deletion require one exact-target confirmation and report
+individual failures without stopping running work. Trash remains
+restorable; permanent deletion retains Task Session evidence and durable
+pending cleanup when later cleanup fails.
+
+Activity defaults to current/recent recorded events, with older completed
+events omitted from the default DOM but available through Full history.
+Running, waiting, failed and other unresolved events remain visible, as
+do explicitly expanded details. The view does not invent progress or
+remove authoritative history.
+
+Canonical managed relay calls carry a server-issued dispatch generation
+(selection revision, backend generation/build, and tool catalog SHA-256).
+After a coordinated switch, old acknowledgments are quarantined at the
+actual server dispatch boundary, including a second check after durable
+admission. Connected relays verify and acknowledge the successor catalog
+before new work; offline clients cannot dispatch until they do so.
+No business call is automatically replayed. This does not yet automate
+installation or retirement of Remote-SSH extension hosts.
+
+The private compatibility service log preserves the first selection failure
+and its cause, including participant ID/PID or the disconnected management
+route. Repeated probes do not replace that diagnostic. Failure still fences
+dispatch and requires reviewed recovery; logging does not clear custody.
+An explicit non-committed business refusal is reported to the caller without
+disconnecting the relay. Credential rejection still blocks it, and a lost
+business response still retains an uncertain receipt without replay.
+A received manager unknown-outcome receipt also remains recorded, but is not
+misreported as connection loss. The manager still fences work until explicit
+reconciliation and recovery; the relay never resubmits the failed call.
+
+PKM is one product. The rearchitected extension follows the `5.x` release line;
+its backend/MCP follows `3.x`, succeeding the original `2.19.0` backend. Public
+server identities are `pkm`, not a parallel `pkm-v5` product. The first merged
+candidate is Extension `5.0.5` with Backend/MCP `3.0.0`. Component schema versions,
+persisted ownership IDs and protocol IDs remain independent and unchanged.
+Historical `0.1.0` manifests remain readable for explicitly verified immutable
+fixtures; newly staged releases identify as `3.0.0`.
+
+Extension `5.0.6` fixes asynchronous SDK continuation admission: context planning
+and durable sent receipts finish before queued usage, output or tool execution
+is processed. A rejected preparation still stops the attempt without dispatching
+the next tool; budget checks and recorded usage are not relaxed.
+
+Extension `5.0.7` distinguishes expired participant freshness from lost custody.
+An expired cache refuses new dispatch until a verified probe, without permanently
+closing the shared selection or participant authority. Failed authentication,
+process pins, custody checks and probes still fail closed. No refused call is
+replayed, and successful refresh does not replace the generation or custody.
+
+Source-helper Memory and held-Script regressions stage and verify private
+production-shaped payloads, with module-level teardown after all consumers.
+They require an explicit `PKM_TEST_PYTHON`; held-Script also requires
+`PKM_LEGACY_VSIX` for the independently pinned original `4.0.22` package and
+the authentic sealed `e876` parser archive. Missing historical inputs remain
+unverified, not a successful installed or live qualification.
+
+An isolated deployment still reports its actual capability and isolation limits.
+Renaming a server does not migrate storage, grant execution permissions, or
+authorize replacement of the live Knowledge Root. Remove a duplicate client
+registration only after the canonical `pkm` registration has been verified.
+
 The native Settings **MCP > Live backend** card and target list show the
 verified MCP protocol version, separately from the extension version.
 Generation identifiers and build SHA256 values are available under the
@@ -398,6 +513,121 @@ retry requires the original request still to be available in memory; an orphan
 pin cannot reconstruct that body.
 
 ## Native Chat continuity
+
+### Experimental native Chat plugin iteration
+
+When native Chat is enabled, it loads its bundled engine and versioned UI by
+default; development mode is not required. The separate-process engine owns
+tool-loop decisions, context selection/refinement orchestration, bounded final
+summary projection, and work/debug convergence decisions. HTTP, native VS Code
+and Copilot SDK transport, credentials, token counters, source reads/validation,
+tool permissions/effects, storage and authoritative goal state remain host-owned.
+This is the Chat plugin boundary, not conversion of every non-core feature.
+
+After that bootstrap, compatible engine/UI changes need no VSIX rebuild:
+
+On Linux, the official installer can recreate bundle directories with its
+process umask even when the packaged files retain private permissions. If Chat
+reports `Chat plugin directory must be owner-controlled`, verify that the
+installed `dist/chat-plugin` and `dist/chat-plugin/ui` directories belong to
+the current user, then set those two directories to mode `0700` before reloading.
+Do not relax plugin ownership, symlink or digest checks to work around this.
+
+1. Install the distinct 5.0.4 bootstrap once and reload its window. On Linux,
+   run the official installer under `umask 077` so it creates private bundle
+   directories. Enable
+   `personalKnowledge.apiChatPluginDevelopment` to expose trusted external
+   staging/switching commands; changing this flag needs no further restart.
+   In `legacy`, run `npm run build:chat-plugin -- --out /absolute/dev/bundle --version 1.0.1`.
+2. Run `personalKnowledge.stageChatPlugin`, select that directory and explicitly
+   approve trusted-code execution. This verifies digests, syntax, engine/UI ABIs
+   and disposable loop, context, summary and convergence probes before activation.
+3. Run `personalKnowledge.activateChatPlugin`. Existing requests retain their
+   admitted engine digest, including nested inference and SDK summaries in that
+   active attempt; new attempts use the new selection.
+   Attached Chat views refresh their interface without replacing Chat storage,
+   creating a new Chat/window or granting permissions. Hot refresh restores the
+   current Chat/library screen and drafts; ordinary window Reload keeps its
+   existing startup behavior.
+
+### Native MCP connection continuity
+
+The 5.0.4 native relay can reconnect an existing stdio MCP session after its
+authorized host publishes a replacement endpoint. It verifies a private,
+canonical, owner-controlled rendezvous, a live publisher process pin, the same
+account/target, Knowledge Root inode, window slot, role and permission fingerprint,
+compatible relay protocol, and unchanged tool catalog. A different root, role,
+permission scope or catalog requires explicit client refresh/authorization.
+It does not discover another window or fall back to an unrelated MCP server.
+
+Active requests retain their original endpoint. A failed business request is
+never retried: a lost response produces an unknown-outcome receipt with an
+argument hash, not raw arguments. Receipts persist across relay restarts and
+are not deleted by diagnostic rotation. Explicit quiescence prevents reconnect.
+Re-enrollment is bounded to five attempts per publication with exponential
+backoff; no automatic recovery of dead custody or unresolved writes occurs.
+
+`mcp_connection_status` reports the current session's connection phase, last
+observed service phase, reconnect count, in-flight calls, uncertain receipts and
+private diagnostic location without making a business call. This is distinct
+from backend `mcp_lifecycle_status` and VS Code's automatic live-tools readiness.
+Connection logs include request IDs, operation names, argument hashes, failure
+and reconnect timing, and old/new service IDs; tokens and business bodies are
+not logged. The relay uses fresh HTTP connections, not expired idle sockets.
+
+Qualification includes the same actual stdio client across native Original
+authority replacement, lost-response/no-replay and authorization rejection
+cases. Installed core Chat qualification also keeps an external MCP client
+alive across the real window Reload and verifies successor attribution.
+4. Inspect `personalKnowledge.chatPluginStatus` and the PKM diagnostic log.
+   `personalKnowledge.rollbackChatPlugin` changes the selection only; it does
+   not roll back data or replay completed/unknown operations.
+
+The manifest uses `pkm.chat.plugin/v1`, `pkm.chat.engine/v2` and
+`pkm.chat.ui/v1`, SHA-256 digests, a standalone `engine.cjs`, and four UI files:
+`api-chat.html`, `api-chat.js`, `api-chat.css`, `api-chat-library.js`.
+Shared renderer libraries remain versioned with the bootstrap host. Candidates
+are copied to owner-controlled, digest-addressed storage before use. Bad ABI,
+changed bytes, stale selection, trust revocation and process loss fail explicitly,
+without a silent baseline fallback or automatic retry.
+Selection is machine-local and workspace-scoped. A cross-process host lock and
+durable selection check reject another window's stale switch; abandoned locks
+require explicit inspection, not automatic lock clearing.
+
+**A separate process is not an OS security sandbox.** Only stage trusted code;
+it runs as the extension host's OS user. The child does not inherit the host's
+credential environment. The manifest itself cannot grant tool access. Trace
+records include version/digest, attempt/resource IDs, operation timings and IPC
+byte counts, switching and failure. Child stderr is retained in private
+`chat-plugins/<workspace>/diagnostics` files, with their locations in the PKM log.
+Original results continue using the durable Chat log. Final-summary evidence is
+also archived under private workspace-scoped `evidence/<chatId>/<responseId>`
+diagnostics, labelled with its owning Chat, response and attempt. The model gets
+at most 12,000 UTF-8 bytes of hashed descriptors/excerpts, omission counts and an
+archive reference, never all accumulated raw receipts. Recorded is not successful
+or accepted; missing/omitted outcomes remain unknown. These diagnostic archives
+are retained Task evidence, not Chat-library rows: deleting a Chat or switching
+plugins does not purge them. Retire them only through explicitly authorized
+diagnostic cleanup, never automatic plugin rollback.
+An idle plugin has no engine process. New-generation selection and rollback
+survive a host restart; in-flight requests are not automatically resumed.
+
+`personalKnowledge.apiChatEnabled=false` skips the native PKM Chat host, commands,
+view registration and model discovery on next activation, preserving saved data.
+It does not disable Chatroom, ordinary local Browser Notes access or MCP routing.
+New independent HTTPS **Chat** setup requires the Chat host enabled. This is not
+yet a generic optional-plugin conversion of every non-core feature.
+
+Validation: `npm run build`, `npm run test:chat-plugin`, existing context
+contracts/mechanisms, the `test-api-chat.js --transports-only` selector, and Chat
+lifecycle/health/model-picker/UI-build tests. Installed qualification uses
+`tests/installed-compatibility-chat.mjs --chat-core --chat-plugin` with an explicit
+candidate VSIX path and SHA-256. Its synthetic plugin dialogs are deterministic
+test inputs; the installed commands, same-host UI refresh, rollback, saved Chat
+data and real window Reload are exercised. It is not a permission-inheritance
+qualification. The previously qualified 5.0.2 VSIX remains unchanged.
+
+### Server-owned transcript continuity
 
 Selecting a Chat or using its **Reconnect updates** button reloads the
 server-owned transcript and pages `chat.turn.list` oldest first. An active turn

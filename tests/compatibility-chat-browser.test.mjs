@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { mkdir, readFile, writeFile, rm, symlink, readdir } from "node:fs/promises";
 import { join, resolve, extname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -13,7 +14,7 @@ import { stageCompatibilityMcp } from "../scripts/stage-compatibility-mcp.mjs";
 import { createOriginalBrowserRoute } from "../dist/browser-original-owner.js";
 import { compatibilityMcpValue } from "./compatibility-mcp-fixture.mjs";
 
-const original = resolve(process.env.PKM_COMPATIBILITY_EXTENSION || "../personal-knowledge-vscode");
+const original = resolve(process.env.PKM_COMPATIBILITY_EXTENSION || fileURLToPath(new URL("../legacy", import.meta.url)));
 const require = createRequire(join(original, "package.json"));
 const python = process.env.PKM_TEST_PYTHON || require("./tests/dev-paths.js").testPython;
 const { WebSocketServer } = require("ws");
@@ -190,7 +191,11 @@ export {apiChatSessionHarnessSnapshot,verifyHarnessArtifacts} from ${JSON.string
     secrets: { get: async () => "isolated-gateway-provider" },
     globalState: { get: (key, fallback) => state.get(key) ?? fallback, update: async (key, value) => { state.set(key, value); } },
     workspaceState: { get: (key, fallback) => state.get(key) ?? fallback, update: async (key, value) => { state.set(key, value); } } };
-  provider = new api.ApiChatView(context, undefined, async () => {}, () => selected);
+  provider = new api.ApiChatView(context, undefined, async () => {}, () => ({
+    ...selected.launch, version: target.expectedVersion, generation: stage.generation,
+    runtimeBuild: stage.runtimeBuild, originalBuild: stage.legacyBusinessBuild,
+    assertCurrent: selected.gateway.assertCurrent,
+  }));
   const posts = [];
   let socket;
   function send(message) {

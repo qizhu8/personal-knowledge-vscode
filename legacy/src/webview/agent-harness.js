@@ -209,7 +209,7 @@
     };
     let args = parse(call.arguments), name = call.name;
     if (!object(args)) return undefined;
-    if (name === 'invoke_vscode_tool') {
+    if (name === 'invoke_vscode_tool' || name === 'invoke_web_research_tool') {
       name = args.name;
       args = args.input;
       if (typeof name !== 'string' || !object(args)) return undefined;
@@ -276,7 +276,7 @@
     if (call.name === 'save_file' && path) return label('Save {path}', { path });
     if (call.name === 'list_directory' && path) return label('List directory {path}', { path });
     if (call.name === 'run_process' && typeof args.program === 'string') return label('Run {program}', { program:args.program });
-    if (call.name === 'invoke_vscode_tool' && typeof args.name === 'string') return label('Invoke {tool}', { tool:args.name });
+    if ((call.name === 'invoke_vscode_tool' || call.name === 'invoke_web_research_tool') && typeof args.name === 'string') return label('Invoke {tool}', { tool:args.name });
     return label('{tool}', { tool:call.name });
   }
 

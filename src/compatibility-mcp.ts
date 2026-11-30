@@ -7,6 +7,7 @@ import type { ChildProcess } from "node:child_process";
 import { z } from "zod";
 import { startNativePublicMcp, type NativePublicBackend, type NativePublicCatalog } from "./native-public-mcp.js";
 import { createNativePublicStdio } from "./native-public-mcp-stdio.js";
+import { backendVersion } from "./public-identity.js";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const file = z.strictObject({ path: z.string().min(1), sha256: digest });
@@ -57,7 +58,7 @@ export async function connectCompatibilityMcp(input: unknown, launch?: { attribu
   pinnedFile(config.supervisor, 1024 * 1024);
   pinnedFile(config.legacy.launcher, 1024 * 1024);
   if (!lstatSync(realpathSync(config.python)).isFile()) throw new Error("COMPATIBILITY_PYTHON_UNAVAILABLE");
-  const client = new Client({ name: "pkm-v5-original-business-adapter", version: "0.1.0" });
+  const client = new Client({ name: "pkm-original-business-adapter", version: backendVersion });
   const transport = new StdioClientTransport({
     command: config.python,
     args: ["-B", config.supervisor.path, config.python, "-B", config.legacy.launcher.path],
@@ -309,7 +310,7 @@ export async function startCompatibilityMcp(input: unknown) {
   try {
     const boundary = createNativePublicStdio();
     const manifest = { schema: "pkm.mcp.lifecycle/v1", managedRoot: config.managedRoot,
-      generation: config.gateway.generation, runtimeBuild: config.gateway.runtimeBuild, version: "0.1.0",
+      generation: config.gateway.generation, runtimeBuild: config.gateway.runtimeBuild, version: backendVersion,
       components: adapter.originalVersion.components, enabledFeatureDomains: [] };
     const server = await startNativePublicMcp(adapter.backend, {
       writable: config.writable, manifest, catalogProfile: "original-full", adapterCatalog: adapter.catalog,

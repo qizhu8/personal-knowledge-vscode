@@ -16,6 +16,7 @@ coverage/
 /tests/.original-recovery-planner-*/
 /tests/.action-pure-*/
 /tests/.installed-host-*/
+/tests/.distinct-runtime-*/
 /next-step/
 /retrieval-solutions/
 *.tsbuildinfo

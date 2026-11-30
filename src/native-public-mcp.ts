@@ -7,7 +7,7 @@ import type { JsonSchemaValidator } from "@modelcontextprotocol/sdk/validation";
 import contracts from "./native-public-mcp-contracts.js";
 import { NativePublicMcpLifecycle } from "./native-public-mcp-lifecycle.js";
 import { todoCapabilities } from "./domain/legacy-mcp-registry.js";
-import { publicName } from "./public-identity.js";
+import { publicName, backendVersion } from "./public-identity.js";
 import { createNativePublicStdio } from "./native-public-mcp-stdio.js";
 import type { DeploymentIntegrity } from "./deployment-integrity.js";
 import { originalPublicMcpContracts } from "./native-public-original-mcp-contracts.js";
@@ -389,7 +389,7 @@ Browse this paged action catalog when search keywords are unknown. For document 
         throw new Error("INVALID_ARGUMENT: Pin version 1 and provide object arguments");
       const args = parse(name, definition.inputSchema, input ?? {});
       if (name === "check_version") return result({
-        name: options.serverName ?? publicName, version: "0.1.0", components: options.manifest.components,
+        name: options.serverName ?? publicName, version: backendVersion, components: options.manifest.components,
         enabled_feature_domains: [], capabilities: ["managed-lifecycle-v1"], experimental: true, runtime: lifecycle.status(),
         ...(options.availability ? { availability: options.availability } : {}),
         ...(options.adapterIdentity ? { backend: options.adapterIdentity } : {}),
@@ -451,7 +451,7 @@ export async function startNativePublicMcp(backend: NativePublicBackend,
   const stdio = transport ? boundary : createNativePublicStdio();
   const wire = transport ?? stdio!.transport;
   const facade = createNativePublicFacade(backend, options);
-  const server = new Server({ name: options.serverName ?? publicName, version: "0.1.0" },
+  const server = new Server({ name: options.serverName ?? publicName, version: backendVersion },
     { capabilities: { tools: {} }, ...(facade.instructions ? { instructions: facade.instructions } : {}) });
   server.oninitialized = () => options.deployment?.initialized();
   server.setRequestHandler(ListToolsRequestSchema, async () => options.deployment

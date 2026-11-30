@@ -107,11 +107,15 @@ document.querySelectorAll('.workspace-button').forEach(button => button.addEvent
   const workspace = button.dataset.workspace;
   loadProfileEvent('webview.workspace.clicked', { workspace, surface:state.tab });
   const persisted = vscode.getState()?.workspaceRoutes?.[workspace];
-  const tab = workspaceSurfaces[workspace]?.includes(persisted) ? persisted : workspaceDefaultSurface[workspace];
+  const preferred = workspaceSurfaces[workspace]?.includes(persisted) ? persisted : workspaceDefaultSurface[workspace];
+  const tab = !disabledApplicationTabs.includes(preferred) ? preferred
+    : workspaceSurfaces[workspace]?.find(candidate => !disabledApplicationTabs.includes(candidate));
+  if (!tab) { ask('openApplications', {}); return; }
   document.querySelector(`.tab[data-tab="${tab}"]`)?.click();
 }));
 document.querySelectorAll('.tab').forEach(t =>
   t.addEventListener('click', () => {
+    if (disabledApplicationTabs.includes(t.dataset.tab)) return;
     loadProfileEvent('webview.tab.clicked', { workspace:workspaceForTab(t.dataset.tab), surface:t.dataset.tab });
     capturePanelViewState();
     setEmbeddedActionsVisible(t.dataset.tab);
@@ -244,7 +248,7 @@ function updatePaperChrome() {
     add.innerHTML = uiIcon('add', nouns[state.tab] || 'Add');
     add.title = 'Create a new ' + (nouns[state.tab] || 'item');
   }
-  document.getElementById('btn-paper-graph').style.display = on ? '' : 'none';
+  document.getElementById('btn-paper-graph').style.display = on && applicationVisualizationEnabled ? '' : 'none';
   relayoutTopbar();
 }
 

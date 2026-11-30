@@ -116,8 +116,11 @@ process.send({startupError:error.message});process.disconnect();});
     const launch = await worker.rpc("launch", { role });
     const transport = new StdioClientTransport({ ...launch, stderr: "pipe" });
     const client = new Client({ name: role, version: "1" });
+    let diagnostic = "";
+    transport.stderr?.on("data", bytes => { diagnostic = (diagnostic + bytes).slice(-6000); });
     const item = { client, transport }; clients.push(item);
-    await client.connect(transport);
+    try { await client.connect(transport); }
+    catch (error) { throw new Error(`${error.message}\n${diagnostic}`, { cause: error }); }
     return item;
   }
   const call = (item, name, args = {}) => item.client.callTool({ name, arguments: args }, undefined, { timeout: 30_000 });

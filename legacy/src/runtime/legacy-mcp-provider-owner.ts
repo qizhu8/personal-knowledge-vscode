@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { createNextMcpOwnerBroker } from "./next-mcp-owner-broker";
 
-type Broker = Awaited<ReturnType<typeof createNextMcpOwnerBroker>>;
+type Broker = Pick<Awaited<ReturnType<typeof createNextMcpOwnerBroker>>,
+  "status" | "definitionEnvironment" | "checkVersion" | "retire" | "dispose">;
 
 /** Owns provider incarnations individually; a stale retirement can never target a successor. */
 export async function createLegacyMcpProviderOwner(createBroker: () => Promise<Broker>) {
@@ -25,17 +26,20 @@ export async function createLegacyMcpProviderOwner(createBroker: () => Promise<B
     definitionEnvironment(id: string) {
       return check(id).broker.definitionEnvironment();
     },
+    checkVersion(id: string, signal: AbortSignal) {
+      return check(id).broker.checkVersion(signal);
+    },
     async retire(id: string, approve: (signal: AbortSignal) => Promise<boolean>, timeoutMs?: number) {
       const target = check(id);
       if (busy) throw new Error("A provider handoff is already in progress.");
       busy = true;
       try {
-        const result = await target.broker.drainLegacyAndClose(approve, timeoutMs);
+        const result = await target.broker.retire(approve, timeoutMs);
         if (disposed || current !== target) throw new Error("Provider ownership changed during handoff.");
         return result;
       } finally { busy = false; }
     },
-    async restart(id: string) {
+    async restart(id: string, replacement = createBroker) {
       const target = check(id);
       if (sealed) throw new Error("The provider owner is sealed for host shutdown.");
       if (busy || target.broker.status().state !== "stopped")
@@ -43,7 +47,7 @@ export async function createLegacyMcpProviderOwner(createBroker: () => Promise<B
       busy = true;
       let next: Broker | undefined;
       try {
-        next = await createBroker();
+        next = await replacement();
         if (disposed || current !== target) throw new Error("Provider ownership changed during restart.");
         if (next.status().state !== "accepting") throw new Error("Replacement provider is not accepting.");
         current = { id: randomUUID(), broker: next };

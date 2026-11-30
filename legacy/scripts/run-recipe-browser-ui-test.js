@@ -6,6 +6,7 @@ const path = require("path");
 const root = path.join(__dirname, "..");
 const port = 4179;
 const origin = `http://127.0.0.1:${port}`;
+const testArguments = process.argv.length > 2 ? process.argv.slice(2) : ["tests/test-recipe-browser-ui.py"];
 const startedAt = Date.now();
 let serverReadyAt = 0;
 let phase = "starting preview server";
@@ -22,8 +23,8 @@ const server = spawn(process.execPath, [path.join(__dirname, "release-preview-se
 });
 
 let serverOutput = "";
-server.stdout.on("data", chunk => { serverOutput += chunk; });
-server.stderr.on("data", chunk => { serverOutput += chunk; });
+server.stdout.on("data", chunk => { serverOutput = (serverOutput + chunk).slice(-16384); });
+server.stderr.on("data", chunk => { serverOutput = (serverOutput + chunk).slice(-16384); });
 
 function waitForServer(attempt = 0) {
   return new Promise((resolve, reject) => {
@@ -44,7 +45,7 @@ function runTest() {
   phase = "running Chromium scenarios";
   console.log(`[recipe-browser-ui] phase=${phase}`);
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.PYTHON || "python", ["tests/test-recipe-browser-ui.py"], {
+    const child = spawn(process.env.PKM_TEST_PYTHON || process.env.PYTHON || "python", testArguments, {
       cwd: root,
       env: { ...process.env, PKM_PREVIEW_URL: origin },
       stdio: "inherit"
@@ -62,7 +63,7 @@ function runTest() {
     await runTest();
     const summary = {
       schema: "pkm.browser-suite-timing/v1",
-      suite: "recipe-panel",
+      suite: testArguments[0] === "tests/test-recipe-browser-ui.py" ? "recipe-panel" : testArguments[0],
       previewStartupMs: serverReadyAt - startedAt,
       chromiumScenariosMs: Date.now() - serverReadyAt,
       durationMs: Date.now() - startedAt,

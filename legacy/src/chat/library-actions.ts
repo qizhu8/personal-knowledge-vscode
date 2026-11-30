@@ -25,7 +25,7 @@ async function chooseChatGroup(store: ApiChatStore, host: Pick<typeof vscode, "w
   } finally { picker.dispose(); }
 }
 
-export async function handleChatLibraryAction(message: { type?: string; id?: string; value?: string | boolean }, store: ApiChatStore,
+export async function handleChatLibraryAction(message: { type?: string; id?: string; ids?: string[]; value?: string | boolean }, store: ApiChatStore,
   host: Pick<typeof vscode, "window">, isRunning: (id: string) => boolean, forget: (id: string) => void, deleted?: (id: string, namespace: string) => void | Promise<void>,
   removed?: (id: string) => void | Promise<void>): Promise<void> {
   const id = String(message.id);
@@ -40,6 +40,36 @@ export async function handleChatLibraryAction(message: { type?: string; id?: str
     await store.libraryMutation("finish-delete", chatId);
   });
   switch (message.type) {
+    case "trashChats": case "deleteChats": {
+      if (!Array.isArray(message.ids) || !message.ids.length || message.ids.length > 100
+        || new Set(message.ids).size !== message.ids.length
+        || message.ids.some(value => typeof value !== "string" || !/^[a-f0-9-]{36}$/.test(value)))
+        throw new Error("Select between 1 and 100 distinct Chats.");
+      const targets = [...message.ids];
+      const permanent = message.type === "deleteChats";
+      const label = permanent ? "Delete selected permanently" : "Move selected to Trash";
+      const choice = await host.window.showWarningMessage(
+        `${label} (${targets.length})?\n${targets.join("\n")}\nTask Session evidence is preserved. Running Chats are not stopped.`
+        + (permanent ? " Already deleted Chats cannot be restored if cleanup fails." : " Chats in Trash can be restored."),
+        { modal: true }, label);
+      if (choice !== label) return;
+      const results: string[] = [];
+      let failures = 0;
+      for (const chatId of targets) {
+        try {
+          if (isRunning(chatId)) throw new Error("Stop the running Chat first; no work was cancelled.");
+          if (permanent) await deleteOne(chatId);
+          else { await store.libraryMutation("trash", chatId); await removed?.(chatId); forget(chatId); }
+          results.push(`${chatId}: ${permanent ? "deleted and cleanup completed" : "moved to Trash"}`);
+        } catch (error) {
+          failures++;
+          results.push(`${chatId}: FAILED: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (failures) throw new Error(`Chat batch partially completed (${targets.length - failures}/${targets.length}). Inspect each result before explicitly retrying:\n${results.join("\n")}`);
+      await host.window.showInformationMessage(`Chat batch completed (${targets.length}/${targets.length}):\n${results.join("\n")}`);
+      return;
+    }
     case "groupCreate": {
       const name = await host.window.showInputBox({ title: "New Chat group", ignoreFocusOut: true });
       if (name !== undefined) store.library.createGroup(name); return;

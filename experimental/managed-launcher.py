@@ -232,7 +232,7 @@ def verify(root, generation):
         fail("linked manifest")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (manifest.get("schema") != SCHEMA or manifest.get("generation") != generation
-            or manifest.get("managedRoot") != str(root) or manifest.get("version") != "0.1.0"
+            or manifest.get("managedRoot") != str(root) or manifest.get("version") not in ("0.1.0", "3.0.0", "3.0.1", "3.0.2", "3.0.3")
             or manifest.get("components") != COMPONENTS or manifest.get("enabledFeatureDomains") != []
             or manifest.get("experimental") is not True):
         fail("ownership or experimental claims")

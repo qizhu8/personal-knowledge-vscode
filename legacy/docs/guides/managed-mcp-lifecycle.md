@@ -6,6 +6,77 @@ The fixtures use the shared dev venv `~/pkm-envs/personal-knowledge-vscode-dev` 
 FastMCP available. All server instances and generations belong to isolated test
 directories; this command does not upgrade or reconnect production clients.
 
+## Native runtime hot switching (Linux, opt-in)
+
+Run **PKM: Enable MCP Runtime Hot Switching** once and confirm the window reload.
+This profile then owns the native `pkm` MCP process behind its stdio bridge.
+The default managed runtime and other profiles are unchanged.
+
+Native discovery and agent sessions may connect concurrently. Each authenticated
+client gets its own supervised process and protocol/request-ID namespace; they
+never share one stdio stream. Every selected target is version/build verified on
+that client's actual channel before business calls are dispatched. A client
+disconnect drains only that client. Switching or pausing the profile closes new
+admission and waits for **all** its owned clients, including already-disconnecting
+clients, before creating any replacement. Uncertain exits remain explicit.
+The pool permits at most 32 concurrent attachments and does not reconnect or
+replay an interrupted client request.
+
+Use **PKM: Switch MCP Runtime to v5** to select a private target JSON file.
+The command displays the exact launch and build, drains its existing connection,
+waits for the owned supervisor and descendants to exit, and reconnects VS Code.
+It calls `check_version` on that same live connection. Candidate business tools
+remain blocked until the expected version and build match. Later switches do not
+reload the window. Native MCP trust prompts remain in effect.
+
+Example target (canonical absolute paths, actual SHA-256 values, owner-only file):
+
+```json
+{
+  "schema": "pkm.mcp-runtime-target/v1",
+  "knowledgeRoot": "/absolute/knowledge",
+  "command": { "path": "/absolute/node", "sha256": "<node-sha256>" },
+  "entry": { "path": "/absolute/staged/relay.js", "sha256": "<entry-sha256>" },
+  "args": ["<arguments for the already-provisioned MCP endpoint>"],
+  "cwd": "/absolute/staged",
+  "expectedVersion": "0.1.0",
+  "runtimeBuild": "<expected-check_version-runtime-runtimeBuild>"
+}
+```
+
+Pins cover the target file, executable and entry, not their complete transitive
+dependencies. Use an independently verified staged release. The target must
+match this host's Knowledge Root; selecting it grants **no** storage-adoption
+authority and bypasses no root fence.
+
+**PKM: Switch MCP Runtime Back to Managed** explicitly drains the candidate and
+reconnects the original managed launcher. It does not undo candidate writes or
+restore a database. Failed verification or uncertain exit never silently falls
+back or replays tools. **PKM: MCP Runtime Status** distinguishes selection from
+connection verification; **PKM: Verify MCP Runtime Connection** probes the actual
+owned connection and displays its verified version or an explicit error. A client disconnected outside these controls has unknown
+ownership and cannot be replaced by assuming it exited.
+
+For a data-owning broker, run **PKM: Pause MCP Runtime for Maintenance** before
+stopping that external broker or retiring its storage. Pause drains only the
+owned client transport, leaves the selected target unchanged and starts no
+replacement. After storage retirement succeeds, explicitly switch back to
+Managed. Stopping the external owner first loses the client's verified drain
+boundary and must not be interpreted as a completed pause.
+
+PKM Chat selects the same reviewed v5 target for its next managed-tool discovery,
+through an independent connector. It verifies both the selected gateway and its
+original business runtime. If selection changes, the connector drains the
+previous connection before discovery and refuses stale calls rather than falling
+back to the old runtime. Chat permissions still apply; absent original safety
+hints do not grant non-destructive or automatic-approval scopes.
+
+The native provider's pool does not own independent Chat or CLI processes,
+other windows, sync, workers or storage owners. A real same-root engine migration still needs its
+own writer exclusion and data recovery protocol. Run `npm run test:mcp-hot-switch`
+for real stdio fixture coverage of writes during drain, switching, switch-back,
+target refusal and wrong-build business-tool blocking.
+
 Generating a server is **not** upgrading an existing MCP connection. In particular,
 an already connected 2.17 process keeps executing its old code. Generated version
 constants, a detected PID, provider registration and listed tools are not proof
@@ -58,6 +129,15 @@ silently replaced. This protection does not authorize changing external runtimes
 nor does it make external/manual `pip` invocations safe.
 
 ## Admission and bounded draining
+
+The native shared gateway treats HTTP 408 from an enrolled Host's health probe
+as unavailable freshness, not proof that its process or authorization was lost.
+After rechecking the process pin and authorization, it blocks that Host's new
+calls until a successful verified probe. Concurrent health checks share one
+in-flight probe per Host. Background-work evidence remains pending; a timeout
+does not mean work completed, and no business request is replayed. Invalid
+authorization, process pins, or probe proofs still fail closed. This behavior
+does not recover an already-crashed owner or abandon its UNKNOWN operations.
 
 New instrumented processes snapshot `pkm.mcp.attribution/v1` launch context into
 their lifecycle status and durable instance record. The native provider reuses

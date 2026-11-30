@@ -280,6 +280,106 @@ test("PKM tool discovery is local, selected-only and cancellable without native 
   assert.deepEqual(unexpected, [], "Discovery must not invoke tools, request embeddings, start servers or prompt.");
 });
 
+test("web research discovers only enabled real provider schemas and preserves approval, citations and no-replay", async () => {
+  class TextPart { constructor(value) { this.value = value; } }
+  const calls = [], approvals = [];
+  let permitted = false;
+  const host = {
+    workspace: { isTrusted: true }, LanguageModelTextPart: TextPart,
+    CancellationTokenSource: class {
+      token = { cancelled: false };
+      cancel() { this.token.cancelled = true; }
+      dispose() {}
+    },
+    lm: {
+      tools: [
+        { name: "provider_web_search", description: "Search the web for current facts.",
+          inputSchema: { type: "object", properties: { question: { type: "string" }, freshness: { type: "integer", minimum: -1 },
+            scope: { anyOf: [{ const: "web" }, { const: "news" }] } }, required: ["question"], additionalProperties: false } },
+        { name: "provider_fetch_url", description: "Fetch a URL.",
+          inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"], additionalProperties: false } },
+        { name: "disabled_web_search", description: "Search the web.", inputSchema: { type: "object" } },
+        { name: "pkm_paper_search", description: "Search local research papers.", inputSchema: { type: "object" } },
+      ],
+      invokeTool: async (name, options) => {
+        calls.push({ name, options });
+        return { content: [new TextPart("Retrieved fact [1]\n[1] https://example.test/source#evidence")] };
+      },
+    },
+  };
+  const tools = createVscodeTools(["provider_web_search", "provider_fetch_url", "pkm_paper_search"], host,
+    async (name, input) => { approvals.push({ name, input }); if (!permitted) throw new Error("User declined web research."); });
+  const find = tools.find(tool => tool.name === "find_web_research_tools");
+  const invoke = tools.find(tool => tool.name === "invoke_web_research_tool");
+  const signal = new AbortController().signal;
+  const input = { question: "Current fact?", freshness: -1, scope: "news" };
+  await assert.rejects(invoke.execute({ name: "provider_web_search", input }, signal), /Discover an enabled web provider/);
+  const discovery = JSON.parse(await find.execute({}, signal));
+  assert.deepEqual(discovery.tools.map(tool => tool.name), ["provider_web_search", "provider_fetch_url"]);
+  assert.deepEqual(discovery.tools[0].inputSchema, host.lm.tools[0].inputSchema);
+  assert.equal(calls.length, 0);
+  assert.equal(approvals.length, 0);
+  await assert.rejects(invoke.execute({ name: "disabled_web_search", input }, signal), /Discover/);
+  await assert.rejects(invoke.execute({ name: "pkm_paper_search", input: {} }, signal), /Discover/);
+  await assert.rejects(invoke.execute({ name: "provider_web_search", input: { query: "Wrong schema" } }, signal), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(invoke.execute({ name: "provider_web_search", input: { ...input, scope: "local" } }, signal), { code: "INVALID_ARGUMENT" });
+  assert.equal(approvals.length, 0, "Invalid provider input is rejected before permission or invocation.");
+  await assert.rejects(invoke.execute({ name: "provider_web_search", input }, signal), /declined/);
+  assert.equal(calls.length, 0);
+  permitted = true;
+  const result = JSON.parse(await invoke.execute({ name: "provider_web_search", input }, signal));
+  assert.equal(result.tool, "provider_web_search");
+  assert.equal(result.content, "Retrieved fact [1]\n[1] https://example.test/source#evidence");
+  assert.equal(result.truncated, false);
+  assert.deepEqual(calls[0].options.input, input);
+  assert.equal(calls[0].options.toolInvocationToken, undefined, "Independent native confirmation is not bypassed.");
+  await assert.rejects(tools[1].execute({ name: "provider_web_search", input }, signal), /Duplicate/);
+  host.workspace.isTrusted = false;
+  await assert.rejects(invoke.execute({ name: "provider_fetch_url", input: { url: "https://example.test/source" } }, signal), /trusted/);
+  const cancelled = new AbortController(); cancelled.abort();
+  await assert.rejects(find.execute({}, cancelled.signal), /cancelled/);
+  await assert.rejects(invoke.execute({ name: "provider_fetch_url", input: { url: "https://example.test/source" } }, cancelled.signal), /cancelled/);
+  assert.equal(calls.length, 1);
+});
+
+test("web research bounds a hung native provider and cancels its token without retrying", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let entered, calls = 0, token, disposed = false;
+  const started = new Promise(resolve => { entered = resolve; });
+  const host = { workspace: { isTrusted: true }, LanguageModelTextPart: class {},
+    CancellationTokenSource: class {
+      token = { cancelled: false };
+      cancel() { this.token.cancelled = true; }
+      dispose() { disposed = true; }
+    },
+    lm: { tools: [{ name: "provider_web_search", description: "Search the web.", inputSchema: { type: "object" } }],
+      invokeTool: async (_name, _options, cancellation) => {
+        calls++; token = cancellation; entered();
+        return new Promise(() => {});
+      } } };
+  const tools = createVscodeTools(["provider_web_search"], host, async () => {});
+  const signal = new AbortController().signal;
+  await tools.find(tool => tool.name === "find_web_research_tools").execute({}, signal);
+  const pending = tools.find(tool => tool.name === "invoke_web_research_tool").execute({ name: "provider_web_search", input: {} }, signal);
+  const failure = assert.rejects(pending, /may already have occurred.*deadline exceeded \(60000 ms\).*Do not retry automatically/);
+  await started;
+  t.mock.timers.tick(60_000);
+  await failure;
+  assert.equal(calls, 1);
+  assert.equal(token.cancelled, true);
+  assert.equal(disposed, true);
+  await assert.rejects(tools[1].execute({ name: "provider_web_search", input: {} }, signal), /Duplicate/);
+});
+
+test("web research reports a missing provider instead of substituting local PKM search", async () => {
+  const host = { workspace: { isTrusted: true }, LanguageModelTextPart: class {},
+    lm: { tools: [{ name: "pkm_paper_search", description: "Search local research papers.", inputSchema: { type: "object" } }],
+      invokeTool: async () => { throw new Error("Local search must not be invoked as web research."); } } };
+  const tools = createVscodeTools(["pkm_paper_search"], host, async () => { throw new Error("Discovery needs no permission."); });
+  await assert.rejects(tools.find(tool => tool.name === "find_web_research_tools").execute({}, new AbortController().signal),
+    /Web research is unavailable.*enable a registered web-search or web-fetch provider/);
+});
+
 test("cancelling a managed MCP wait returns promptly without replaying or hanging on close", async t => {
   const fixture = managedFixture(t);
   const lifetime = new AbortController();

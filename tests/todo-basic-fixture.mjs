@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, stat, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { compatibilityMcpFixture, compatibilityMcpValue } from "./compatibility-mcp-fixture.mjs";
 import { pinnedOriginalKnowledgeWriterFixture } from "./original-knowledge-writer-fixture.mjs";
 
@@ -17,7 +18,7 @@ const recordedValue = response => response.isError
 export async function todoBasicFixture(t) {
   assert(process.env.PKM_TEST_WORKSPACE, "Run through the existing isolated test framework.");
   assert(process.env.PKM_TEST_PYTHON, "Use the exact business Python interpreter.");
-  const extension = process.env.PKM_COMPATIBILITY_EXTENSION || resolve("../personal-knowledge-vscode");
+  const extension = process.env.PKM_COMPATIBILITY_EXTENSION || fileURLToPath(new URL("../legacy", import.meta.url));
   const require = createRequire(join(extension, "package.json"));
   let oracle, oracleRoot;
   const f = await compatibilityMcpFixture(t, { setup: async ({ base }) => {

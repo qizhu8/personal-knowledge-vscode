@@ -94,6 +94,7 @@ vm.runInNewContext(ts.transpileModule(extensionSource.slice(providerStart, provi
   registerHostWriterCommand: () => ({ dispose() {} }),
   getStorePath: () => knowledgeRoot,
   readAccountMcpBinding: () => providerBinding,
+  registerHostWriterCommand: api.commands.registerCommand,
   mcpRuntimeStatus: () => { throw new Error("Discovery must not run a synchronous Python health check"); },
   mcpServerDefinitionData: () => ({ label: "pkm", command: "/managed/python", args: ["/knowledge/mcp-server/server.py"], cwd: "/knowledge/mcp-server", version: "fixture" }),
   nativeMcpCwdUri,

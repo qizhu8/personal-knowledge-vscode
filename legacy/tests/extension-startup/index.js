@@ -45,9 +45,23 @@ async function run() {
   assert.ok(commands.includes("personalKnowledge.setupMcp"), "config command was not registered");
   assert.ok(commands.includes("personalKnowledge.hostStatus"), "Host status command was not registered");
   assert.ok(commands.includes("personalKnowledge.reloadAllHosts"), "Coordinated reload command was not registered");
-  assert.ok(commands.includes("personalKnowledge.openActions"), "Action Workbench command was not registered");
-  assert.ok(commands.includes("personalKnowledge.openActionsInBrowser"), "Browser Action Workbench command was not registered");
-  assert.ok(commands.includes("personalKnowledge.answerActionChoice"), "Action answer compatibility command was not registered");
+  assert.ok(commands.includes("personalKnowledge.openApplications"), "Applications center command was not registered");
+  const { applicationEnabled, APPLICATION_IDS } = require(path.join(extension.extensionPath, "dist", "runtime", "application-policy.js"));
+  const selected = portConfiguration.get("enabledApplications", []);
+  if (process.env.PKM_STARTUP_SCENARIO === "clean-install") assert.deepStrictEqual(selected, [], "New profiles must start core-only.");
+  if (process.env.PKM_STARTUP_SCENARIO === "optional-applications") assert.deepStrictEqual(selected, [...APPLICATION_IDS], "Optional startup must preserve the explicit selection.");
+  const optional = selected.includes("automation");
+  for (const id of APPLICATION_IDS) assert.strictEqual(applicationEnabled(id), selected.includes(id), `Unexpected activation policy for ${id}`);
+  const chatPlugin = await vscode.commands.executeCommand("personalKnowledge.chatPluginStatus");
+  assert.match(chatPlugin.active.digest, /^[a-f0-9]{64}$/, "Core Chat must admit its verified bundled plugin independently of optional applications.");
+  const automationModule = path.join(extension.extensionPath, "dist", "ui", "action-browser.js");
+  assert.strictEqual(!!require.cache[automationModule], optional, "Disabled Automation must not load its workbench module during core Chat activation.");
+  for (const command of ["personalKnowledge.openActions", "personalKnowledge.openActionsInBrowser", "personalKnowledge.answerActionChoice"]) {
+    if (optional) assert(commands.includes(command), `Action command was not registered: ${command}`);
+    else await assert.rejects(vscode.commands.executeCommand(command), /not found|disabled/i,
+      `Manifest activation stubs must not execute disabled Action commands: ${command}`);
+  }
+  assert.strictEqual(!!require.cache[automationModule], optional, "Refused disabled commands must not load the optional module.");
   assert.strictEqual(extension.packageJSON.contributes.chatParticipants, undefined,
     "Packaged extension must not declare deprecated Chat Participants");
   assert(extension.packageJSON.contributes.mcpServerDefinitionProviders.some(provider => provider.id === "personalKnowledge.pkm"),
@@ -70,7 +84,7 @@ async function run() {
 
   const expectPanel = process.env.PKM_STARTUP_EXPECT_PANEL === "true";
   if (expectPanel) await vscode.commands.executeCommand("workbench.view.extension.personalKnowledgeBar");
-  if (process.env.PKM_STARTUP_SCENARIO === "clean-install") {
+  if (process.env.PKM_STARTUP_SCENARIO === "optional-applications") {
     const recipeIntentDraft = await vscode.commands.executeCommand("_personalKnowledge.testRecipeIntentDraft");
     assert.strictEqual(recipeIntentDraft.refreshedFromWebview, true, "an open clean editor did not receive the latest webview draft");
     assert.strictEqual(recipeIntentDraft.applied, true, "Recipe intent edit was not applied");

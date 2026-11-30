@@ -1,6 +1,6 @@
 {
-  "name": "pkm-v5",
-  "version": "0.1.0",
+  "name": "pkm",
+  "version": "3.0.3",
   "private": true,
   "runtimeMcpFacade": "native-v1",
   "type": "module",

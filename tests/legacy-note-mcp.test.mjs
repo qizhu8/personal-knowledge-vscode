@@ -20,7 +20,7 @@ import ts from "typescript";
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = resolve(packageRoot, "legacy");
 
-test("actual compact compatibility MCP initializes as pkm-v5 in a disposable separate workspace", { timeout: 30_000 }, async t => {
+test("actual compact compatibility MCP initializes as pkm in a disposable separate workspace", { timeout: 30_000 }, async t => {
   const directory = resolve("tests", `.compact-identity-${randomUUID()}`);
   await initialize(directory);
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -35,7 +35,8 @@ test("actual compact compatibility MCP initializes as pkm-v5 in a disposable sep
   transport.stderr?.on("data", chunk => { diagnostics += chunk; });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().name, "pkm-v5");
+    assert.equal(client.getServerVersion().name, "pkm");
+    assert.equal(client.getServerVersion().version, JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version);
     const tools = (await client.listTools()).tools.map(tool => tool.name);
     assert(tools.includes("capabilities_search"));
     assert(!tools.includes("add_note"));
@@ -104,7 +105,7 @@ test("isolated read-only stdio Note inventory matches the generated legacy execu
   transport.stderr?.on("data", chunk => { diagnostics += chunk.toString(); });
   try { await client.connect(transport); }
   catch (error) { throw new Error(`MCP startup failed: ${diagnostics}`, { cause: error }); }
-  assert.equal(client.getServerVersion().name, "pkm-v5");
+  assert.equal(client.getServerVersion().name, "pkm");
   t.after(() => client.close());
   for (const [index, directory] of [[0, "Team"], [1, "Team/Sub"]]) {
     await writeFile(join(root, "notes", directory, `Note ${String(index).padStart(3, "0")}.md`),

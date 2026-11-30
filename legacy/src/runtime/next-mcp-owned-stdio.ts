@@ -10,14 +10,16 @@ const key = (id: unknown): string | undefined =>
 
 /** Tracks one exact child and one admitted transport; this does not fence another launcher. */
 export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExited: () => Promise<void>,
-  assertAdmission: () => void = () => {}) {
+  assertAdmission: () => void = () => {}, admitRequest: (message: Readonly<Message>) => boolean | Promise<boolean> = () => true,
+  onInitialized: () => void = () => {}, onClientClosed?: () => void) {
   if (!child.stdin || !child.stdout || !child.pid || child.exitCode !== null || child.signalCode !== null
     || typeof verifyOwnedDescendantsExited !== "function" || typeof assertAdmission !== "function")
     throw new Error("A live owned stdio child is required.");
   const stdin = child.stdin, stdout = child.stdout;
-  let state: State = "accepting", connection: Duplex | undefined, claimed = false;
+  let state: State = "accepting", connection: Duplex | undefined, claimed = false, initialized = false;
   let incoming: Buffer = Buffer.alloc(0), outgoing: Buffer = Buffer.alloc(0);
-  let closing = false, closeRequested = false, delivered = 0;
+  let closing = false, closeRequested = false, delivered = 0, detached = false;
+  let detail: string | undefined;
   const pending = new Set<string>(), serverRequests = new Set<string>();
   const controls = new Map<string, { resolve(value: unknown): void; reject(error: Error): void }>();
   type Retired = { state: "stopped"; pid: number; cutoverAuthorized: false };
@@ -29,6 +31,8 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
   const fail = (message: string) => {
     if (state === "stopped" || state === "unknown") return;
     state = "unknown";
+    detail = message;
+    console.error(`Owned PKM MCP connection is unconfirmed: ${message}`);
     if (deadline) clearTimeout(deadline);
     for (const control of controls.values()) control.reject(new Error(message));
     controls.clear();
@@ -86,6 +90,12 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
           return;
         }
         if (delivered >= 512) throw new Error("Too many outstanding MCP responses.");
+        if (detached) {
+          if (!result && "id" in message) throw new Error("Disconnected MCP client cannot answer server requests.");
+          if (result && id) pending.delete(id);
+          closeWhenDrained();
+          return;
+        }
         if (!connection || connection.destroyed) throw new Error("Owned MCP transport disconnected.");
         delivered++;
         send(connection, line, error => {
@@ -95,7 +105,7 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
           closeWhenDrained();
         });
       });
-    } catch { fail("Invalid or unbound MCP response."); }
+    } catch (error) { fail(error instanceof SyntaxError ? "Invalid JSON MCP response." : error instanceof Error ? error.message : "Invalid or unbound MCP response."); }
   });
   stdout.on("error", () => fail("MCP child stdout failed."));
   stdin.on("error", () => fail("MCP child stdin failed."));
@@ -148,10 +158,34 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
                 fail("MCP admission authority changed.");
                 return;
               }
+              const admitted = admitRequest(message);
+              if (typeof admitted !== "boolean") {
+                pending.add(id);
+                void admitted.then(allowed => {
+                  if (state === "unknown" || state === "stopped" || detached) {
+                    pending.delete(id); closeWhenDrained(); return;
+                  }
+                  try { assertAdmission(); }
+                  catch { pending.delete(id); fail("MCP admission authority changed."); return; }
+                  if (!allowed) {
+                    pending.delete(id);
+                    send(client, Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: message.id,
+                      error: { code: -32000, message: "The selected PKM MCP runtime identity was not verified." } })));
+                    closeWhenDrained(); return;
+                  }
+                  send(stdin, line, error => { if (error) fail("MCP request delivery failed."); });
+                }, () => { pending.delete(id); fail("MCP runtime verification failed."); });
+                return;
+              }
+              if (!admitted) {
+                send(client, Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: message.id,
+                  error: { code: -32000, message: "Verify the selected PKM MCP runtime before invoking business operations." } })));
+                return;
+              }
               pending.add(id);
             } else if ("method" in message) {
-              if (!["notifications/initialized", "notifications/cancelled"].includes(message.method as string))
-                throw new Error("Unsupported MCP notification has no completion receipt.");
+              if (!["notifications/initialized", "notifications/cancelled", "notifications/roots/list_changed"].includes(message.method as string))
+                throw new Error("Unsupported MCP client notification.");
               if (state !== "accepting" && message.method !== "notifications/cancelled") return;
             } else {
               if (!id || !serverRequests.has(id) || ("result" in message) === ("error" in message))
@@ -165,15 +199,28 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
               return;
             }
             if (state === "unknown" || state === "stopped") throw new Error("MCP owner is unavailable.");
-            send(stdin, line, error => { if (error) fail("MCP request delivery failed."); });
+            send(stdin, line, error => {
+              if (error) fail("MCP request delivery failed.");
+              else if (message.method === "notifications/initialized") {
+                const first = !initialized;
+                initialized = true; if (first) onInitialized();
+              }
+            });
           });
-        } catch { fail("Invalid MCP client message."); }
+        } catch (error) { fail(error instanceof SyntaxError ? "Invalid JSON MCP request." : error instanceof Error ? error.message : "Invalid MCP client message."); }
       });
       client.on("error", () => fail("MCP transport failed."));
-      client.once("close", () => { if (state !== "stopped") fail("MCP transport disconnected before retirement."); });
+      client.once("close", () => {
+        if (state === "stopped") return;
+        if (onClientClosed && state !== "unknown") {
+          detached = true;
+          if (serverRequests.size || incoming.length) { fail("MCP client disconnected with an unresolved protocol exchange."); return; }
+          onClientClosed();
+        } else fail("MCP transport disconnected before retirement.");
+      });
     },
     status() { return { state, pid, inFlight: pending.size, serverRequests: serverRequests.size,
-      responseDeliveries: delivered, admitted: claimed }; },
+      responseDeliveries: delivered, admitted: claimed, initialized, ...(detail ? { detail } : {}) }; },
     beginDrain(): void {
       if (state !== "accepting" || !claimed || incoming.length || outgoing.length)
         throw new Error("MCP owner or transport is not ready to drain.");
@@ -183,8 +230,8 @@ export function ownNextMcpStdio(child: ChildProcess, verifyOwnedDescendantsExite
       fail("MCP drain was cancelled; child exit is unknown.");
       connection?.destroy();
     },
-    callLegacyLifecycleTool(name: "mcp_lifecycle_status" | "mcp_lifecycle_quiesce", signal: AbortSignal): Promise<unknown> {
-      if (!["mcp_lifecycle_status", "mcp_lifecycle_quiesce"].includes(name) || !claimed
+    callLegacyLifecycleTool(name: "mcp_lifecycle_status" | "mcp_lifecycle_quiesce" | "check_version", signal: AbortSignal): Promise<unknown> {
+      if (!["mcp_lifecycle_status", "mcp_lifecycle_quiesce", "check_version"].includes(name) || !claimed
         || (state !== "accepting" && state !== "draining") || closeRequested || signal.aborted || pending.size >= 512)
         return Promise.reject(new Error("Owned MCP lifecycle control is unavailable."));
       try { assertAdmission(); } catch { fail("MCP admission authority changed."); return Promise.reject(new Error("MCP admission authority changed.")); }

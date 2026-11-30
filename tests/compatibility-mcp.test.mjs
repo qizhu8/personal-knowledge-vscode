@@ -4,25 +4,26 @@ import { mkdir, readFile, writeFile, rm, symlink, readdir } from "node:fs/promis
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stageCompatibilityMcp } from "../scripts/stage-compatibility-mcp.mjs";
+import { backendVersion } from "../dist/public-identity.js";
 import { compatibilityMcpFixture as fixture, compatibilityMcpValue as value } from "./compatibility-mcp-fixture.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
-const legacy = process.env.PKM_COMPATIBILITY_EXTENSION || resolve("../personal-knowledge-vscode");
+const legacy = process.env.PKM_COMPATIBILITY_EXTENSION || fileURLToPath(new URL("../legacy", import.meta.url));
 const require = createRequire(join(legacy, "package.json"));
 const python = process.env.PKM_TEST_PYTHON || require(join(legacy, "tests/dev-paths.js")).testPython;
 
 test("v5 compatibility MCP preserves the actual original151 catalog and canonical writes without adopting the data root", { timeout: 120000 }, async t => {
   const f = await fixture(t), { client } = await f.connect();
   const version = value(await client.callTool({ name: "check_version", arguments: {} }));
-  assert.equal(version.version, "0.1.0");
+  assert.equal(version.version, backendVersion);
   assert.equal(version.runtime.runtimeBuild, f.frozen.runtimeBuild);
   assert.equal(version.backend.storageEngine, "original");
   assert.equal(version.backend.storageMigrated, false);
-  assert.equal(version.backend.version, "2.19.0");
+  assert.equal(version.backend.version, f.frozen.legacyBusinessVersion);
   assert.equal(version.backend.operations, 151);
   assert.equal((await client.listTools()).tools.length, 27);
   const search = value(await client.callTool({ name: "capabilities_search", arguments: { query: "note_modify" } }));

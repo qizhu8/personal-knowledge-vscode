@@ -59,17 +59,19 @@ async function main() {
     fs.writeFileSync(file, `---\ntitle: "Synthetic Note ${index}"\ntype: "general"\n---\nfixture ${index}\n`);
     fs.utimesSync(file, syntheticNoteTime, syntheticNoteTime);
   }
-  phase = "packaging extension fixture";
-  const packageStartedAt = Date.now();
-  const packagedExtensionPath = packageExtension(root, testRoot);
-  const packageDurationMs = Date.now() - packageStartedAt;
-  console.log(`[extension-startup] fixture packaged · ${packageDurationMs}ms`);
-  phase = "starting virtual display";
-  const virtualDisplay = await startVirtualDisplay(root);
+  let packagedExtensionPath, virtualDisplay, packageDurationMs;
   const scenarioTimings = [];
   try {
+    phase = "packaging extension fixture";
+    const packageStartedAt = Date.now();
+    packagedExtensionPath = packageExtension(root, testRoot);
+    packageDurationMs = Date.now() - packageStartedAt;
+    console.log(`[extension-startup] fixture packaged · ${packageDurationMs}ms`);
+    phase = "starting virtual display";
+    virtualDisplay = await startVirtualDisplay(root);
     const scenarios = [
       { name: "clean-install", openPanel: true },
+      { name: "optional-applications", openPanel: true, applications: true },
       { name: "persisted-upgrade", openPanel: false },
       { name: "offline", openPanel: false, offline: true },
       { name: "malformed-state", openPanel: false, malformed: true },
@@ -88,6 +90,9 @@ async function main() {
         "personalKnowledge.openOnStartup": scenario.openPanel,
         "personalKnowledge.logLevel": "debug",
       });
+      if (scenario.applications) {
+        settings["personalKnowledge.enabledApplications"] = require("../dist/runtime/application-policy").APPLICATION_IDS;
+      }
       fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
       if (scenario.malformed) injectMalformedState(userDataDir);
       const performanceSamplesBefore = scenario.malformed ? {} : readPerformanceSamples(performanceRoot);
@@ -103,6 +108,10 @@ async function main() {
           USERPROFILE: homeDir,
           XDG_CONFIG_HOME: path.join(homeDir, ".config"),
           XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
+          GIT_AUTHOR_NAME: "PKM Startup Fixture",
+          GIT_AUTHOR_EMAIL: "pkm-startup@example.invalid",
+          GIT_COMMITTER_NAME: "PKM Startup Fixture",
+          GIT_COMMITTER_EMAIL: "pkm-startup@example.invalid",
           DISPLAY: virtualDisplay?.display || process.env.DISPLAY,
           PKM_STARTUP_STORE_PATH: storeDir,
           PKM_STARTUP_LOG_PATH: logPath,
@@ -152,7 +161,7 @@ async function main() {
   } finally {
     clearInterval(heartbeat);
     try {
-      await stopFixtureServices({
+      if (packagedExtensionPath) await stopFixtureServices({
         fixtureRoot: testRoot, extensionRoot: packagedExtensionPath,
         storage: path.join(userDataDir, "User", "globalStorage", "uone.personal-knowledge"),
         knowledge: storeDir, home: homeDir,
@@ -185,15 +194,18 @@ function injectMalformedState(userDataDir) {
 
 function packageExtension(root, testRoot) {
   const vsixPath = path.join(testRoot, "personal-knowledge.vsix");
-  execFileSync("npx", ["vsce", "package", "--out", vsixPath], { cwd: root, stdio: "pipe" });
-  execFileSync("unzip", ["-q", vsixPath, "-d", testRoot]);
+  execFileSync(process.execPath, [path.join(root, "scripts", "package-extension.js"), "--prebuilt", "--out", vsixPath],
+    { cwd: root, stdio: "pipe" });
+  const previousMask = process.umask(0o077);
+  try { execFileSync("unzip", ["-q", vsixPath, "-d", testRoot]); }
+  finally { process.umask(previousMask); }
   const extensionPath = path.join(testRoot, "extension");
   if (!fs.existsSync(path.join(extensionPath, "dist", "extension.js"))) {
     throw new Error("Packaged extension is missing dist/extension.js");
   }
-  if (fs.existsSync(path.join(extensionPath, "node_modules", "ipaddr.js"))) {
-    throw new Error("Startup test must not rely on a packaged ipaddr.js dependency");
-  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(extensionPath, "package.json"), "utf8"));
+  if (fs.existsSync(path.join(extensionPath, "node_modules", "ipaddr.js")) !== !!manifest.dependencies?.["ipaddr.js"])
+    throw new Error("Packaged ipaddr.js must match the declared production dependencies.");
   return extensionPath;
 }
 

@@ -12,6 +12,7 @@ import { withAsyncDeadline } from "../runtime/async-deadline";
 import { createBrowserChatTranscriptReader, type BrowserChatGrant } from "./browser-chat-transcript";
 import { bindBrowserChatTurns } from "./browser-chat-turns";
 import type { bindNativeBrowserChatTranscriptConsent } from "./detached-browser-chat-transcript";
+import { selectedChatPluginUiRoot, onChatPluginUiChanged, chatPluginUiFiles } from "./chat-plugin-ui";
 
 export const CHAT_STARTUP_TIMEOUT_MS = 180_000;
 
@@ -55,10 +56,13 @@ export function registerApiChatHost(context: vscode.ExtensionContext, handle: (o
   };
 }
 
-export function renderApiChat(view: vscode.WebviewView, context: vscode.ExtensionContext): void {
+export function renderApiChat(view: vscode.WebviewView, context: vscode.ExtensionContext, restoreNavigation = false): void {
   const resources = vscode.Uri.joinPath(context.extensionUri, "dist", "webview");
-  view.webview.options = { enableScripts: true, localResourceRoots: [resources] };
-  const resource = (name: string) => view.webview.asWebviewUri(vscode.Uri.joinPath(resources, name)).toString();
+  const pluginRoot = selectedChatPluginUiRoot();
+  const pluginResources = pluginRoot ? vscode.Uri.file(pluginRoot) : resources;
+  view.webview.options = { enableScripts: true, localResourceRoots: [resources, pluginResources] };
+  const ownAsset = (name: string) => chatPluginUiFiles.some(file => file === name);
+  const resource = (name: string) => view.webview.asWebviewUri(vscode.Uri.joinPath(ownAsset(name) ? pluginResources : resources, name)).toString();
   const assets: Record<string, string> = {
     cspSource: view.webview.cspSource, nonce: randomBytes(18).toString("base64"),
     styles: resource("api-chat.css"), script: resource("api-chat.js"), icons: resource("codicon.css"),
@@ -69,14 +73,15 @@ export function renderApiChat(view: vscode.WebviewView, context: vscode.Extensio
     harnessScript: resource("agent-harness.js"), harnessStyles: resource("agent-harness.css"),
     visualizationScript: resource("chat-visualization.js"),
   };
-  const html = fs.readFileSync(path.join(resources.fsPath, "api-chat.html"), "utf8");
+  const html = fs.readFileSync(path.join(pluginResources.fsPath, "api-chat.html"), "utf8");
   if (!html.includes('id="pkm-chat-loading"') || !html.includes("{{hostHealthScript}}") || !html.includes("{{script}}")) {
     throw new Error("The packaged PKM Chat HTML is damaged. Reinstall the extension.");
   }
   for (const name of ["host-health.js", "api-chat.js", "api-chat-library.js", "api-chat.css", "codicon.css", "codicon.ttf"]) {
-    fs.accessSync(path.join(resources.fsPath, name), fs.constants.R_OK);
+    fs.accessSync(path.join(ownAsset(name) ? pluginResources.fsPath : resources.fsPath, name), fs.constants.R_OK);
   }
-  view.webview.html = html.replace(/\{\{(\w+)\}\}/g, (match, key: string) => assets[key] || match);
+  const template = restoreNavigation ? html.replace(/<html\b/i, '<html data-pkm-chat-refresh="true"') : html;
+  view.webview.html = template.replace(/\{\{(\w+)\}\}/g, (match, key: string) => assets[key] || match);
 }
 
 export function renderApiChatFailure(view: vscode.WebviewView, error: unknown): void {
@@ -237,7 +242,8 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
           if (!closed) void view.webview.postMessage({ type: "initializationError", message: error instanceof Error ? error.message : String(error) });
         } finally { connecting = false; }
       });
-      view.onDidDispose(() => { closed = true; listener.dispose(); });
+      const pluginListener = onChatPluginUiChanged(() => { if (!backend && !closed) render(); });
+      view.onDidDispose(() => { closed = true; listener.dispose(); pluginListener.dispose(); });
       render();
     },
   };

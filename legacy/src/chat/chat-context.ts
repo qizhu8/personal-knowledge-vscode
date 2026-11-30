@@ -72,13 +72,21 @@ function contextTokens(messages: ApiChatMessage[], measurement?: ContextTokenMea
   }, 32);
 }
 
-export function fitChatContext(
+export type ContextRefined = ReturnType<NonNullable<AutomaticChatContext["refine"]>>;
+export interface ContextRefinement { reference: AutomaticChatContext; query?: string; }
+export function contextInputBound(messages: ApiChatMessage[], schema: ApiChatMessage[],
+  measurement?: ContextTokenMeasurement, baseline?: ChatInputBaseline): number {
+  return baseline ? sdkInputBound(messages, baseline)
+    : contextTokens(messages, measurement) + (measurement?.tools ?? estimateInputTokens(schema) - 32);
+}
+
+function* fitChatContextFlow(
   messages: ApiChatMessage[],
   automatic: Map<ApiChatMessage, AutomaticChatContext>,
   inputBudget: number,
   toolSchema: ApiChatMessage[] = [],
   options: { maxRefinements?: number; maxCandidates?: number; deadlineMs?: number; now?: () => number; query?:string; measurement?:ContextTokenMeasurement; baseline?:ChatInputBaseline; report?: (receipt:ContextPlanReceipt) => void } = {},
-): Set<string> {
+): Generator<ContextRefinement, Set<string>, ContextRefined> {
   const now = options.now || Date.now, started = now();
   const maxRefinements = options.maxRefinements ?? 8, maxCandidates = options.maxCandidates ?? 100, deadline = options.deadlineMs ?? 1000;
   if (!Number.isSafeInteger(maxRefinements) || maxRefinements < 0 || !Number.isSafeInteger(maxCandidates) || maxCandidates < 0
@@ -86,7 +94,7 @@ export function fitChatContext(
   const mandatory = messages.filter(message => !automatic.has(message));
   const cost = (values: ApiChatMessage[]) => contextTokens(values, options.measurement);
   const schemaTokens = options.measurement?.tools ?? estimateInputTokens(toolSchema) - 32;
-  const totalCost = (values: ApiChatMessage[]) => options.baseline ? sdkInputBound(values, options.baseline) : cost(values) + schemaTokens;
+  const totalCost = (values: ApiChatMessage[]) => contextInputBound(values, toolSchema, options.measurement, options.baseline);
   const mandatoryTokens = totalCost(mandatory);
   if (mandatoryTokens > inputBudget) {
     throw new ContextBudgetExceededError("Context budget exceeded by required input, pinned context or active tool results. Reduce required context or increase the model budget.");
@@ -127,7 +135,7 @@ export function fitChatContext(
     operations.add(operation);
     refinements++;
     let refined: ReturnType<NonNullable<AutomaticChatContext["refine"]>>;
-    try { refined = reference.refine(options.query); }
+    try { refined = yield { reference, query: options.query }; }
     catch (error) {
       if (!(error instanceof ContextCandidateLimitError)) throw error;
       candidates = maxCandidates; stopReason = "candidate-limit"; unresolved.push(...reference.ids); continue;
@@ -181,6 +189,47 @@ export function fitChatContext(
   return ids;
 }
 
+function driveContextFlow<T>(flow: Generator<ContextRefinement, T, ContextRefined>): T {
+  let step = flow.next();
+  while (!step.done) {
+    let refined: ContextRefined;
+    try {
+      if (!step.value.reference.refine) throw new Error("Context refinement is unavailable.");
+      refined = step.value.reference.refine(step.value.query);
+    } catch (error) { step = flow.throw(error); continue; }
+    step = flow.next(refined);
+  }
+  return step.value;
+}
+
+async function driveContextFlowAsync<T>(flow: Generator<ContextRefinement, T, ContextRefined>,
+  refine: (reference: AutomaticChatContext, query?: string) => Promise<ContextRefined>): Promise<T> {
+  let step = flow.next();
+  while (!step.done) {
+    let refined: ContextRefined;
+    try { refined = await refine(step.value.reference, step.value.query); }
+    catch (error) { step = flow.throw(error); continue; }
+    step = flow.next(refined);
+  }
+  return step.value;
+}
+
+export function fitChatContext(...args: Parameters<typeof fitChatContextFlow>): Set<string> {
+  return driveContextFlow(fitChatContextFlow(...args));
+}
+
+export interface ChatContextService {
+  checkpoint(): (() => void | Promise<void>) | Promise<() => Promise<void>>;
+  measure: ChatContextPlanner["measure"];
+  plan(messages: ApiChatMessage[], inputBudget: number, query: string, measurement?: ContextTokenMeasurement, baseline?: ChatInputBaseline):
+    { selected: Set<string>; receipt: ContextPlanReceipt } | Promise<{ selected: Set<string>; receipt: ContextPlanReceipt }>;
+}
+let contextFactory: ((messages: ApiChatMessage[], automatic: Map<ApiChatMessage, AutomaticChatContext>, schema: ApiChatMessage[], signal?: AbortSignal) => ChatContextService) | undefined;
+export function configureChatContextFactory(factory: typeof contextFactory): void { contextFactory = factory; }
+export function createChatContextPlanner(messages: ApiChatMessage[], automatic: Map<ApiChatMessage, AutomaticChatContext>, schema: ApiChatMessage[], signal?: AbortSignal): ChatContextService {
+  return contextFactory ? contextFactory(messages, automatic, schema, signal) : new ChatContextPlanner(messages, automatic, schema);
+}
+
 export class ChatContextPlanner {
   private readonly pool: ApiChatMessage[];
   private ledger?: ApiChatMessage;
@@ -213,6 +262,17 @@ export class ChatContextPlanner {
   }
 
   plan(messages: ApiChatMessage[], inputBudget: number, query: string, measurement?:ContextTokenMeasurement, baseline?:ChatInputBaseline): { selected:Set<string>; receipt:ContextPlanReceipt } {
+    return driveContextFlow(this.planFlow(messages, inputBudget, query, measurement, baseline));
+  }
+
+  planAsync(messages: ApiChatMessage[], inputBudget: number, query: string,
+    refine: (reference: AutomaticChatContext, query?: string) => Promise<ContextRefined>,
+    measurement?: ContextTokenMeasurement, baseline?: ChatInputBaseline): Promise<{ selected:Set<string>; receipt:ContextPlanReceipt }> {
+    return driveContextFlowAsync(this.planFlow(messages, inputBudget, query, measurement, baseline), refine);
+  }
+
+  private *planFlow(messages: ApiChatMessage[], inputBudget: number, query: string, measurement?:ContextTokenMeasurement, baseline?:ChatInputBaseline):
+    Generator<ContextRefinement, { selected:Set<string>; receipt:ContextPlanReceipt }, ContextRefined> {
     const pool = [...this.pool];
     for (const message of messages) if (message !== this.ledger && !this.derived.has(message) && !pool.includes(message)) pool.push(message);
     const groups: ApiChatMessage[][] = [];
@@ -245,7 +305,7 @@ export class ChatContextPlanner {
     }
     let receipt:ContextPlanReceipt | undefined;
     const existing = new Set(this.automatic.keys());
-    const selected = fitChatContext(planned, this.automatic, inputBudget, this.toolSchema, { query, measurement, baseline, report:value => { receipt = value; } });
+    const selected = yield* fitChatContextFlow(planned, this.automatic, inputBudget, this.toolSchema, { query, measurement, baseline, report:value => { receipt = value; } });
     for (const message of this.derived) this.automatic.delete(message);
     this.derived = new Set([...this.automatic.keys()].filter(message => !existing.has(message)));
     this.pool.splice(0, this.pool.length, ...pool);

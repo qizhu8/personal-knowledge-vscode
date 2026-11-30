@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initialize } from "../dist/storage.js";
+import { backendVersion } from "../dist/public-identity.js";
 import { isolatedManagedLaunch, publishIsolatedManagedGeneration, stageIsolatedManagedGeneration,
   verifyIsolatedManagedGeneration } from "../experimental/managed-migration.mjs";
 
@@ -71,6 +73,21 @@ test("isolated provisioning refuses production-like roots and overlapping worksp
   assert.equal(await readFile(join(f.managedRoot, "active-generation.json"), "utf8"), baseline);
   await assert.rejects(stageIsolatedManagedGeneration({ managedRoot: join(f.data, "runtime"), data: f.data }), /separate/);
   assert(!((await readdir(f.data)).includes("runtime")));
+});
+
+test("actual frozen Python launcher admits historical and current product versions but rejects unknown releases", { timeout: 120_000 }, async t => {
+  const f = await fixture(t);
+  const manifest = await f.stage();
+  const filename = join(f.managedRoot, "generations", manifest.generation, "manifest.json");
+  const verify = () => execFileSync(manifest.interpreters.python.path,
+    ["-I", "-S", join(f.managedRoot, "launch.py"), "--verify-generation", manifest.generation],
+    { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+  for (const version of ["0.1.0", "3.0.0", "3.0.1", "3.0.2", backendVersion]) {
+    await writeFile(filename, JSON.stringify({ ...manifest, version }));
+    verify();
+  }
+  await writeFile(filename, JSON.stringify({ ...manifest, version: "3.0.4" }));
+  assert.throws(verify, error => /ownership or experimental claims/.test(error.stderr));
 });
 
 test("frozen isolated generations handshake, update, explicitly reconnect, rollback and reject partial publication", { timeout: 120_000 }, async t => {

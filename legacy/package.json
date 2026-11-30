@@ -2,7 +2,7 @@
   "name": "personal-knowledge",
   "displayName": "Personal Knowledge Manager",
   "description": "%extension.description%",
-  "version": "5.0.2",
+  "version": "5.0.10",
   "publisher": "Uone",
   "author": {
     "name": "Yu Wang"
@@ -52,6 +52,29 @@
       }
     ],
     "commands": [
+      {
+        "command": "personalKnowledge.openApplications",
+        "title": "PKM: Open Applications"
+      },
+      {
+        "command": "personalKnowledge.chatPluginStatus",
+        "title": "PKM Chat: Show Plugin Runtime Status"
+      },
+      {
+        "command": "personalKnowledge.stageChatPlugin",
+        "title": "PKM Chat: Stage Development Plugin",
+        "enablement": "config.personalKnowledge.apiChatPluginDevelopment && isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.activateChatPlugin",
+        "title": "PKM Chat: Activate Staged Plugin",
+        "enablement": "config.personalKnowledge.apiChatPluginDevelopment && isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.rollbackChatPlugin",
+        "title": "PKM Chat: Roll Back Plugin Selection",
+        "enablement": "config.personalKnowledge.apiChatPluginDevelopment && isWorkspaceTrusted"
+      },
       {
         "command": "personalKnowledge.openNextSelectedChat",
         "title": "PKM: Open Selected Independent Chat"
@@ -977,6 +1000,40 @@
     "configuration": {
       "title": "%configuration.title%",
       "properties": {
+        "personalKnowledge.enabledApplications": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "automation",
+              "projects",
+              "collaboration",
+              "subscriptions",
+              "github-sync",
+              "skill-router",
+              "developer-tools",
+              "knowledge-tools",
+              "visualization"
+            ]
+          },
+          "uniqueItems": true,
+          "default": [],
+          "scope": "machine",
+          "description": "Optional PKM applications enabled in this profile. New profiles start with Knowledge, basic knowledge MCP and Chat only. Existing profiles preserve their features on first migration. Changes take effect after a guarded window reload; they do not cancel work, delete data or grant permissions. Some application libraries still share Host code."
+        },
+        "personalKnowledge.apiChatEnabled": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "Legacy setting retained for compatibility. PKM Chat is a core feature and is always enabled.",
+          "deprecationMessage": "This setting is ignored. PKM Chat is always enabled; apiChatPluginDevelopment controls development hot-switching only."
+        },
+        "personalKnowledge.apiChatPluginDevelopment": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": false,
+          "description": "Allow trusted external Chat engine/UI bundles to be staged and hot-switched. Loaded Chat already uses the bundled separate-process engine. After the initial bootstrap installation, compatible bundle changes need no reinstall or window restart. Only stage code you trust: process isolation is not an OS sandbox."
+        },
         "personalKnowledge.actions.workspaceRoots": {
           "type": "object",
           "scope": "machine",
@@ -1283,10 +1340,10 @@
         },
         "personalKnowledge.apiChatActivityCreditLimit": {
           "type": "integer",
-          "default": 200,
+          "default": 0,
           "minimum": -1,
           "maximum": 1000000000,
-          "description": "Default provider-reported Copilot credits allowed per Chat message response and its inference rounds. Credit limit in Chat Model settings or Chat List actions can override this per Chat; a group action applies to existing members only. At the limit, PKM waits before pending work; the user can add 50 credits, choose a new total, make this response or the whole Chat session unlimited, pause or cancel. -1 disables the default credit limit, not token/time/provider limits. Missing provider credit reports remain unknown and are surfaced as partial/not-reported."
+          "description": "Optional provider-reported Copilot credit limit per Chat message response and its inference rounds. Default 0 means unlimited; set a positive integer to enable a limit. Legacy -1 also means unlimited. Credit limit in Chat Model settings or Chat List actions can override this per Chat; a group action applies to existing members only. At a positive limit, PKM waits before pending work; the user can add 50 credits, choose a new total, make this response or the whole Chat session unlimited, pause or cancel. Token, time, permission and provider limits remain unchanged. Missing provider credit reports remain unknown and are surfaced as partial/not-reported when enforcing a limit."
         },
         "personalKnowledge.apiChatCapabilityProfile": {
           "type": "string",
@@ -1468,21 +1525,32 @@
     }
   },
   "scripts": {
+    "test": "node tests/framework/run.cjs",
+    "test:list": "node tests/framework/run.cjs --list",
+    "test:framework": "node tests/framework/run.cjs --suite framework",
+    "test:inventory": "node tests/framework/run.cjs --inventory --json",
+    "test:check": "node tests/framework/run.cjs --profile audit",
+    "test:quick": "node tests/framework/run.cjs --profile quick",
+    "test:ci": "node tests/framework/run.cjs --profile ci",
+    "test:all": "node tests/framework/run.cjs --profile regression",
     "test:next-trial:electron": "node scripts/run-next-trial-private-display.js",
     "test:next-trial:prepare": "node scripts/run-next-trial-electron-test.js --prepare-only",
     "test:peer-collaboration": "npm run build && node --test tests/test-portal-transport.js tests/test-chat-portal.js tests/test-peer-collaboration.js tests/test-portal-resume.js tests/test-portal-permissions.js tests/test-portal-files.js tests/test-chat-context-contracts.js tests/test-chat-multi-recipient.js tests/test-chat-magic-link.js tests/test-chat-join-approval.js",
     "test:portal-lifecycle:run": "node --test --test-concurrency=2 tests/test-peer-collaboration.js && python -B tests/test-api-chat-control.py",
     "vscode:prepublish": "node scripts/vscode-prepublish.js",
-    "build": "tsc -p tsconfig.json && npx esbuild dist/chat/api-chat-tools.js dist/chat/api-chat-mcp.js --bundle --platform=node --format=cjs --define:navigator=undefined --external:vscode --external:./api-chat-tools --outdir=dist/chat --allow-overwrite && npx esbuild src/subscriptions/subscription-gateway-entry.ts --bundle --platform=node --format=cjs --outfile=dist/subscription-gateway.js && cp -r src/webview dist/ && node scripts/build-panel.js && cp node_modules/sql.js/dist/sql-wasm.js dist/ && cp node_modules/sql.js/dist/sql-wasm.wasm dist/ && cp node_modules/marked/lib/marked.umd.js dist/webview/ && cp node_modules/@vscode/codicons/dist/codicon.css node_modules/@vscode/codicons/dist/codicon.ttf dist/webview/ && npx esbuild src/live-markdown-entry.js --bundle --platform=node --format=cjs --outfile=dist/live-markdown.js && npx esbuild src/webview/hljs-entry.js --bundle --minify --format=iife --outfile=dist/webview/hljs.js && cp node_modules/highlight.js/styles/github-dark.css dist/webview/hljs.css && cp node_modules/katex/dist/katex.min.js dist/webview/katex.js && cp node_modules/katex/dist/katex.min.css dist/webview/katex.css && mkdir -p dist/webview/fonts && cp node_modules/katex/dist/fonts/*.woff2 dist/webview/fonts/ && cp node_modules/cytoscape/dist/cytoscape.min.js dist/webview/cytoscape.js && cp node_modules/mermaid/dist/mermaid.min.js dist/webview/mermaid.js && cp node_modules/3d-force-graph/dist/3d-force-graph.min.js dist/webview/forcegraph3d.js && node scripts/postbuild.js",
+    "build": "tsc -p tsconfig.json && npx esbuild dist/chat/api-chat-tools.js dist/chat/api-chat-mcp.js --bundle --platform=node --format=cjs --define:navigator=undefined --external:vscode --external:./api-chat-tools --outdir=dist/chat --allow-overwrite && npx esbuild src/subscriptions/subscription-gateway-entry.ts --bundle --platform=node --format=cjs --outfile=dist/subscription-gateway.js && cp -r src/webview dist/ && node scripts/build-panel.js && cp node_modules/sql.js/dist/sql-wasm.js dist/ && cp node_modules/sql.js/dist/sql-wasm.wasm dist/ && cp node_modules/marked/lib/marked.umd.js dist/webview/ && cp node_modules/@vscode/codicons/dist/codicon.css node_modules/@vscode/codicons/dist/codicon.ttf dist/webview/ && npx esbuild src/live-markdown-entry.js --bundle --platform=node --format=cjs --outfile=dist/live-markdown.js && npx esbuild src/webview/hljs-entry.js --bundle --minify --format=iife --outfile=dist/webview/hljs.js && cp node_modules/highlight.js/styles/github-dark.css dist/webview/hljs.css && cp node_modules/katex/dist/katex.min.js dist/webview/katex.js && cp node_modules/katex/dist/katex.min.css dist/webview/katex.css && mkdir -p dist/webview/fonts && cp node_modules/katex/dist/fonts/*.woff2 dist/webview/fonts/     && cp node_modules/cytoscape/dist/cytoscape.min.js dist/webview/cytoscape.js && cp node_modules/mermaid/dist/mermaid.min.js dist/webview/mermaid.js && cp node_modules/3d-force-graph/dist/3d-force-graph.min.js dist/webview/forcegraph3d.js && node scripts/postbuild.js",
+    "build:chat-plugin": "node scripts/build-chat-plugin.js",
+    "test:chat-plugin": "node --test tests/test-chat-plugin.js",
     "test:ui-build-artifacts": "npm run build && node tests/test-ui-build-artifacts.js",
     "test:api-chat": "npm run build && node --test tests/test-api-chat.js tests/test-chat-managed-mcp.js tests/test-chat-library-actions.js tests/test-host-health-startup.js tests/test-chat-fault-injection.js",
     "test:chat-faults": "npm run build && npm run test:chat-faults:run",
-    "test:chat-faults:run": "node --test --test-timeout=30000 tests/test-chat-fault-injection.js tests/test-host-health-startup.js tests/test-chat-managed-mcp.js tests/test-copilot-sdk-responsiveness.js tests/test-chat-history-storage.js tests/test-chat-view-lifecycle.js tests/test-chat-model-picker.js tests/test-diagnostic-log.js tests/test-sidebar-panel-opening.js && python -B tests/test-chat-list-rendering.py && python -B tests/test-api-chat-ui.py ChatUiTests.test_remote_link_loss_preserves_draft_and_recovers_without_replay",
+    "test:chat-faults:run": "node --test --test-timeout=30000 tests/test-chat-fault-injection.js tests/test-host-health-startup.js tests/test-chat-managed-mcp.js tests/test-copilot-sdk-responsiveness.js tests/test-chat-history-storage.js tests/test-chat-view-lifecycle.js tests/test-chat-model-picker.js tests/runtime/test-diagnostic-log.js tests/test-sidebar-panel-opening.js && python -B tests/test-chat-list-rendering.py && python -B tests/test-api-chat-ui.py ChatUiTests.test_remote_link_loss_preserves_draft_and_recovers_without_replay",
     "test:pkm-chat:daily": "npm run build && npm run test:pkm-chat:daily:run",
-    "test:pkm-chat:daily:run": "node --test tests/test-api-chat.js tests/test-chat-managed-mcp.js tests/test-chat-library-actions.js tests/test-host-health-startup.js tests/test-chat-fault-injection.js tests/test-copilot-sdk-responsiveness.js tests/test-chat-view-lifecycle.js tests/test-chat-model-picker.js tests/test-diagnostic-log.js tests/test-sidebar-panel-opening.js tests/test-chat-activity-browser.js tests/test-chat-history-storage.js tests/test-agent-session-tree-groups.js tests/test-agent-session-tree-browser.js tests/test-panel-instances-browser.js tests/test-portal-connections.js tests/test-portal-permissions.js tests/test-persona-profiles.js tests/test-persona-profile-ui.js tests/test-persona-profile-browser.js tests/test-chat-context-contracts.js tests/test-peer-collaboration.js tests/test-portal-profile-wiring.js tests/test-persona-installed-helper.js && python -B tests/test-chat-list-rendering.py && python -B tests/test-api-chat-ui.py ChatUiTests.test_remote_link_loss_preserves_draft_and_recovers_without_replay",
+    "test:pkm-chat:daily:run": "node --test tests/test-api-chat.js tests/test-chat-managed-mcp.js tests/test-chat-library-actions.js tests/test-host-health-startup.js tests/test-chat-fault-injection.js tests/test-copilot-sdk-responsiveness.js tests/test-chat-view-lifecycle.js tests/test-chat-model-picker.js tests/runtime/test-diagnostic-log.js tests/test-sidebar-panel-opening.js tests/test-chat-activity-browser.js tests/test-chat-history-storage.js tests/test-agent-session-tree-groups.js tests/test-agent-session-tree-browser.js tests/test-panel-instances-browser.js tests/test-portal-connections.js tests/test-portal-permissions.js tests/test-persona-profiles.js tests/test-persona-profile-ui.js tests/test-persona-profile-browser.js tests/test-chat-context-contracts.js tests/test-peer-collaboration.js tests/test-portal-profile-wiring.js tests/test-persona-installed-helper.js && python -B tests/test-chat-list-rendering.py && python -B tests/test-api-chat-ui.py ChatUiTests.test_remote_link_loss_preserves_draft_and_recovers_without_replay",
     "test:persona-profiles": "npm run build && node --test tests/test-user-profile-fragments.js tests/test-profile-sync.js tests/test-persona-profiles.js tests/test-persona-profile-ui.js tests/test-persona-profile-browser.js tests/test-chat-context-contracts.js tests/test-peer-collaboration.js tests/test-portal-profile-wiring.js tests/test-persona-installed-helper.js",
     "test:work-intent-review": "node --test tests/test-work-intent-review-browser.js",
     "test:mcp-lifecycle": "npm run build && node --test tests/test-mcp-lifecycle.js tests/test-chat-managed-mcp.js && python -B tests/test-mcp-lifecycle.py",
+    "test:mcp-hot-switch": "node --test tests/test-mcp-runtime-switch.js",
     "test:chat-report-ui": "npm run build && node --test tests/test-chat-library-actions.js tests/test-chat-activity-browser.js tests/test-agent-session-tree-groups.js tests/test-agent-session-tree-browser.js tests/test-native-harness-browser.js tests/test-visualization-window-browser.js tests/test-api-chat.js tests/test-chat-history-storage.js tests/test-chat-harness-records.js",
     "test:library-git": "npm run build && node --test tests/test-git-source.js tests/test-action-sync.js tests/test-library-git-browser.js tests/test-github-sync-model.js tests/test-github-sync-ui.js && python tests/test-action-modules.py ModuleTests.test_javascript_and_typescript_programs_use_the_existing_qualified_runtime",
     "test:chat-budget-ledger": "npm run build && node --test tests/test-chat-budget-ledger.js tests/test-task-progress.js tests/test-api-chat.js tests/test-native-harness-browser.js",
@@ -1510,7 +1578,7 @@
     "test:action-authoring": "npm run build && python -B -m unittest tests/test-action-authoring.py tests/test-action-monitoring.py tests/test-action-builtins.py && node tests/test-pkm-skill-mcp.js && node tests/test-mcp-stdio-smoke.js",
     "test:knowledge-migration": "npm run build && node tests/test-knowledge-migration-command.js",
     "test:retrieval-boundary": "npm run build && node tests/test-retrieval-contracts.js && node --test tests/test-retrieval-boundary.js tests/test-retrieval-materialization.js tests/test-retrieval-passages.js tests/test-retrieval-rule-l2.js tests/test-knowledge-source-ranges.js tests/test-retrieval-serving-identity.js && node tests/test-link-graph.js && node tests/test-retrieval-snapshot.js && node tests/test-retrieval-worker.js && python tests/test-retrieval-serving-worker.py",
-    "test:integration-upgrade": "npm run build && node tests/test-integration-upgrade.js && node tests/test-diagnostic-log.js && node tests/test-mcp-version-ui.js",
+    "test:integration-upgrade": "npm run build && node tests/test-integration-upgrade.js && node tests/runtime/test-diagnostic-log.js && node tests/test-mcp-version-ui.js",
     "benchmark:retrieval": "npm run build && node scripts/benchmark-retrieval.js --tiers=1000,10000 --repetitions=5",
     "test:workflow-contracts": "npm run build && node tests/test-workflow-contracts.js",
     "test:workflow-values:coverage": "npm run build && c8 --all --include=dist/workflows/value-contracts.js --check-coverage --branches 100 --functions 100 --lines 100 --statements 100 node tests/test-workflow-value-contracts.js",
@@ -1638,7 +1706,7 @@
     "build:github-sync-coordinator": "tsc -p tsconfig.json",
     "test:github-sync-coordinator": "npm run build:github-sync-coordinator && node tests/test-github-sync-coordinator.js && node tests/test-cross-process-lock.js && node tests/test-github-sync-scheduler.js && node tests/test-github-sync-version-compatibility.js && node tests/test-github-sync-content-repair.js && node tests/test-github-sync-content-repair-host.js",
     "pretest:release": "npm run build && npm run test:chat-accounting:run && npm run test:chat-retrieval:run && node scripts/verify-version-bump.js && npm run test:browser:full:run && node tests/test-markdown-image-assets.js && node tests/test-knowledge-quick-open.js && node tests/test-resource-polling.js && node tests/test-skill-router-ui.js && node tests/test-skill-trash-ui.js && node tests/test-workflow-project-model.js && node tests/test-workflow-project-store.js && node tests/test-project-recipe-bundle.js && node tests/test-recipe-filesystem-store.js && node tests/test-recipe-migration-command.js && node tests/test-knowledge-migration-command.js && node tests/test-github-sync-version-compatibility.js && node tests/test-github-sync-coordinator.js && node tests/test-cross-process-lock.js && node tests/test-mcp-version-policy.js && python tests/test-mcp-call-guard.py && node tests/test-mcp-stdio-smoke.js && node tests/test-native-mcp-remote-location.js && node tests/test-webview-restoration.js && python tests/test-methodology-recipe-e2e.py && node tests/test-recipe-browser-editor.js && node tests/test-ui-surface-contracts.js && node tests/test-workflow-contracts.js && node tests/test-agent-snapshots.js && python tests/test-agent-session-mcp-runtime.py && node tests/test-release-dependencies.js && node tests/test-release-workflow.js && node tests/test-version-order.js && node tests/test-content-privacy.js && node tests/test-knowledge-groups.js && node tests/test-knowledge-groups-ui.js && node tests/test-knowledge-trash.js && node tests/test-knowledge-trash-ui.js && node --test tests/test-knowledge-trash-feedback.js && node tests/test-mcp-feature-domains.js && node tests/test-content-privacy-ui.js && node tests/test-cattree-refresh.js && node tests/test-loading-progress.js && node tests/test-cross-window-singletons.js && node tests/test-user-service-ports.js && node tests/test-knowledge-inventory.js && node tests/test-performance-telemetry.js && node tests/test-root-storage-policy.js && node tests/test-subscription-acl.js && node tests/test-subscriptions.js && node tests/test-subscription-fork.js && node tests/test-subscription-ui.js && node tests/test-subscription-actions.js && node tests/test-broker-share-markers.js && node tests/test-broker-share-marker-ui.js && node tests/test-navigation-subscriptions.js && node tests/test-retrieval-snapshot.js && node tests/test-retrieval-worker.js && node tests/test-mcp-windows-stdio.js && node --test tests/test-mcp-python-probe-cache.js tests/test-host-health-startup.js",
-    "test:release": "npm run build && npm run test:chatroom-project-simulation:run && node tests/test-panel-instances.js && node tests/test-action-library-entry.js && node tests/test-action-browser.js && node tests/test-github-sync-model.js && node tests/test-github-sync-scheduler.js && node tests/test-github-sync-ui.js && node tests/test-github-sync-conflicts.js && node tests/test-github-sync-identity.js && node tests/test-github-sync-git.js && node tests/test-github-sync-two-machine.js && node tests/test-github-sync-file-safety.js && node tests/test-github-sync-stable-id.js && node tests/test-github-sync-migration.js && node tests/test-agent-session-lifecycle.js && node tests/test-four-workspace-ui.js && node tests/test-tab-cache-ui.js && node tests/test-background-tasks.js && node tests/test-portal-connections.js && node tests/test-icon-title-ui.js && node tests/test-chat-persistence.js && node tests/test-chat-stored-rooms.js && node tests/test-chat-stored-rooms-ui.js && node tests/test-chat-participant-persistence.js && node tests/test-chat-join-approval.js && node tests/test-chat-hub-approval.js && node tests/test-chat-join-approval-ui.js && node tests/test-chat-no-manual-approval.js && node tests/test-chat-invite-host.js && node tests/test-chat-close-room-recovery.js && node tests/test-chat-room-repair.js && node tests/test-chat-moderation-ui.js && node tests/test-chat-mention-highlight-ui.js && node tests/test-chat-room-identity.js && node tests/test-chat-default-recipient-ui.js && node tests/test-chat-browser-ui.js && node tests/test-chat-multi-recipient.js && node tests/test-chat-magic-link.js && node tests/test-chat-mcp-approval.js && node tests/test-chat-packaged-worker.js && node tests/test-chat-hub-health.js && node tests/test-chat-storage-boundaries.js && python tests/test-chat-history-atomic.py && python tests/test-chat-generated-standby.py && node tests/test-chat-markdown.js && node tests/test-chat-quote-viewer-ui.js && node tests/test-browser-markdown-preview.js && node tests/test-context-menus.js && node tests/test-context-menu-actions.js && node tests/test-mcp-version-ui.js && node tests/test-prompt-manager-ui.js && node tests/test-prompt-version-note.js && python tests/test-prompt-inheritance.py && node tests/test-chat-layout-scroll-ui.js && node tests/test-pkm-skill-projection.js && npm run test:pkm-skill-mcp && node tests/test-pkm-onboarding-guide.js && node tests/test-guided-onboarding.js && node tests/test-server-proxy.js && node tests/test-server-grouping.js && node tests/test-environment-refresh.js && node tests/test-refresh-actions.js && node tests/test-navigation-status.js && node tests/test-navigation-groups.js && node tests/test-navigation-copy-path.js && node tests/test-detail-path-ui.js && node tests/test-machine-store-path.js && node tests/test-sync-progress.js && node tests/test-localization.js && node --test tests/test-profile-sync.js tests/test-persona-profiles.js tests/test-persona-profile-ui.js tests/test-persona-profile-browser.js && npm run test:chat-coverage:run",
+    "test:release": "npm run test:chatroom-project-simulation:run && node tests/test-panel-instances.js && node tests/test-action-library-entry.js && node tests/test-action-browser.js && node tests/test-github-sync-model.js && node tests/test-github-sync-scheduler.js && node tests/test-github-sync-ui.js && node tests/test-github-sync-conflicts.js && node tests/test-github-sync-identity.js && node tests/test-github-sync-git.js && node tests/test-github-sync-two-machine.js && node tests/test-github-sync-file-safety.js && node tests/test-github-sync-stable-id.js && node tests/test-github-sync-migration.js && node tests/test-agent-session-lifecycle.js && node tests/test-four-workspace-ui.js && node tests/test-tab-cache-ui.js && node tests/test-background-tasks.js && node tests/test-portal-connections.js && node tests/test-icon-title-ui.js && node tests/test-chat-persistence.js && node tests/test-chat-stored-rooms.js && node tests/test-chat-stored-rooms-ui.js && node tests/test-chat-participant-persistence.js && node tests/test-chat-join-approval.js && node tests/test-chat-hub-approval.js && node tests/test-chat-join-approval-ui.js && node tests/test-chat-no-manual-approval.js && node tests/test-chat-invite-host.js && node tests/test-chat-close-room-recovery.js && node tests/test-chat-room-repair.js && node tests/test-chat-moderation-ui.js && node tests/test-chat-mention-highlight-ui.js && node tests/test-chat-room-identity.js && node tests/test-chat-default-recipient-ui.js && node tests/test-chat-browser-ui.js && node tests/test-chat-multi-recipient.js && node tests/test-chat-magic-link.js && node tests/test-chat-mcp-approval.js && node tests/test-chat-packaged-worker.js && node tests/test-chat-hub-health.js && node tests/test-chat-storage-boundaries.js && python tests/test-chat-history-atomic.py && python tests/test-chat-generated-standby.py && node tests/test-chat-markdown.js && node tests/test-chat-quote-viewer-ui.js && node tests/test-browser-markdown-preview.js && node tests/test-context-menus.js && node tests/test-context-menu-actions.js && node tests/test-mcp-version-ui.js && node tests/test-prompt-manager-ui.js && node tests/test-prompt-version-note.js && python tests/test-prompt-inheritance.py && node tests/test-chat-layout-scroll-ui.js && node tests/test-pkm-skill-projection.js && npm run test:pkm-skill-mcp && node tests/test-pkm-onboarding-guide.js && node tests/test-guided-onboarding.js && node tests/test-server-proxy.js && node tests/test-server-grouping.js && node tests/test-environment-refresh.js && node tests/test-refresh-actions.js && node tests/test-navigation-status.js && node tests/test-navigation-groups.js && node tests/test-navigation-copy-path.js && node tests/test-detail-path-ui.js && node tests/test-machine-store-path.js && node tests/test-sync-progress.js && node tests/test-localization.js && node --test tests/test-profile-sync.js tests/test-persona-profiles.js tests/test-persona-profile-ui.js tests/test-persona-profile-browser.js && npm run test:chat-coverage:run",
     "poc:chat-room-lifecycle": "npm run build && node scripts/poc-chat-room-lifecycle.js",
     "watch": "tsc -p tsconfig.json --watch",
     "package": "node scripts/run-package-gate.js",

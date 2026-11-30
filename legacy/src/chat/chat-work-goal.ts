@@ -106,7 +106,7 @@ function invalidEvidenceError(reply: ChatMessage): Error {
 export const workStop = /^\s*(?:(?:please\s+)?(?:stop|pause)(?:\s+(?:(?:(?:the\s+)?current|the|this)\s+)?(?:debugging|investigating|diagnosing|work|investigation|task))?(?:\s+(?:now|for now))?|(?:请|先)?(?:停止|暂停)(?:当前|这次|本次)?(?:调试|排查|调查|debug|任务)?)(?:[.!。！,，;；\n]|$)/i;
 export const delegatedWork = /(?:\b(?:please\s+)?(?:debug|investigate|diagnose|fix|implement|build|repair)\s+(?:this|the|my|our|a|an)\b|(?:帮我|请你|请|开始|继续|去|你现在先).{0,24}(?:debug|investigate|diagnose|migrate|调试|排查|调查|修复|修好|修(?=这个|这|当前|bug)|实现|开发|解决|迁移)|(?:debug|调试|排查).{0,16}(?:吧|一下))/i;
 export const rootWorkCriterion = "The original user objective and all subsequent requirements are satisfied.";
-const resumeWork = /^\s*(?:continue|resume|继续|恢复)(?:\b|一下|吧|工作|任务|调查|排查|调试|推进|$)/i;
+const resumeWork = /^\s*(?:continue|resume|继续|恢复)(?:\b|一下|吧|工作|任务|调查|排查|调试|推进|(?:刚才|上次|之前)[^,，。.!！?？;；\r\n]{0,24}(?:任务|工作|目标)|$)/i;
 const finishUnfinishedWork = /^\s*(?:(?:请你|请|你|帮我)\s*)?(?:把(?:它|这个|任务|工作)\s*)?(?:(?:全部|都)\s*)?(?:做完|完成)(?:吧|啊|呀)?(?=[\s,.!，。！；;]|$)/;
 const explanatory = /^\s*(?:(?:what|why|how|explain|describe)\b|为什么|为何|解释|说明|介绍)/i;
 export const newWorkGoal = /^\s*(?:开始新任务|start a new task)\s*[:：]/i;

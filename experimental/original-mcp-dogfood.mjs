@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { homedir } from "node:os";
+import { backendVersion } from "../dist/public-identity.js";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 const encoded = value => JSON.stringify(value) + "\n";
@@ -206,7 +207,7 @@ export async function startOriginalMcpDogfood(path, pin) {
         await durable(join(execution, "business-endpoint.json"), { directory: business });
         const relay = modulePath(plan, "original-mcp-relay-cli");
         const runtime = { node: plan.node, relay: { path: relay, sha256: hash(await readFile(relay)) }, buildSha256: plan.runtimeBuildId };
-        const manifest = { schema: "pkm.mcp.lifecycle/v1", managedRoot: execution, generation: plan.id, version: "0.1.0",
+        const manifest = { schema: "pkm.mcp.lifecycle/v1", managedRoot: execution, generation: plan.id, version: backendVersion,
           runtimeBuild: plan.runtimeBuildId, components: { knowledge: "0.1.0", chat: "0.1.0", recipes: "0.1.0", agent_sessions: "0.1.0" },
           enabledFeatureDomains: [] };
         await durable(join(execution, "active-generation.json"), { schema: manifest.schema, generation: plan.id });

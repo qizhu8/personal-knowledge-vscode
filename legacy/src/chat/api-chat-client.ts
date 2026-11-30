@@ -145,7 +145,8 @@ export interface ApiChatRequest {
   onTransportPrepared?: (receipt: ChatTransportReceipt) => void;
   onTransportSent?: (receipt: ChatTransportReceipt) => void;
   afterTools?: () => boolean;
-  beforeFinish?: () => string | undefined;
+  beforeFinish?: () => string | undefined | Promise<string | undefined>;
+  summaryEvidenceOwner?: import("./chat-engine-projection").SummaryEvidenceOwner;
   /** Local caller label (never sent to the provider); "memory" marks Memory Engine model steps. */
   purpose?: "memory";
 }
@@ -176,6 +177,28 @@ export const defaultLoopExemptTools = ["wait", "sleep", "poll", "core.sleep", "m
 const readOnlyToolNames = new Set(["read_file", "find_files", "list_directory", "search_text", "find_vscode_tools"]);
 /** File reads have a Host content-version check; mutable search/list snapshots are not reusable. */
 export const reusableReadOnlyTools = new Set(["read_file"]);
+
+export interface ChatToolLoop {
+  readonly summarizing: boolean;
+  readonly limit: number;
+  reuse: ChatToolLoopGuard["reuse"];
+  remember: ChatToolLoopGuard["remember"];
+  record: ChatToolLoopGuard["record"];
+  beforeRound: ChatToolLoopGuard["beforeRound"];
+  close?(): Promise<void>;
+}
+export class ChatPluginExecutionError extends Error {
+  constructor(message: string, readonly kind?: string) { super(message); }
+}
+export type ChatLoopRequest = Pick<ApiChatRequest, "maxToolRounds" | "hardToolRoundLimit" | "onHardToolRoundLimit" | "loopExemptTools" | "onToolLoopNotice" | "loopReviewAfterMs" | "loopReviewClock">;
+let loopFactory: ((request: ChatLoopRequest) => ChatToolLoop) | undefined;
+let attemptScope: (<T>(work: () => Promise<T>) => Promise<T>) | undefined;
+export function configureChatToolLoopFactory(factory: typeof loopFactory): void { loopFactory = factory; }
+export function configureChatPluginAttemptScope(scope: typeof attemptScope): void { attemptScope = scope; }
+export function withChatPluginAttempt<T>(work: () => Promise<T>): Promise<T> { return attemptScope ? attemptScope(work) : work(); }
+export function createChatToolLoop(request: ChatLoopRequest): ChatToolLoop {
+  return loopFactory ? loopFactory(request) : new ChatToolLoopGuard(request);
+}
 
 function stableToolValue(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableToolValue).join(",")}]`;
@@ -325,7 +348,6 @@ export class ChatToolLoopGuard {
 }
 
 export async function streamApiChat(request: ApiChatRequest, onText: (text: string) => void): Promise<void> {
-  const loop = new ChatToolLoopGuard(request);
   if (request.messages.some(message => message.images?.length)) throw new Error("Image messages require a vision-capable VS Code model. Direct HTTP image transport is not supported yet.");
   const endpoint = new URL(request.endpoint);
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
@@ -337,6 +359,7 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
   }
   if (!request.model.trim()) throw new Error("Choose a model or Azure deployment.");
   if (!request.apiKey && !local) throw new Error("Set an API key before sending.");
+  const loop = createChatToolLoop(request);
   const controller = new AbortController();
   const cancel = () => controller.abort();
   request.signal.addEventListener("abort", cancel, { once: true });
@@ -461,7 +484,7 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
     if (finishReason === "stop") {
       if (calls.size) throw new Error("Invalid tool completion. No pending tool was executed.");
       if (!responseText) throw new Error("The model returned an empty response.");
-      const continuation = !loop.summarizing && request.beforeFinish?.();
+      const continuation = !loop.summarizing && await request.beforeFinish?.();
       if (continuation) {
         messages.push({ role: "assistant", content: responseText }, { role: "system", content: continuation });
         continue;
@@ -496,5 +519,6 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
     clearTimeout(timer);
     request.signal.removeEventListener("abort", cancel);
     inferenceClock.finish("interrupted");
+    await loop.close?.();
   }
 }

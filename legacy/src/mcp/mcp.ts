@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { applicationEnabled } from "../runtime/application-policy";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
@@ -54,7 +55,7 @@ asyncio.run(main())
 }
 
 // ── MCP server scaffold ────────────────────────────────────────────────────
-export const UNIFIED_MCP_VERSION = "2.19.0";
+export const UNIFIED_MCP_VERSION = "3.0.0";
 const PROMPT_MANAGER_WHEEL = "uone_prompt_manager-0.1.0-py3-none-any.whl";
 const PROMPT_MANAGER_WHEEL_SHA256 = "eb9fd76058134f9ab9711d8e7604c75f761db5762d93e67f65740dc07fdc1518";
 const RETRIEVAL_ENGINE_WHEEL = "adaptive_skill_retrieval-0.3.0.dev2026100504-py3-none-any.whl";
@@ -105,9 +106,10 @@ export type McpFeatureDomain = typeof MCP_FEATURE_DOMAINS[number];
 
 export function configuredMcpFeatureDomains(): McpFeatureDomain[] {
   const configured = vscode.workspace.getConfiguration("personalKnowledge").get<string[]>("mcpEnabledFeatureDomains");
-  if (!Array.isArray(configured)) return [...MCP_FEATURE_DOMAINS];
-  const enabled = new Set(configured);
-  return MCP_FEATURE_DOMAINS.filter(domain => enabled.has(domain));
+  const enabled = new Set(Array.isArray(configured) ? configured : MCP_FEATURE_DOMAINS);
+  return MCP_FEATURE_DOMAINS.filter(domain => enabled.has(domain)
+    && (domain !== "automation" || applicationEnabled("automation"))
+    && (domain !== "skillRouter" || applicationEnabled("skill-router")));
 }
 
 export function writeMcpFeatureDomainConfig(domains = configuredMcpFeatureDomains(), directory = managedMcpServerDirectory()): string {

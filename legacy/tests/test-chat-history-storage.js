@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { ApiChatStore, apiChatSessionDiagnostics, apiChatContextSummary, apiChatDiagnostics, chatHistoryPage } = require("../dist/chat/api-chat-store");
 const { ChatHistoryStorage } = require("../dist/chat/chat-history-storage");
 const { createAgentSnapshot, readAgentSnapshotContents } = require("../dist/agent-sessions/agent-snapshots");
@@ -20,6 +20,37 @@ function fixture(t) {
 function message(content, extra = {}) {
   return { id: randomUUID(), role: "assistant", content, status: "complete", ...extra };
 }
+
+test("legacy Host-bound execution hashes remain readable without authorizing new execution", t => {
+  const { root, store, chat, file } = fixture(t);
+  const { captureExecutionContext, validExecutionContext } = require("../dist/chat/execution-context");
+  const current = captureExecutionContext(randomUUID(), [], root, true, "ask");
+  const { contextId, digest, permissionMode, ...environment } = current;
+  const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const legacy = { ...environment, permissionMode, contextId: hash(environment), digest: hash({ ...environment, permissionMode }) };
+  assert.equal(validExecutionContext(legacy), false);
+  const input = message("Please fix the historical fixture.", { role: "user", executionContext: legacy });
+  chat.messages = [input];
+  chat.progress = { startedAt: 1, finishedAt: 2, status: "failed", model: "fixture", steps: [], executionContext: legacy };
+  chat.permissionContextId = legacy.contextId;
+  chat.permissionGrants = ["non-destructive"];
+  chat.queuedInputs = [{ id: randomUUID(), text: "Historical queued input", mode: "task", executionContext: legacy }];
+  prepareWorkGoal(chat, input.id, input.content, legacy.digest);
+  store.save(chat);
+  const before = fs.readFileSync(file);
+  assert.equal(store.list().some(item => item.id === chat.id), true);
+  const restored = store.load(chat.id, false);
+  assert.deepEqual(restored.progress.executionContext, legacy);
+  assert.equal(restored.workGoal.executionDigest, legacy.digest);
+  assert.deepEqual(restored.permissionGrants, chat.permissionGrants);
+  assert.deepEqual(fs.readFileSync(file), before, "reading must not rewrite historical authority or evidence");
+  assert.throws(() => store.enqueueInput(restored, {
+    id: randomUUID(), text: "New execution", mode: "task", executionContext: legacy,
+  }), /execution context/i);
+  chat.progress.executionContext = { ...legacy, trusted: false };
+  store.save(chat);
+  assert.throws(() => store.load(chat.id, false), /Unsupported chat history/);
+});
 
 test("Chat-session activity-budget bypass survives reload and rejects invalid values", t => {
   const { store, chat, directory } = fixture(t);

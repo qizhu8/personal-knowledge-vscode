@@ -16,6 +16,23 @@ if (panelStylesReady) {
   vscode.postMessage({ command:'webviewDiagnostic', kind:'error', message:'Panel stylesheet did not load; startup UI remained isolated.' });
 }
 const webviewScriptStartedAt = performance.now();
+let disabledApplicationTabs = [];
+let applicationVisualizationEnabled = true;
+let disabledApplicationMessage = 'Enable this application in Applications and reload this window.';
+const applicationMetadata = document.querySelector('meta[name="pkm-applications"]')?.content;
+if (applicationMetadata) {
+  try {
+    const applicationState = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(applicationMetadata), char => char.charCodeAt(0))));
+    disabledApplicationTabs = applicationState.disabledTabs;
+    applicationVisualizationEnabled = applicationState.visualization !== false;
+    disabledApplicationMessage = applicationState.disabledMessage || disabledApplicationMessage;
+  }
+  catch (error) { vscode.postMessage({ command:'webviewDiagnostic', kind:'error', message:String(error) }); }
+}
+for (const tab of disabledApplicationTabs) {
+  const button = document.querySelector(`.tab[data-tab="${tab}"]`);
+  if (button) { button.disabled = true; button.title = disabledApplicationMessage; }
+}
 requestAnimationFrame(() => requestAnimationFrame(() => {
   const paints = performance.getEntriesByType?.('paint') || [];
   vscode.postMessage({

@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { readStartupReceipt, stagedValidationMode } from "./deployment-integrity-worker.js";
 import type { DeploymentIntegrity } from "./deployment-integrity.js";
+import { backendVersion } from "./public-identity.js";
 
 const schema = "pkm.mcp.lifecycle/v1";
 const exists = (path: string) => statSync(path, { throwIfNoEntry: false }) !== undefined;
@@ -52,7 +53,7 @@ export function loadNativePublicManifest(directory: string, data: string, writab
   if (manifest.schema !== schema || typeof manifest.managedRoot !== "string" || !isAbsolute(manifest.managedRoot)
     || typeof manifest.generation !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(manifest.generation)
     || realpathSync(directory) !== realpathSync(join(manifest.managedRoot, "generations", manifest.generation))
-    || manifest.version !== "0.1.0" || JSON.stringify(manifest.enabledFeatureDomains) !== "[]"
+    || !["0.1.0", "3.0.0", "3.0.1", "3.0.2", backendVersion].includes(manifest.version) || JSON.stringify(manifest.enabledFeatureDomains) !== "[]"
     || !object(manifest.components) || Object.keys(manifest.components).length !== 4
     || !["knowledge", "chat", "recipes", "agent_sessions"].every(key => manifest.components[key] === "0.1.0"))
     throw new Error("Invalid experimental managed MCP runtime ownership.");

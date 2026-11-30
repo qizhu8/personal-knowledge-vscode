@@ -17,6 +17,7 @@ export function createNextMcpBrokerProvider<T extends Definition>(options: {
   executable: string;
   payloadVersion: string;
   label?: string;
+  cwd?: unknown;
   assertCurrent(): void;
   environment(): Record<string, string>;
   createDefinition(label: string, command: string, args: string[], env: Record<string, string>, version: string): T;
@@ -50,7 +51,7 @@ export function createNextMcpBrokerProvider<T extends Definition>(options: {
     return env;
   };
   const checkDefinition = (definition: T, env: Record<string, string>) => {
-    if (definition.label !== label || definition.command !== executable || definition.cwd !== undefined
+    if (definition.label !== label || definition.command !== executable || definition.cwd !== options.cwd
       || definition.version !== version || JSON.stringify(definition.args) !== JSON.stringify([bridge])
       || !definition.env || Object.keys(definition.env).length !== Object.keys(env).length
       || Object.entries(env).some(([name, value]) => definition.env[name] !== value))
@@ -60,6 +61,7 @@ export function createNextMcpBrokerProvider<T extends Definition>(options: {
     provideMcpServerDefinitions(): T[] {
       const env = check();
       active = options.createDefinition(label, executable, [bridge], { ...env }, version);
+      if (options.cwd !== undefined) active.cwd = options.cwd;
       checkDefinition(active, env);
       return [active];
     },

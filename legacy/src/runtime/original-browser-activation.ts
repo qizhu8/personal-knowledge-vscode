@@ -115,10 +115,10 @@ export async function closeOriginalBrowserActivation() {
 }
 
 export function registerOriginalBrowserActivation(context: vscode.ExtensionContext, options: {
-  root(): string; select(): Promise<SelectedChatGateway & { liveRelay: boolean }>; chat: Shell;
+  root(): string; select(): Promise<SelectedChatGateway & { liveRelay: boolean }>; chat?: Shell;
   bindBrowserReads(): Promise<Awaited<ReturnType<typeof openGateway>> | undefined>;
 }) {
-  registerBrowserHttpsActivation(context, options);
+  if (options.chat) registerBrowserHttpsActivation(context, { ...options, chat: options.chat });
   if (vscode.env.remoteName || vscode.env.uiKind !== vscode.UIKind.Desktop) return;
   let disposed = false, epoch = 0, opening = false;
   let active: { url: string; token: string; current(): void; verify(): Promise<void>; close(): Promise<void> } | undefined;
@@ -185,7 +185,7 @@ export function registerOriginalBrowserActivation(context: vscode.ExtensionConte
         return hosts.length === 1 ? hosts[0].host_id as string : undefined;
       };
       let chatHostId: string | undefined;
-      if (vscode.workspace.workspaceFolders?.some(folder => folder.uri.scheme === "file" && folder.uri.fsPath === root)) {
+      if (options.chat && vscode.workspace.workspaceFolders?.some(folder => folder.uri.scheme === "file" && folder.uri.fsPath === root)) {
         try { chatHostId = await observedChatHost(); }
         catch { /* Notes can be bound without a discoverable Chat owner. */ }
       }
@@ -197,7 +197,7 @@ export function registerOriginalBrowserActivation(context: vscode.ExtensionConte
             || supplied.generation !== grant.generation || supplied.chatHostId !== grant.chatHostId) throw Error();
       };
       let readChatTranscript, chatTurns;
-      if (chatHostId) {
+      if (chatHostId && options.chat) {
         try {
           readChatTranscript = options.chat.bindBrowserChatTranscript(grant, assertCurrent);
           chatTurns = options.chat.bindBrowserChatTurns(grant, assertCurrent);

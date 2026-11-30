@@ -7,6 +7,7 @@ import { compatibilityMcpConfiguration, connectCompatibilityMcp } from "./compat
 import { acquireCompatibilityGatewayCustody, type LegacySharedFence } from "./compatibility-gateway-custody.js";
 import { createNativePublicFacade } from "./native-public-mcp.js";
 import { directModuleTools } from "./native-public-mcp-module-tools.js";
+import { backendVersion } from "./public-identity.js";
 
 type Json = Record<string, unknown>;
 type ToolResult = Awaited<ReturnType<ReturnType<typeof createNativePublicFacade>["invoke"]>>;
@@ -14,6 +15,8 @@ const object = (value: unknown): value is Json => !!value && typeof value === "o
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const digest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const control = new Set(["check_version", "mcp_lifecycle_status", "mcp_lifecycle_quiesce"]);
+
+export class CompatibilityParticipantFreshnessError extends Error {}
 
 /**
  * Host-verified executable gateway, not a new Original writer. Selection is
@@ -90,11 +93,12 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     ?? acquireCompatibilityGatewayCustody(config.knowledgeRoot, root => host.acquireLegacyFence(root)));
   const originals = new Map<Role, Awaited<ReturnType<typeof connectCompatibilityMcp>>>();
   const original = (role: Role) => originals.get(role)!;
-  type Session = { id: string; role: Role; accepting: boolean; inFlight: number };
+  type Session = { id: string; role: Role; accepting: boolean; inFlight: number; acknowledgedRevision?: string };
   const sessions = new Map<string, Session>();
   type Facade = ReturnType<typeof createNativePublicFacade>;
   const facades = new Map<Role, Facade>();
   const bundledVersions = new Map<Role, string>();
+  const catalogHashes = new Map<Role, string>();
   const shortcuts = new Map<Role, ReturnType<typeof directModuleTools>>();
   const serviceId = randomUUID(), tokens = Object.fromEntries(roles
     .map(role => [role, randomBytes(32).toString("hex")])) as Record<Role, string>;
@@ -103,6 +107,12 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
   let accepting = true, switching = false, inFlight = 0, stopping = false, closed = false, uncertain = false;
   const selection = shared ?? { mode: initialMode, selectionRevision: randomUUID(), switching: false, failed: false };
   const currentMode = () => selection.mode;
+  const dispatchGeneration = (role: Role) => ({
+    selectionRevision: selection.selectionRevision,
+    generation: currentMode() === "original" ? config.legacy.generation : bundled.generation,
+    runtimeBuild: currentMode() === "original" ? config.legacy.runtimeBuild : bundled.runtimeBuild,
+    catalogSha256: catalogHashes.get(role)!,
+  });
   const originalUncertain = () => Math.max(0, ...[...originals.values()].map(item => item.identity.health.uncertainCalls));
   const originalInFlight = () => [...originals.values()].reduce((total, item) => total + item.identity.health.inFlight, 0);
 
@@ -111,7 +121,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       const upstream = original(role);
       const options = {
         manifest: { schema: "pkm.mcp.lifecycle/v1", managedRoot: bundled.managedRoot,
-          generation: bundled.generation, runtimeBuild: bundled.runtimeBuild, version: "0.1.0",
+          generation: bundled.generation, runtimeBuild: bundled.runtimeBuild, version: backendVersion,
           components: upstream.originalVersion.components, enabledFeatureDomains: [] },
         adapterCatalog: upstream.catalog, adapterIdentity: upstream.identity, writable: config.writable,
         catalogProfile: "original-full" as const, profile: "compact", toolSurface: "hybrid" as const, serverName: "pkm" as const,
@@ -119,6 +129,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       };
       const facade = bundled.createFacade({ invoke: upstream.backend.invoke, close: async () => {} }, options);
       facades.set(role, facade);
+      catalogHashes.set(role, createHash("sha256").update(JSON.stringify(facade.definitions)).digest("hex"));
       await verifyBundled(role);
       const current = role === "chat" ? facades.get("workbench") : undefined;
       if (current && (!isDeepStrictEqual(facade.definitions, current.definitions) || facade.instructions !== current.instructions))
@@ -144,7 +155,10 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     return value;
   }
   function available() {
-    try { host.assertAllowed?.(); custody.assertHeld(); } catch { accepting = false; }
+    try { host.assertAllowed?.(); custody.assertHeld(); } catch (error) {
+      if (error instanceof CompatibilityParticipantFreshnessError) return false;
+      accepting = false;
+    }
     return accepting && !selection.failed && !uncertain && !closed && originals.size === roles.length
       && [...originals.values()].every(item => item.identity.health.phase === "accepting") && !originalUncertain();
   }
@@ -154,6 +168,8 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     phase: !available() ? "action-required" : session.accepting
       ? switching || selection.switching || stopping ? "draining" : "accepting" : session.inFlight ? "draining" : "drained",
     inFlight: session.inFlight, uncertainCalls: Math.max(Number(uncertain), originalUncertain()),
+    dispatchGeneration: dispatchGeneration(session.role),
+    acknowledged: session.acknowledgedRevision === selection.selectionRevision,
     controlError: "", automaticReplay: false,
     ...(host.externalPeer ? { participant: { source: "external", writable: config.writable,
       memberId: host.externalPeer.memberId, process: host.externalPeer.process,
@@ -197,18 +213,22 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     return refused("NOT_AVAILABLE: Tool is not exposed here.");
   }
 
-  async function invoke(session: Session, name: string, args: Json) {
+  async function invoke(session: Session, name: string, args: Json, requestedGeneration?: unknown) {
     if (name === "mcp_lifecycle_quiesce") session.accepting = false;
     if (name === "mcp_lifecycle_status" || name === "mcp_lifecycle_quiesce") return toolResult(localStatus(session));
     if (!available() || switching || selection.switching || stopping || !session.accepting)
       return refused("BUSY: Gateway unavailable or draining; no call dispatched. No request was replayed.");
+    const current = () => session.acknowledgedRevision === selection.selectionRevision
+      && isDeepStrictEqual(requestedGeneration, dispatchGeneration(session.role));
+    if (!current())
+      return refused("STALE_GENERATION: Confirm the current MCP generation and catalog before dispatch. No call was replayed.");
     // Admission evidence must reach stable storage before any adapter dispatch.
     session.inFlight++; inFlight++;
     let evidence: string | undefined;
     let completed = false;
     try {
       evidence = await custody.beginRecoveryEvidence?.("operation", `relay:${session.role}:${name}`);
-      if (!available() || switching || selection.switching || stopping || !session.accepting) {
+      if (!available() || switching || selection.switching || stopping || !session.accepting || !current()) {
         completed = true;
         return refused("BUSY: Gateway unavailable or draining; no call dispatched. No request was replayed.");
       }
@@ -272,7 +292,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         if (!available() || switching || selection.switching || stopping || sessions.has(input.clientId) || sessions.size >= 64)
           return reply(409, { error: "Cannot enroll relay." });
         sessions.set(input.clientId, { id: input.clientId, role, accepting: true, inFlight: 0 });
-        return reply(200, { instructions: facades.get(role)!.instructions });
+        return reply(200, { instructions: facades.get(role)!.instructions, dispatchGeneration: dispatchGeneration(role) });
       }
       const session = sessions.get(input.clientId);
       if (!session || session.role !== role) return reply(409, { error: "Unknown relay session." });
@@ -282,17 +302,30 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         if (session.inFlight) { uncertain = true; if (shared) shared.failed = true; }
         return reply(200, {});
       }
-      if (req.url === "/shared/tools") return reply(200, { tools: facades.get(role)!.definitions });
+      if (req.url === "/shared/tools")
+        return reply(200, { tools: facades.get(role)!.definitions, dispatchGeneration: dispatchGeneration(role) });
+      if (req.url === "/shared/ack") {
+        if (!available() || switching || selection.switching || stopping || !session.accepting
+          || !isDeepStrictEqual(input.dispatchGeneration, dispatchGeneration(role)))
+          return reply(409, { error: "Current exact MCP generation and catalog acknowledgment required.", effect: "not-committed" });
+        session.acknowledgedRevision = selection.selectionRevision;
+        return reply(200, { dispatchGeneration: dispatchGeneration(role), acknowledged: true });
+      }
       if (req.url === "/shared/call" && typeof input.name === "string" && object(input.arguments)) {
+        if (!["mcp_lifecycle_status", "mcp_lifecycle_quiesce"].includes(input.name)
+          && (session.acknowledgedRevision !== selection.selectionRevision
+            || !isDeepStrictEqual(input.dispatchGeneration, dispatchGeneration(role))))
+          return reply(409, { error: "STALE_GENERATION: Refresh and acknowledge the current MCP generation; no call dispatched.",
+            effect: "not-committed" });
         let terminal = false;
         const disconnected = () => {
           if (!terminal && !control.has(input.name as string)) { uncertain = true; if (shared) shared.failed = true; }
         };
         res.once("close", disconnected);
-        const result = await invoke(session, input.name, input.arguments);
+        const result = await invoke(session, input.name, input.arguments, input.dispatchGeneration);
         terminal = true;
         res.off("close", disconnected);
-        return reply(200, { result });
+        return reply(200, { result, dispatchGeneration: dispatchGeneration(role) });
       }
       return reply(404, { error: "Unknown relay route." });
     } catch { if (!res.headersSent) reply(400, { error: "Relay request failed; no replay." }); }
@@ -366,6 +399,12 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       generation: active.generation, runtimeBuild: active.runtimeBuild, selectionRevision: selection.selectionRevision, candidates, inFlight, missingRelays: missingRelays(),
       phase: !available() ? "action-required" : switching || selection.switching || stopping ? "draining" : "accepting",
       uncertain: uncertain || originalUncertain() > 0, automaticReplay: false,
+      clients: [...sessions.values()].map(session => ({
+        clientId: session.id, role: session.role, inFlight: session.inFlight,
+        phase: !session.accepting ? "drained" : session.acknowledgedRevision === selection.selectionRevision
+          ? "acknowledged" : "quarantined",
+        acknowledgedRevision: session.acknowledgedRevision ?? null,
+      })),
       originalBuild: config.legacy.runtimeBuild, storageEngine: "original", storageMigrated: false,
       originalConnections: roles.map(role => ({ role, supervisorPid: original(role).adapterPid,
         runtime: original(role).originalVersion.runtime, health: original(role).identity.health })) };
@@ -387,7 +426,8 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         "api_chat_list", "api_chat_get", "api_chat_request_get"].map(name => `mcp.tool.${name}`));
       const revision = selection.selectionRevision;
       const generation = status().generation;
-      const session: Session = { id: randomUUID(), role: "workbench", accepting: true, inFlight: 0 };
+      const session: Session = { id: randomUUID(), role: "workbench", accepting: true, inFlight: 0,
+        acknowledgedRevision: revision };
       const assertCurrent = () => {
         if (!session.accepting || !available() || switching || selection.switching || stopping || revision !== selection.selectionRevision)
           throw new Error("The browser gateway binding is no longer current.");
@@ -402,7 +442,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
             throw new Error("The operation is not in the browser read grant.");
           const result = await invoke(session, "capability_read", {
             operation: input.operation, version: 1, arguments: input.arguments,
-          });
+          }, dispatchGeneration(session.role));
           assertCurrent();
           if (result.isError) throw new Error(result.content.filter(item => item.type === "text")
             .map(item => item.text).join("\n") || "The browser gateway read failed.");

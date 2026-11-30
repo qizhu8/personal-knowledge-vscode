@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { chatPkmUrl } from "../knowledge/knowledge-locator";
 import { ApiChatStore, type ApiConversation, type ApiChatProgress, type ChatMessage } from "./api-chat-store";
-import { assertModelAvailable, validateBudget, type ChatModelProfile } from "./api-chat-models";
+import { assertModelAvailable, validateBudget, unlimitedActivityCreditLimit, type ChatModelProfile } from "./api-chat-models";
 import { dispatchNativeChatModel } from "./native-chat-model-dispatch";
 import { bindBrowserChatTurns } from "./browser-chat-turns";
 import { nativeChatIdentityPrompt, nativeTaskInputPrompt, toolFreeChatInstruction } from "./native-chat-prompt";
@@ -74,7 +74,7 @@ function prepare(chat: ApiConversation, namespace: string, model: Provider, text
   if (chat.workspaceNamespace !== namespace || chat.permissionMode !== "read-only" ||
       chat.includeHistory !== false || chat.workflowMode && chat.workflowMode !== "chat")
     throw Error("Open a read-only Chat in its original workspace and turn off history recall before authorizing detached access.");
-  if ((chat.activityCreditLimit ?? nativeSettings?.activityCreditLimit) !== -1) throw Error(detachedActivityCreditError);
+  if (!unlimitedActivityCreditLimit(chat.activityCreditLimit ?? nativeSettings?.activityCreditLimit)) throw Error(detachedActivityCreditError);
   if (chat.activityBudgetBypass) throw Error("Re-enable the Chat's activity limits before configuring detached access.");
   if (!nativeSettings && !toolFree) throw Error("Exact-message approval requires native tools to be disabled.");
   if (chat.mcpServers?.some(server => server.enabled))

@@ -1,16 +1,27 @@
-# PKM v5 codebase
+# PKM codebase
 
-This repository root is the new PKM codebase on the `pkm-v5` branch. The
+PKM is one product: the Extension uses the 5.x series and Backend/MCP uses the
+3.x series. This repository root contains the current Backend/MCP sources. The
 former `next-server/` sources now live directly in `src/`, `tests/`, `clients/`,
 `compat/` and `compute/`. No production Knowledge Root or service is switched
 by this source migration.
 
-The temporary test package, VSIX display name and MCP identity are `pkm-v5`;
-the test extension ID is `pkm-nonproduction.pkm-v5`. Existing `pkm` remains
-separate for side-by-side testing. Internal schemas, ownership markers and
-`pkm.next*` command/settings IDs are not renamed. Parallel installation does
-not authorize two writers on one Knowledge Root. Renaming to `pkm` later is
-not itself credential migration, extension replacement or production cutover.
+The consolidated checkout is `packages/personal-knowledge-vscode/`: Backend/MCP
+is built from its root and the current Extension is built from `legacy/`.
+Do not restore a second development copy under `next-server/`.
+
+The production Extension identity remains `uone.personal-knowledge` and MCP
+identity is `pkm`; retained compatibility sources are not a second published
+product. Isolated qualification fixtures may use nonproduction identities.
+Internal schemas, ownership markers and `pkm.next*` command/settings IDs are
+not renamed. Neither isolated installation nor product naming authorizes two
+writers on one Knowledge Root or performs credential migration or cutover.
+
+Current source versions are Extension 5.0.10 and Backend/MCP 3.0.3; source
+version numbers alone are not installed acceptance. Staging records the selected
+runtime and Extension package versions rather than historical hard-coded labels.
+Ownership loaders retain 0.1.0, 3.0.0, 3.0.1 and 3.0.2 manifest compatibility alongside 3.0.3;
+the unchanged 0.1.0 component/schema identifiers are not separate product releases.
 
 ```sh
 npm ci --ignore-scripts
@@ -40,8 +51,8 @@ Canonical test builds live in disposable prepared overlays, not checkout
 test run's build. After runtime source changes, use fresh canonical preparation
 or explicitly rebuild the checkout before choosing `--no-build`.
 
-Compatibility workflows and original-source test oracles use the frozen
-`legacy/` snapshot. Restore its dependencies and build it explicitly:
+Compatibility workflows and original-source test oracles use the retained
+`legacy/` Extension sources. Restore their dependencies and build explicitly:
 
 ```sh
 npm --prefix legacy ci --ignore-scripts
@@ -49,11 +60,11 @@ npm run build:compat
 npm run test:smoke
 ```
 
-`legacy/` is not a second product to maintain or publish. Its source hashes
-are recorded in `legacy/snapshot.json`; new implementation work belongs in
-the root sources. Test fixtures and original-source provenance still require
-these files, and selected runtime compatibility adapters require their compiled
-modules.
+`legacy/` is not a second product to publish. It remains the current Extension
+implementation; Backend/MCP development belongs in the root sources.
+`legacy/snapshot.json` records the original migration baseline, not the current
+mutable sources. Test fixtures and original-source provenance still require
+these files, and selected runtime compatibility adapters require their compiled modules.
 
 Experimental isolated generations now stage Core from this repository root and
 compatibility resources from `legacy/resources/`. The packaged
@@ -65,6 +76,79 @@ The retained managed-client payload can be staged after `npm run build` with
 and uses the locked Core dependency tree, not the frozen extension's old
 `next-server/` staging script. The default output is `next-runtime/`; omitting
 `--payload` produces a rehearsal manifest rather than a managed-client payload.
+
+## Built-in Applications center (compatibility Extension source)
+
+The Applications button and `personalKnowledge.openApplications` manage built-in
+optional modules through `personalKnowledge.enabledApplications` (machine/profile
+Settings). Knowledge, basic knowledge MCP, Chat, Settings and data-safety facilities
+remain core. Chat always loads; the deprecated `apiChatEnabled` setting is ignored.
+`apiChatPluginDevelopment` enables trusted development hot-switching only.
+
+Optional applications are Automation, Projects/Agent Session management,
+Collaboration/Threads/Portal, Sharing/Subscriptions, GitHub Sync, Skill Router,
+Developer Tools, Knowledge Tools and Visualization. New profiles start with only
+core; existing configured profiles without explicit application selections preserve
+all optional applications once. Explicit selections win, and resetting Settings
+after migration does not re-enable the old defaults.
+
+Saving a selection does not stop tasks or unload a running service. Cards distinguish
+the saved selection from the selection admitted at activation; changes take effect
+only after the existing guarded current-Host drain/reload succeeds. Disabled tabs
+lead to Applications, restored disabled surfaces fall back to an available core
+surface, and optional entrypoints refuse execution. Automation/Router MCP domains
+are intersected with application selections without enabling a domain the user
+disabled separately. Python registry initialization remains core because managed
+MCP provisioning uses it; optional managed Server activation is gated separately.
+Core commands, including opening Chat and Applications, remain usable regardless
+of the selected optional tab. Command ownership takes precedence over surface
+ownership so a tab cannot admit another application's command.
+
+The Automation workbench module is loaded through one application-admitted lazy
+loader shared by the Extension and Chat. Disabled Automation does not load that
+module at core startup or after a refused direct command, and Chat does not offer
+Action execution tools while it is disabled. The isolated packaged startup test
+checks the actual Host module cache as well as command refusal and core Chat
+plugin admission.
+
+This first version manages bundled modules and selected subsystem startup, not
+independently downloadable packages or full library/code unloading. Optional Host
+libraries and webview fragments still share bundles. Focused source/browser and
+isolated packaged startup tests are not production installed-Host or live custody
+qualification; this work does not replace a deployed
+archive or resolve existing uncertain operations.
+
+## Reviewed compatibility custody recovery
+
+`node dist/compatibility-gateway-recovery-cli.js inspect ROOT` produces a
+credential-free, exact-hash review. Ordinary `recover ROOT --confirm REVIEW_SHA256`
+still refuses unresolved operations. Stopped processes are not proof of successful
+execution or absence of side effects.
+
+After explicit human acceptance of unknown effects, use
+`recover ROOT --confirm REVIEW_SHA256 --abandon-unknown OPERATION_UUIDS_COMMA_SEPARATED --reason REASON`.
+This must identify exactly every unresolved operation. It refuses live, replaced
+or unverifiable owner/participant/operation process pins, independent writer
+journals, competing admissions and stale reviews. Both kernel guards protect
+revalidation and release.
+
+The durable private archive retains the review and an
+`abandon-without-replay` decision with `effects: UNKNOWN` before the pending
+marker is released. Original begin/end evidence remains unchanged; no completion
+event is invented, business effects are neither rolled back nor replayed, and
+no native writer-session journal is cleared. An interrupted pre-release archive
+does not itself grant admission: the pending marker continues to inhibit restart.
+`recovered: true` describes custody release, not the outcome of abandoned work.
+If an older PKM service still owns the writer fence or auto-starts after a drain,
+use its supported safe-idle drain while holding the predecessor startup lifecycle
+guard through recovery. Releasing that guard between drain and recovery permits
+an old service to reacquire the fence; recovery must refuse rather than bypass it.
+Shared MCP relays acknowledge the actually discovered generation and catalog
+through `/shared/ack`, which both managed and compatibility authorities support;
+tool discovery alone is not an acknowledgment and cannot admit business dispatch.
+Compatible generation refresh uses the common tool catalog endpoint, not a
+backend-specific lifecycle tool. The connection retains the verified ACK ticket
+before subsequent dispatch; unknown business responses are still never replayed.
 
 ## Storage ownership and refactoring boundary
 

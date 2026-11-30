@@ -12,6 +12,7 @@ import { diagnosticLogs } from "./chat-diagnostic-logs";
 import { relativeToolPath } from "./tool-paths";
 import { todoApiDefinitions } from "../knowledge/todo-api-contract";
 import { memoryCapabilities } from "../capabilities/memory-contract";
+import { withAsyncDeadline } from "../runtime/async-deadline";
 export { relativeToolPath } from "./tool-paths";
 
 export interface ApiChatEditChange {
@@ -208,9 +209,11 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
     const cancel = () => token.cancel(); signal.addEventListener("abort", cancel, { once: true });
     try {
       active(signal);
-      const uris = await abortable(host.workspace.findFiles(new host.RelativePattern(root, glob), "**/{.*,node_modules}/**", 200, token.token), signal);
+      const uris = await withAsyncDeadline(
+        Promise.resolve(host.workspace.findFiles(new host.RelativePattern(root, glob), "**/{.*,node_modules}/**", 200, token.token)),
+        30_000, "Workspace file discovery timed out after 30 seconds. No files were read. Use a precise read_file path or a narrower workspace-relative glob.", signal);
       return { root, uris };
-    } finally { signal.removeEventListener("abort", cancel); token.dispose(); }
+    } finally { token.cancel(); signal.removeEventListener("abort", cancel); token.dispose(); }
   };
   const shared = { workspace: { type: "integer", minimum: 0, description: `Workspace folder index; default 0. ${roots.map((root, index) => `${index}: ${path.basename(root.fsPath)}`).join(", ").slice(0, 1000)}` } };
   const definition = (name: string, description: string, properties: Record<string, unknown>, required: string[], execute: ApiChatTool["execute"]): ApiChatTool => ({

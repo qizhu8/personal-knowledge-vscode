@@ -4,6 +4,7 @@ import { chmod, lstat, open, readdir, unlink } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
+import { backendVersion } from "./public-identity.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createNativePublicOwnerBackend } from "./native-public-mcp-owner.js";
 import { startNativePublicMcp } from "./native-public-mcp.js";
@@ -199,7 +200,7 @@ async function startBroker(options: OriginalMcpBrokerOptions | OriginalMcpNative
   };
   if (runtime.node.sha256 !== options.runtime.node.sha256 || runtime.relay.sha256 !== options.runtime.relay.sha256
     || realpathSync(process.execPath) !== runtime.node.path
-    || options.manifest.schema !== "pkm.mcp.lifecycle/v1" || options.manifest.version !== "0.1.0"
+    || options.manifest.schema !== "pkm.mcp.lifecycle/v1" || !["0.1.0", "3.0.0", "3.0.1", "3.0.2", backendVersion].includes(options.manifest.version)
     || options.manifest.runtimeBuild !== runtime.buildSha256 || typeof options.manifest.managedRoot !== "string")
     originalMcpBrokerError();
   const availability = native ? originalMcpNativeBrokerAvailability(authorization.writable, { storage: native.storage, host: native.nativeHost })

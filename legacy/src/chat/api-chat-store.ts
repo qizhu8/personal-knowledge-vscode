@@ -15,7 +15,7 @@ import { runChatLibraryWork, type ChatLibraryWork, type ChatDeletionIntent } fro
 import { validChatRetrievalReceipt, validChatRetrievalActivity } from "./chat-retrieval";
 import { withCrossProcessLock, withCrossProcessLockSync } from "../runtime/cross-process-lock";
 import { chatPkmUrl, parsePkmLocator } from "../knowledge/knowledge-locator";
-import { ChatExecutionContext, validExecutionContext } from "./execution-context";
+import { ChatExecutionContext, validExecutionContext, validStoredExecutionContext } from "./execution-context";
 import { accountMcpIdentity } from "../mcp/mcp-account-binding";
 import { WorkerTreeStore, ChatWorkerState, WorkerPhase, WorkerActivity, validWorkerActivity, workerIsDescendant } from "./worker-tree";
 import { memoryPolicy, validMemoryPolicy, type ChatMemoryGrant } from "./chat-memory-policy";
@@ -1041,7 +1041,7 @@ export class ApiChatStore {
     const chat = this.history.unpack(stored);
     const contextsValid = (items: ChatContext[]) => Array.isArray(items) && items.every(item => item && typeof item.id === "string" && typeof item.label === "string" && typeof item.content === "string");
     const progressValid = (run: ApiChatProgress) => run && Number.isFinite(run.startedAt) && (run.finishedAt === undefined || Number.isFinite(run.finishedAt)) && ["running", "complete", "cancelled", "failed"].includes(run.status) && typeof run.model === "string"
-      && (run.executionContext === undefined || validExecutionContext(run.executionContext))
+      && (run.executionContext === undefined || validStoredExecutionContext(run.executionContext))
       && (run.ownerPid === undefined || Number.isSafeInteger(run.ownerPid) && run.ownerPid > 0 && run.ownerPid <= 2147483647) && (run.ownerHost === undefined || typeof run.ownerHost === "string" && run.ownerHost.length <= 256)
       && (run.attemptId === undefined || typeof run.attemptId === "string" && run.attemptId.length <= 80) && (run.retryOf === undefined || typeof run.retryOf === "string" && run.retryOf.length <= 80)
       && (run.attempt === undefined || Number.isSafeInteger(run.attempt) && run.attempt > 0) && (run.tools === undefined || Array.isArray(run.tools) && run.tools.every(name => typeof name === "string" && name.length <= 200))
@@ -1069,7 +1069,7 @@ export class ApiChatStore {
       || chat.messages.some(message => !message || typeof message.id !== "string" || typeof message.content !== "string" || !["user", "assistant"].includes(message.role) || !["complete", "streaming", "cancelled", "failed", "interrupted"].includes(message.status)
         || message.planExecution !== undefined && (typeof message.planExecution !== "string" || !/^[a-f0-9-]{36}$/.test(message.planExecution))
         || message.recordedAt !== undefined && (typeof message.recordedAt !== "string" || !Number.isFinite(Date.parse(message.recordedAt)))
-        || message.executionContext !== undefined && !validExecutionContext(message.executionContext)
+        || message.executionContext !== undefined && !validStoredExecutionContext(message.executionContext)
         || message.profileContext !== undefined && !validPersonaSnapshot(message.profileContext)
         || message.portalSource !== undefined && !validPortalSource(message.portalSource)
         || message.portalTask !== undefined && (message.role !== "assistant" || !validPortalTaskLink(message.portalTask))
@@ -1116,7 +1116,7 @@ export class ApiChatStore {
       || chat.revision !== undefined && (!Number.isSafeInteger(chat.revision) || chat.revision < 0)
       || chat.workspaceNamespace !== undefined && chat.workspaceNamespace !== path.basename(path.dirname(file))
       || chat.customTitle !== undefined && typeof chat.customTitle !== "boolean"
-      || chat.queuedInputs !== undefined && (!Array.isArray(chat.queuedInputs) || chat.queuedInputs.length > 20 || chat.queuedInputs.some(input => !input || typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id) || typeof input.text !== "string" || !input.text.trim() || input.text.length > 16_000 || !["steer", "task"].includes(input.mode) || input.editToken !== undefined && (typeof input.editToken !== "string" || !/^[a-f0-9-]{36}$/.test(input.editToken)) || input.attemptId !== undefined && (typeof input.attemptId !== "string" || input.attemptId.length > 80) || input.executionContext !== undefined && !validExecutionContext(input.executionContext) || input.portalReview !== undefined && !validPortalReview(input.portalReview)) || new Set(chat.queuedInputs.map(input => input.id)).size !== chat.queuedInputs.length)
+      || chat.queuedInputs !== undefined && (!Array.isArray(chat.queuedInputs) || chat.queuedInputs.length > 20 || chat.queuedInputs.some(input => !input || typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id) || typeof input.text !== "string" || !input.text.trim() || input.text.length > 16_000 || !["steer", "task"].includes(input.mode) || input.editToken !== undefined && (typeof input.editToken !== "string" || !/^[a-f0-9-]{36}$/.test(input.editToken)) || input.attemptId !== undefined && (typeof input.attemptId !== "string" || input.attemptId.length > 80) || input.executionContext !== undefined && !validStoredExecutionContext(input.executionContext) || input.portalReview !== undefined && !validPortalReview(input.portalReview)) || new Set(chat.queuedInputs.map(input => input.id)).size !== chat.queuedInputs.length)
       || chat.workGoal !== undefined && !validWorkGoal(chat.workGoal)
       || chat.workGoalHistory !== undefined && (!Array.isArray(chat.workGoalHistory)
         || chat.workGoalHistory.some(goal => !validWorkGoal(goal) || goal.status === "active" || goal.id === chat.workGoal?.id)
@@ -1133,7 +1133,7 @@ export class ApiChatStore {
       || chat.portalTransfers !== undefined && !validPortalTransferRecords(chat.portalTransfers)
       || chat.workerActivity !== undefined && !validWorkerActivity(chat.workerActivity)
       || chat.workerState !== undefined && (!chat.workerState || !/^[a-f0-9-]{36}$/.test(chat.workerState.treeId)
-        || !validExecutionContext(chat.workerState.executionContext) || typeof chat.workerState.sleeping !== "boolean" || typeof chat.workerState.stopped !== "boolean"
+        || !validStoredExecutionContext(chat.workerState.executionContext) || typeof chat.workerState.sleeping !== "boolean" || typeof chat.workerState.stopped !== "boolean"
         || chat.workerState.parentChatId !== undefined && !/^[a-f0-9-]{36}$/.test(chat.workerState.parentChatId)
         || chat.workerState.receiptId !== undefined && !/^[a-f0-9-]{36}$/.test(chat.workerState.receiptId)
         || !Array.isArray(chat.workerState.events) || chat.workerState.events.length > 1000 || chat.workerState.events.some(event => !event || !/^[a-f0-9-]{36}$/.test(event.id) || !/^[a-f0-9-]{36}$/.test(event.receiptId) || !["running", "awaiting-input", "sleeping", "complete", "failed", "cancelled"].includes(event.phase)

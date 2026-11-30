@@ -16,6 +16,7 @@ import { managerActor, nativeWorkspace, until } from "./batch06-manager-fixtures
 import { createSyntheticProvider } from "./chat-turn-native-fixtures.mjs";
 import { VscodeClient } from "../clients/vscode/client.ts";
 import { initialize } from "../dist/storage.js";
+import { publicName } from "../dist/public-identity.js";
 import { startSharedManagedServer } from "../dist/shared-managed-server.js";
 import { sharedManagedRequest } from "../dist/shared-managed-client.js";
 import { stageIsolatedManagedGeneration, publishIsolatedManagedGeneration } from "../experimental/managed-migration.mjs";
@@ -98,7 +99,7 @@ test("stable Core manager preserves exact deterministic Chat across active-turn 
     secrets: { get: async () => token },
     attestServer: async (origin, info) => {
       assert.equal(origin, service.url); assert.equal(info.workspaceId, workspaceId); assert.equal(info.actorId, "local:owner");
-      return { serverId: "pkm-v5", workspaceId, actorId: "local:owner", protocolVersion: "v1" };
+      return { serverId: publicName, workspaceId, actorId: "local:owner", protocolVersion: "v1" };
     },
   }, { origin: service.url, secretKey: "fixture:shared-chat", expectedWorkspaceId: workspaceId });
   assert.equal((await extension.connect()).status, "connected");

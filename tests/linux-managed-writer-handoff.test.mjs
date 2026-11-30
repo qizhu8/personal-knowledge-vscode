@@ -548,9 +548,9 @@ test("unregistered PKM Sync service holds its fence until a real drain completes
   const env = { ...process.env, HOME: `/proc/${process.pid}/fd/${home.fd}`, TMPDIR: scratch };
   delete env.PKM_MANAGED_WRITER_SESSION;
   const child = spawn(process.execPath, ["-e", `
-    const [modulePath, root, storage] = process.argv.slice(1);
+    const [modulePath, root, storage, extensionVersion] = process.argv.slice(1);
     const { startPkmService, PkmServiceClient } = require(modulePath);
-    const options = { knowledgeRoot: root, globalStoragePath: storage, extensionVersion: "4.0.22", execute: async () => {} };
+    const options = { knowledgeRoot: root, globalStoragePath: storage, extensionVersion, execute: async () => {} };
     (async () => {
       const service = await startPkmService(options);
       const client = await PkmServiceClient.connect(options);
@@ -560,7 +560,8 @@ test("unregistered PKM Sync service holds its fence until a real drain completes
       await service.stopped;
       client.dispose();
     })().catch(error => { console.error(error); process.exitCode = 1; });
-  `, resolve(project, "dist/runtime/pkm-service.js"), root, storage], { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
+  `, resolve(project, "dist/runtime/pkm-service.js"), root, storage,
+    JSON.parse(await readFile(join(project, "package.json"), "utf8")).version], { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", data => { stderr += data; });
   const exited = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
@@ -596,7 +597,7 @@ test("native custody safely drains real 4.0.27 service, inhibits peer drains, an
   const home = await open(join(scratch, "home"), "r");
   const env = { ...process.env, HOME: `/proc/${process.pid}/fd/${home.fd}`, TMPDIR: scratch };
   delete env.PKM_MANAGED_WRITER_SESSION;
-  const archive = resolve(tests, "../../personal-knowledge-vscode/personal-knowledge-4.0.27.vsix");
+  const archive = resolve(tests, "../personal-knowledge-4.0.27.vsix");
   assert.equal(createHash("sha256").update(await readFile(archive)).digest("hex"),
     "d9deb3f1664496342ee1397c78748cb020fdf65aac0978bbbb43b880d5d2f1be");
   const unpack = spawnSync("unzip", ["-q", archive, "extension/dist/*", "-d", scratch], { encoding: "utf8" });

@@ -13,9 +13,9 @@ void loadMarkdownLibraries();                  // markdown assets are not on the
 const restoredUiState = vscode.getState() || {};
 const restoredWorkspace = restoredUiState.tab === 'userProfile' ? 'automation'
   : workspaceSurfaces[restoredUiState.workspace] ? restoredUiState.workspace : workspaceForTab(restoredUiState.tab);
-const restoredTab = workspaceSurfaces[restoredWorkspace]?.includes(restoredUiState.tab)
+const restoredTab = !disabledApplicationTabs.includes(restoredUiState.tab) && workspaceSurfaces[restoredWorkspace]?.includes(restoredUiState.tab)
   ? restoredUiState.tab
-  : workspaceDefaultSurface[restoredWorkspace] || 'skills';
+  : workspaceSurfaces[restoredWorkspace]?.find(tab => !disabledApplicationTabs.includes(tab)) || 'skills';
 const restoredButton = document.querySelector(`.tab[data-tab="${restoredTab}"]`);
 if (restoredButton) restoredButton.dispatchEvent(new MouseEvent('click'));
 else ask('list', { tab:'skills', filter:'all', q:'' });

@@ -17,7 +17,7 @@ assert.match(extension,
   /case "openActionLibrary":[\s\S]*?openActionLibrary\(context\)[\s\S]*?break/,
   "legacy host requests route to Library, not the Workbench");
 assert.match(extension, /registerCommand\("personalKnowledge.openEmbeddedActionLibrary"[\s\S]*?session\.snapshot\.tab = "actionLibrary"/);
-assert.match(extension,/registerCommand\("personalKnowledge.openActions", \(\) => openActionWorkbench\(context\)\)/);
+assert.match(extension,/registerCommand\("personalKnowledge.openActions", \(\) => actionApplication\(\).openActionWorkbench\(context\)\)/);
 const library = fs.readFileSync(path.join(root,"resources","action-library.html"),"utf8");
 assert.ok(!library.includes('action-workbench.html'));
 assert.match(library,/Open in Workbench/);

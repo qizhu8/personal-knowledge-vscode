@@ -45,23 +45,23 @@ test("four-Chat credit settings persist exact IDs, preserve paused state and lea
       assert.deepEqual(chat[key], original[index][key], `${key} must not be changed by a credit setting`);
     }
     assert.equal(f.provider.settings(chat).activityCreditLimit, 1000);
-    assert.equal(f.provider.settings(chat).activityCreditLimitDefault, 200);
+    assert.equal(f.provider.settings(chat).activityCreditLimitDefault, 0);
     assert.equal(f.provider.settings(chat).activityReviewMs, 1200000);
     assert.equal(reopened.list().find(item => item.id === id).activityCreditLimit, 1000);
   }
   assert.deepEqual(reopened.load(f.outside.id, false), outside);
   const future = f.store.create(); f.store.library.move(future.id, f.group);
-  assert.equal(f.provider.settings(future).activityCreditLimit, 200, "a snapshot batch is not a future group default");
+  assert.equal(f.provider.settings(future).activityCreditLimit, 0, "a snapshot batch is not a future group default");
 });
 
-test("single-Chat zero, large and Unlimited limits are distinct from inherited default and time bypass", t => {
+test("single-Chat zero and legacy Unlimited settings remain compatible with positive limits and inherited default", t => {
   const f = fixture(t), id = f.ids[0];
   for (const limit of [0, 1000, 1_000_000_000, -1, null]) {
     f.provider.setActivityCreditLimits([id], limit);
     const chat = f.store.load(id, false);
     assert.equal(chat.activityCreditLimit, limit === null ? undefined : limit);
     const settings = f.provider.settings(chat);
-    assert.equal(settings.activityCreditLimit, limit === null ? 200 : limit);
+    assert.equal(settings.activityCreditLimit, limit === null ? 0 : limit);
     assert.equal(settings.activityReviewMs, 1200000);
     assert.equal(chat.activityBudgetBypass, undefined);
   }
@@ -99,7 +99,7 @@ test("a locally running response keeps its captured limit; configured cap applie
   const currentSettings = f.provider.settings(chat);
   f.provider.running.set(chat.id, new AbortController()); f.provider.chats.set(chat.id, chat);
   f.provider.setActivityCreditLimits([chat.id], 1000);
-  assert.equal(currentSettings.activityCreditLimit, 200);
+  assert.equal(currentSettings.activityCreditLimit, 0);
   assert.equal(f.provider.settings(chat).activityCreditLimit, 1000);
   assert.equal(f.provider.running.get(chat.id).signal.aborted, false);
 });

@@ -4,6 +4,86 @@ Chat folders, runtime Groups and Tasks are distinct identities. A folder organiz
 Chats; a runtime Group identifies a Chat window; a Task is an explicitly started
 unit of work. None is inferred from a model reply or a display name.
 
+## Read-only Chat task overview
+
+The **Task overview** button in the Chat toolbar's existing action drawer and
+Chat List opens a compact, workspace-scoped list of the latest recorded execution
+state per Chat. It does
+not certify completion of an overall managed Task. The existing library status
+is authoritative; pending approval and decision counts come only from the
+owning window's existing registries. Other windows' persisted input-wait states
+remain “Waiting for Input”, not inferred approvals. Unknown states are explicit.
+
+Approval waits, running work and attention states are prioritized in this
+separate projection without changing Chat history order. Failed, blocked (when
+explicitly reported), paused and stopped states retain their exact labels.
+Only non-Trash Chats in the selected Chat's workspace (or the current workspace
+when no Chat is selected) appear. Titles and IDs stay inside the local Chat
+view; messages, tool arguments, approval details and decision forms are omitted.
+
+Selecting a row uses the existing request-correlated Chat navigation and draft
+preservation path. The overview creates no executions, polling, settings,
+approval actions, retries or concurrency changes. Closing it restores focus to
+its entry button or the toolbar's action toggle. Reloads use the next host
+snapshot, not cached task status.
+
+### Installed overview qualification gate
+
+The sibling v5 test helper `tests/installed-chat-overview.mjs` and browser journey
+`tests/installed-chat-overview-browser.py` extend the existing isolated
+`installed-compatibility-chat.mjs` acceptance; they do not replace its installed
+VS Code API, baseline Note/MCP/Session qualification, or production renderer.
+The browser wrapper first runs the unchanged baseline browser, then observes
+real incoming state IPC. It never injects a `taskOverview` snapshot.
+
+The owning installed-runner change is deliberately separate from this UI slice.
+It needs a `--chat-overview` branch and explicit
+`--candidate-vsix=/absolute/custom-candidate.vsix --candidate-sha256=<sha256>`
+arguments. Verify both the unchanged shipped `.27` SHA and candidate SHA, install
+only into the runner's private extensions directory, and retain the candidate's
+official build/source-guard provenance. Do not overwrite the shipped VSIX, bump
+the version, or touch the live profile, installed extension, or MCP configuration.
+Before building, freeze the full official build-input/source-guard identity as
+well as this slice's file hashes and the three acceptance helper hashes. The UI
+slice stamp alone is not a complete candidate-source or package attestation.
+
+Runner hooks, in order:
+
+1. Import the helper in the outer runner; create `createOverviewModel({base})`.
+   After parsing each HTTP model request, but **before** the baseline request
+   counter/sequence, return when `await overviewModel.handle(request,response,input)`
+   is true. Unmarked baseline requests retain their original behavior.
+2. In the actual extension-host driver, import the helper and call
+   `observeInstalledChatRegistration(installed, require)` before real activation
+   and lazy Chat registration. Retain the observation until its provider resolves;
+   the host helper then restores the transparent registration wrapper.
+3. Keep the existing baseline browser and host assertions. Launch the new Python
+   browser wrapper with the same `fixture.json`. After capturing the baseline
+   Note/Session/Harness evidence, but **before** writing `host-evidence.json` or
+   allowing cleanup, await `runInstalledOverviewHost({base,installed,library,
+   vscode,context:actualContext,observation,requireInstalled:require})`. Include its
+   returned receipt in the outer accepted report.
+4. Allow at least 360 seconds for the combined baseline/overview journey.
+   Flush the synthetic provider and require empty fixture failures. Restore the
+   registration observer in failure cleanup as well. Keep the original baseline
+   provider-cancellation, gateway-attribution, no-user-profile, and no-Git-commit
+   assertions; do not relabel fixture-model evidence as a real provider run.
+
+The added journey creates actual persisted synthetic Chat IDs through the
+production provider, retains a named **read-only** PKM `get_note` approval while
+a second real inference is held, and verifies both appear concurrently. During
+view-only interaction it compares Chat/history/Session file hashes, settings,
+the fixture Note, live permissions/queues, approval/decision registries, running
+IDs, model requests and received IPC types. Subsequent explicit fixture actions
+check owning-Chat draft restoration, completion/failure, foreign workspace
+exclusion, real Trash, and a real isolated webview reload. This gate remains
+pending until the controlled candidate is officially built and installed.
+PKM Chat is a mandatory core feature. Application Center selections cannot
+disable it, and the legacy `apiChatEnabled` setting is ignored. Its view and
+Host registration are always available. The bundled Chat runtime does not
+require development mode; `apiChatPluginDevelopment` only permits trusted
+development bundles to be staged and hot-switched for debugging.
+
 ## Supervised multi-agent work
 
 Large parallel tasks should be planned as a dependency graph with bounded
@@ -67,6 +147,14 @@ The 3.2.51 acceptance exercised 60 native Chat switches across four isolated
 Linux VS Code windows and one restarted window, with no model calls. This
 verifies the background-rendering fix, not the sole cause of an unobserved
 Windows renderer crash or performance with the user's full live history.
+
+### Historical execution contexts
+
+Stored Chat history accepts the exact earlier Host-bound context hashes as
+historical evidence. Reading does not rewrite those contexts, task digests,
+permissions or queued inputs. New submissions and execution still require the
+current context validator; historical validation does not authorize replay or
+transfer ownership. Malformed contexts remain explicit read errors.
 
 ### Task-aware recall
 
@@ -158,10 +246,34 @@ by the Session runtime.
 
 ## Explicit work-goal boundaries and send failures
 
+Activity exposes recorded request state and a safe next action: pending permission,
+pending input, a running tool, completion, cancellation or failure. Failed Activity
+summaries retain the actual response error even while collapsed. A historical
+`running` record with no reported active attempt is explicitly unconfirmed, not
+proof of completion, process death or a stalled model.
+
+Live Activity shows time since the last recorded stage timestamp. This is not
+last-token time, remote process health or proof of idle execution. Permission and
+input waits remain waits regardless of elapsed time; display clocks never submit,
+approve, stop or retry work. Existing background-process status controls and
+provider/transport evidence remain separate. Errors and guidance use the existing
+locale catalog with English fallback.
+
+Chat is core, but optional Automation is not: the workbench module is loaded only
+through application admission, and its execution tools are omitted when disabled.
+This does not grant permissions or weaken the Host-bound execution checks.
+
 Composer planning advice and budget explanations occupy compact icons in the
 Workflow row, not persistent text rows. Their localized details appear in an
 overlay on hover, keyboard focus or click; Escape dismisses it. Budget correction
 removes the warning and any stale tooltip without changing the Send budget guard.
+Settings text actions wrap and size to their labels instead of inheriting square
+icon-button dimensions, including translated credit-limit controls.
+
+Portal controller/controlled transport identity is independent of manager/worker
+clothing. Paused and stopped work retain the frozen stirring pose; a stopped
+indicator remains red. Neither appearance nor a frozen animation proves a remote
+process has exited or that a business operation completed.
 
 The composer and programmable Chat API share the same explicit text command:
 start a message with `Start a new task: <objective>` or

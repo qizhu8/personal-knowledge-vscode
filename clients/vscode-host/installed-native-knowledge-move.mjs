@@ -14,6 +14,17 @@ const load = (installed, name) => import(pathToFileURL(join(installed, "next-run
 const areas = { note: "notes", skill: "skills", paper: "papers" };
 const content = "Changed body\n![paired](Before.assets/opaque.bin?q=1#view)\n";
 function fail(code) { throw Object.assign(new Error(code), { code }); }
+async function historicalArchiveStat(pin, kind) {
+  try {
+    return await lstat(pin.vsixPath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw Object.assign(new Error(`Missing historical ${kind} archive evidence: expected ${pin.vsixPath} `
+      + `with SHA-256 ${pin.vsixSha256}. Recover the exact original artifact from provenance; `
+      + "do not substitute another VSIX or change the historical pin."),
+    { code: "HELD_HISTORICAL_ARCHIVE_EVIDENCE_MISSING", cause: error });
+  }
+}
 function stateFor(value) {
   const state = preparations.get(value);
   if (!state) fail("INSTALLED_KNOWLEDGE_MOVE_ACTUAL_PREPARATION_REQUIRED");
@@ -373,6 +384,6 @@ export async function readInstalledKnowledgeMoveRestoredReceipt({ componentFixtu
 }
 
 export const installedKnowledgeMoveFixtureUtilities = Object.freeze({
-  hash, load, areas: Object.freeze({ ...areas }), absent, privateDirectory, files, hashes,
+  hash, load, areas: Object.freeze({ ...areas }), absent, privateDirectory, files, hashes, historicalArchiveStat,
   unchangedOriginalControls, noPrivatePublication, readJournal, liveJournal,
 });

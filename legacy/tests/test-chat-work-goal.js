@@ -22,6 +22,35 @@ function report(chat, patch = {}) {
     acceptance:[{ criterion:rootWorkCriterion, verified:true, evidenceCallIds:["probe"] }], ...patch };
 }
 
+test("Chinese references to the previous task explicitly resume its identity without accepting explanations or retargeting", () => {
+  const prompts = ["继续刚才同一个合成 QA 目标，不要新建或替换目标。", "恢复上次的任务。", "继续之前那个工作。"];
+  for (const status of ["paused", "interrupted"]) {
+    for (const text of prompts) {
+      const { chat } = fixture(), original = structuredClone(chat.workGoal), inputId = randomUUID();
+      chat.workGoal.status = status;
+      chat.workGoal.acceptance[0] = { ...chat.workGoal.acceptance[0], verified:true, evidenceCallIds:["probe"] };
+      prepareWorkGoal(chat, inputId, text, digest);
+      assert.equal(chat.workGoal.status, "active");
+      assert.equal(chat.workGoal.id, original.id);
+      assert.equal(chat.workGoal.inputId, original.inputId);
+      assert.equal(chat.workGoal.objective, original.objective);
+      assert.equal(chat.workGoal.attemptInputId, inputId);
+      assert.deepEqual(chat.workGoal.acceptance, original.acceptance);
+      assert.equal(chat.workGoal.transitions.at(-1).reason, "user_resumed");
+    }
+    for (const text of ["继续刚才的解释。", "继续说明刚才那个任务。", "继续刚才的解释，不要恢复任务。"]) {
+      const { chat } = fixture(); chat.workGoal.status = status;
+      const before = structuredClone(chat.workGoal);
+      prepareWorkGoal(chat, randomUUID(), text, digest);
+      assert.deepEqual(chat.workGoal, before);
+    }
+    const { chat } = fixture(); chat.workGoal.status = status;
+    const before = structuredClone(chat.workGoal);
+    assert.throws(() => prepareWorkGoal(chat, randomUUID(), prompts[0], "b".repeat(64)), /another execution context/);
+    assert.deepEqual(chat.workGoal, before);
+  }
+});
+
 test("batch evidence retains eight realistic identities at half the exact UTF8 cost", () => {
   const { chat, reply } = fixture();
   const names = ["read_file", "search_text", "run_process", "replace_text", "save_file", "capability_read", "find_files", "list_directory"];

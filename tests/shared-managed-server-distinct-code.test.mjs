@@ -121,6 +121,8 @@ test("distinct compiled Core versions survive A-B-A, official retirement, exact 
   });
   const phases = [];
   const observe = async (label, expectedMarker, manifest) => {
+    // Consume the actual catalog and ACK each reviewed handoff, never replay a stale business call.
+    await client.listTools();
     const overMcp = unwrap(await client.callTool({ name: "server_info", arguments: {} }));
     const overHttp = await http("server_info");
     const marker = value => value.result.features.filter(item => item.startsWith("runtime-code-upgrade-proof:"));

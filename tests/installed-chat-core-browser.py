@@ -51,6 +51,39 @@ def run_core(page):
 
     try:
         frame = chat_frame()
+        fixture = json.loads(Path(sys.argv[1]).read_text())
+        if fixture.get("plugin"):
+            original_chat = frame.locator("#chats").input_value()
+            for stage, marker in [("staged", ""), ("activated", "fixture-1.0.1"),
+                                  ("rolled-back", ""), ("ready", "fixture-1.0.1")]:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    step = base / "chat-plugin-step.json"
+                    if step.exists() and json.loads(step.read_text())["stage"] == stage:
+                        break
+                    page.wait_for_timeout(100)
+                else:
+                    raise AssertionError(f"Installed plugin command did not reach {stage}")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    frame = chat_frame()
+                    try:
+                        ready = (frame.evaluate("document.documentElement.dataset.pkmPluginVersion || ''") == marker
+                                 and frame.locator("#chats").input_value() == original_chat
+                                 and "CANCEL_INSTALLED" in frame.locator("#messages").inner_text())
+                        if ready:
+                            break
+                    except PlaywrightError as error:
+                        if not frame.is_detached() and "Execution context was destroyed" not in str(error):
+                            raise
+                    page.wait_for_timeout(100)
+                else:
+                    raise AssertionError(f"Plugin UI did not preserve the current Chat at {stage}")
+                (base / "chat-plugin-browser.json").write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            deadline = time.monotonic() + 30
+            while not (base / "chat-plugin-evidence.json").exists():
+                assert time.monotonic() < deadline, "Plugin host evidence did not finish"
+                page.wait_for_timeout(100)
         previous_id = frame.locator("#chats").input_value()
         frame.locator("#back").click()
         frame.locator("#list-new").click()

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { planLegacyImport, importLegacyWorkspace } from "../dist/legacy-import.js";
 import { memoryScope } from "../dist/memory.js";
 import { Storage } from "../dist/storage.js";
+import { backendVersion } from "../dist/public-identity.js";
 import { legacyIndexedKnowledgeRead } from "../dist/legacy-retrieval-index.js";
 import { LegacyMcpPythonWorker } from "../dist/legacy-mcp-python-worker.js";
 import { createWorkspaceBackup, restoreWorkspaceBackup } from "../dist/workspace-backup.js";
@@ -601,7 +602,7 @@ print(json.dumps({"origins":origins,"isolated":bool(sys.flags.isolated),"noSite"
   };
   const first = await stage(destination);
   assert.equal(first.enabledFeatureDomains.length, 0);
-  assert.equal(first.version, "0.1.0");
+  assert.equal(first.version, backendVersion);
   await publishIsolatedManagedGeneration(managedRoot, first.generation);
   const firstConnection = await connect(managedRoot);
   assert.equal((await call(firstConnection, "get_note", { id: "legacy" })).title, "Original legacy Note");

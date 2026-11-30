@@ -10,7 +10,7 @@ import { compatibilityMcpConfiguration } from "./compatibility-mcp.js";
 import { acquireCompatibilityGatewayCustody } from "./compatibility-gateway-custody.js";
 import { originalMcpPrivateBytes } from "./original-mcp-root-custody.js";
 import { assertOriginalMcpBrokerDirectory, originalMcpBrokerProcessPin } from "./original-mcp-relay.js";
-import { startCompatibilityGatewayAuthority, type CompatibilityGatewayHost, type CompatibilityGatewaySelection,
+import { CompatibilityParticipantFreshnessError, startCompatibilityGatewayAuthority, type CompatibilityGatewayHost, type CompatibilityGatewaySelection,
   type CompatibilitySwitchExpectation, type CompatibilityDispatchMode, type VerifiedCompatibilityGateway } from "./compatibility-gateway-authority.js";
 
 type Json = Record<string, any>;
@@ -121,6 +121,13 @@ async function body(req: IncomingMessage) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw denied();
   return value as Json;
 }
+export class CompatibilityPrivateResponseError extends Error {
+  constructor(readonly status: number, readonly route: string, detail: string) {
+    super(`Private owner request ${route} returned HTTP ${status}: ${detail}. No result was inferred or replayed.`);
+    this.name = "CompatibilityPrivateResponseError";
+  }
+}
+
 async function request(endpoint: Json, route: string, input: Json) {
   if (!loopback(endpoint.origin) || !hex(endpoint.token) || !uuid(endpoint.serviceId)) throw denied();
   let res: Response;
@@ -137,8 +144,17 @@ async function request(endpoint: Json, route: string, input: Json) {
   }
   const text = await res.text();
   if (text.length > 2_000_000) throw denied();
-  const result = JSON.parse(text) as Json;
-  if (!res.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Owner or peer unavailable; no replay.");
+  let result: Json;
+  try { result = JSON.parse(text); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new CompatibilityPrivateResponseError(res.status, route,
+      text.trim() ? "invalid JSON response" : "empty JSON response");
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result))
+    throw new CompatibilityPrivateResponseError(res.status, route, "expected a JSON object response");
+  if (!res.ok) throw new CompatibilityPrivateResponseError(res.status, route,
+    typeof result.detail === "string" ? result.detail : "Owner or peer unavailable; no replay");
   return result;
 }
 export { request as requestCompatibilityOwner };
@@ -223,8 +239,17 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
   const custody = admission.custody;
   const selection: CompatibilityGatewaySelection = { mode: initialMode, selectionRevision: randomUUID(),
     switching: false, failed: false };
+  let failure: Error | undefined;
+  function failSelection(context: string, cause?: unknown) {
+    selection.failed = true;
+    if (!failure) {
+      failure = new Error(context, { cause });
+      console.error("Compatibility selection failed closed:", failure);
+    }
+    return failure;
+  }
   type Member = { id: string; authority: Authority; host: CompatibilityGatewayHost; process: ReturnType<typeof originalMcpBrokerProcessPin>;
-    callback?: Json; checked: number; busy: boolean; leaving: boolean };
+    callback?: Json; checked: number; busy: boolean; leaving: boolean; staleReported?: boolean; probing?: Promise<void> };
   const members = new Map<string, Member>();
   const reservations = new Map<string, { process: Member["process"]; callback: Json; busy: boolean }>();
   const participants = new Map<string, string>();
@@ -232,7 +257,7 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
   let evidenceQueue = Promise.resolve();
   function serializeEvidence(task: () => Promise<void>) {
     const result = evidenceQueue.then(task);
-    evidenceQueue = result.catch(() => { selection.failed = true; });
+    evidenceQueue = result.catch(error => { failSelection("Custody evidence update failed.", error); });
     return result;
   }
   async function participant(id: string, process: Member["process"]) {
@@ -261,9 +286,20 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
   const assertMember = (member: Member, refreshing = false) => {
     try {
       custody.assertHeld(); processHeld(member.process);
-      if (member.leaving || !refreshing && member.callback && Date.now() - member.checked > 5_000) throw denied();
       member.host.assertAllowed?.();
-    } catch (error) { selection.failed = true; throw new Error(denied().message, { cause: error }); }
+    } catch (error) {
+      throw new Error(denied().message, {
+        cause: failSelection(`Participant ${member.id} (PID ${member.process.pid}) authorization check failed.`, error),
+      });
+    }
+    if (member.leaving) throw denied();
+    if (!refreshing && member.callback && Date.now() - member.checked > 5_000) {
+      if (!member.staleReported) {
+        console.warn(`Compatibility participant ${member.id} (PID ${member.process.pid}) freshness expired; no call dispatched until a verified probe.`);
+        member.staleReported = true;
+      }
+      throw new CompatibilityParticipantFreshnessError("STALE_PARTICIPANT: Host freshness expired; wait for a verified probe. No call dispatched.");
+    }
   };
   async function add(id: string, memberHost: CompatibilityGatewayHost,
     process: Member["process"], callback?: Json, readOnly = false) {
@@ -274,29 +310,59 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
       hasActiveChatWork: () => member.callback ? member.busy : !!memberHost.hasActiveChatWork?.(),
       acquireCustody: async () => ({ launchGrant: custody.launchGrant,
         beginRecoveryEvidence: custody.beginRecoveryEvidence, completeRecoveryEvidence: custody.completeRecoveryEvidence,
-        assertHeld: () => custody.assertHeld(), async release(clean: boolean) { if (!clean) selection.failed = true; } }),
+        assertHeld: () => custody.assertHeld(), async release(clean: boolean) {
+          if (!clean) failSelection(`Participant ${id} (PID ${process.pid}) authority closed with unresolved custody.`);
+        } }),
     }, initialMode, selection);
     member.authority = authority;
     members.set(id, member);
     return member;
   }
-  async function probe(member: Member) {
+  function probe(member: Member): Promise<void> {
+    return member.probing ??= refreshMember(member).finally(() => { delete member.probing; });
+  }
+  async function refreshMember(member: Member) {
     assertMember(member, true);
     if (member.callback) {
-      const observed = await request(member.callback, "/peer/probe", {});
+      let observed: Json;
+      try {
+        observed = await request(member.callback, "/peer/probe", {});
+      } catch (error) {
+        if (!(error instanceof CompatibilityPrivateResponseError)
+          || error.status !== 408 || error.route !== "/peer/probe") throw error;
+        assertMember(member, true);
+        member.checked = 0;
+        if (!member.staleReported) {
+          console.warn(`Compatibility participant ${member.id} (PID ${member.process.pid}) probe returned HTTP 408; no call dispatched until a verified probe.`);
+          member.staleReported = true;
+        }
+        throw new CompatibilityParticipantFreshnessError(
+          "STALE_PARTICIPANT: Host probe timed out; wait for a verified probe. No call dispatched.", { cause: error });
+      }
       if (observed.allowed !== true || typeof observed.busy !== "boolean") throw denied();
+      assertMember(member, true);
       member.busy = observed.busy;
       member.checked = Date.now();
+      member.staleReported = false;
     } else member.busy = !!member.host.hasActiveChatWork?.();
     await activity(member.id, member.busy);
   }
   async function probeAll() {
     const entries = [...members.values()].filter(member => !member.leaving);
     const outcomes = await Promise.allSettled(entries.map(probe));
-    const failed = outcomes.find((outcome, index) => outcome.status === "rejected"
-      && members.get(entries[index]!.id) === entries[index] && !entries[index]!.leaving);
+    const stillPresent = (index: number) =>
+      members.get(entries[index]!.id) === entries[index] && !entries[index]!.leaving;
+    let failedIndex = outcomes.findIndex((outcome, index) => outcome.status === "rejected"
+      && !(outcome.reason instanceof CompatibilityParticipantFreshnessError) && stillPresent(index));
+    if (failedIndex < 0) failedIndex = outcomes.findIndex((outcome, index) =>
+      outcome.status === "rejected" && stillPresent(index));
+    const failed = outcomes[failedIndex];
     if (failed?.status === "rejected") {
-      selection.failed = true; throw new Error(denied().message, { cause: failed.reason });
+      const member = entries[failedIndex]!;
+      if (failed.reason instanceof CompatibilityParticipantFreshnessError) throw failed.reason;
+      throw new Error(denied().message, {
+        cause: failSelection(`Participant ${member.id} (PID ${member.process.pid}) probe failed.`, failed.reason),
+      });
     }
     for (const [id, reservation] of reservations) {
       try {
@@ -305,8 +371,11 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
         if (observed.allowed !== true || typeof observed.busy !== "boolean") throw denied();
         reservation.busy = observed.busy;
         await activity(id, reservation.busy);
-      } catch {
-        if (reservations.get(id) === reservation) { selection.failed = true; throw denied(); }
+      } catch (error) {
+        if (reservations.get(id) === reservation) {
+          failSelection(`Reserved participant ${id} (PID ${reservation.process.pid}) probe failed.`, error);
+          throw denied();
+        }
       }
     }
   }
@@ -475,7 +544,10 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
           members.delete(member.id);
           const last = !!service && !members.size && !reservations.size;
           return { last };
-        } catch (error) { selection.failed = true; throw error; }
+        } catch (error) {
+          failSelection(`Participant ${member.id} (PID ${member.process.pid}) departure failed.`, error);
+          throw error;
+        }
         finally { joining = false; }
       }
       throw denied();
@@ -492,6 +564,7 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
           setImmediate(() => service.onIdle());
         return result;
       } catch (error) {
+        if (selection.failed) failSelection(`Private management operation ${route} failed.`, error);
         // A terminal refusal (stale browser binding, busy switch, invalid join)
         // is not transport loss. Sticky participant/Original failures stay pending.
         if (evidence && !selection.failed) await custody.completeRecoveryEvidence(evidence);
@@ -511,7 +584,8 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
       return result;
     };
     const abandoned = (route: string) => {
-      if (["/host/join", "/host/leave", "/host/switch", "/host/browser-read"].includes(route)) selection.failed = true;
+      if (["/host/join", "/host/leave", "/host/switch", "/host/browser-read"].includes(route))
+        failSelection(`Private management response disconnected during ${route}; no result was inferred or replayed.`);
     };
     if (admission.reservation) {
       const descriptor = readDescriptor(config.knowledgeRoot).value;
@@ -525,8 +599,11 @@ export async function startOrJoinCompatibilityGateway(input: unknown, bundled: V
     }
     timer = setInterval(() => {
       if (!closing) void probeAll().then(() => {
-        if (selection.failed) service?.onFailure?.(new Error("Compatibility selection failed closed."));
-      }).catch(error => service?.onFailure?.(error));
+        if (selection.failed) service?.onFailure?.(failure ?? new Error("Compatibility selection failed closed."));
+      }).catch(error => {
+        if (!(error instanceof CompatibilityParticipantFreshnessError) || selection.failed)
+          service?.onFailure?.(error);
+      });
     }, 1_000);
     timer.unref();
   } catch (error) {

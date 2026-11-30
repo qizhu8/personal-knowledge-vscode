@@ -52,6 +52,32 @@ test("Chat visibility restores current state once without replaying ready or res
   assert.equal(backend.view, undefined);
 });
 
+test("plugin UI switching refreshes the attached view without duplicate listeners, new Chat or inference", t => {
+  const shell = require("../dist/chat/api-chat-shell");
+  const { refreshChatPluginUi } = require("../dist/chat/chat-plugin-ui");
+  let rendered = 0, listeners = 0, disposed;
+  t.mock.method(shell, "renderApiChat", () => rendered++);
+  const backend = new ApiChatView({});
+  const saved = { id: "fixture-chat", permissionMode: "allow-all", messages: [{ content: "durable fixture history" }] };
+  backend.chat = saved;
+  t.mock.method(backend, "send", () => { throw new Error("UI switch must never start an inference"); });
+  const view = {
+    visible: true,
+    webview: { onDidReceiveMessage() { listeners++; return { dispose() {} }; } },
+    onDidChangeVisibility() { return { dispose() {} }; },
+    onDidDispose(callback) { disposed = callback; return { dispose() {} }; },
+  };
+  backend.attachWebviewView(view);
+  refreshChatPluginUi(); refreshChatPluginUi();
+  assert.equal(rendered, 3);
+  assert.equal(listeners, 1);
+  assert.equal(backend.chat, saved);
+  assert.equal(backend.view, view);
+  disposed();
+  refreshChatPluginUi();
+  assert.equal(rendered, 3, "Disposed views must not retain plugin refresh listeners");
+});
+
 test("passive Host initialization and reload preserve crashed Goal evidence without execution admission", async t => {
   const { spawnSync } = require("node:child_process");
   const { readChatToolEvidence } = require("../dist/chat/chat-memory");

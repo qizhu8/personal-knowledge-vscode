@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { createHash } from "crypto";
 import { ChatInferenceClock } from "./chat-inference-timing";
-import { ApiChatMessage, ApiChatRequest, ApiChatToolEvent, ChatImage, decodeChatImage, ChatToolLoopGuard, toolBudgetSummary, chatInferenceOutputByteLimit, chatTransportReceipt, chatToolRoundBudgetNotice } from "./api-chat-client";
+import { ApiChatMessage, ApiChatRequest, ApiChatToolEvent, ChatImage, ChatPluginExecutionError, decodeChatImage, createChatToolLoop, toolBudgetSummary, chatInferenceOutputByteLimit, chatTransportReceipt, chatToolRoundBudgetNotice } from "./api-chat-client";
 import { ChatBudgetExceededError, ChatModelProfile, ChatTokenUsage, checkReportedOutput, reportedReasoningTokens, reportedCopilotUsage } from "./api-chat-models";
 import { abortable } from "./api-chat-tools";
 import { executeChatToolBatch } from "./chat-tool-execution";
@@ -96,7 +96,7 @@ export async function streamVscodeChat(model: VscodeChatModel, request: VscodeCh
   let timedOut = false;
   const inferenceClock = new ChatInferenceClock("vscode", request.onInferenceTiming);
   let unreportedUsage: ChatTokenUsage | undefined;
-  const loop = new ChatToolLoopGuard(request);
+  const loop = createChatToolLoop(request);
   const cancellation = new host.CancellationTokenSource();
   const native = host as typeof host & {
     LanguageModelTextPart?: new (value: string) => NativePart;
@@ -354,7 +354,7 @@ export async function streamVscodeChat(model: VscodeChatModel, request: VscodeCh
       await request.afterRound?.(round);
       if (!calls.length) {
         if (!responseText && !responseImages.length) throw new VscodeChatError("The model returned an empty response.");
-        const continuation = !loop.summarizing && request.beforeFinish?.();
+        const continuation = !loop.summarizing && await request.beforeFinish?.();
         if (continuation) {
           messages.push({ role: "assistant", content: responseText }, { role: "system", content: continuation });
           continue;
@@ -377,7 +377,7 @@ export async function streamVscodeChat(model: VscodeChatModel, request: VscodeCh
       Object.assign(failure, { code: error.code });
       throw failure;
     }
-    if (error instanceof VscodeChatError || error instanceof ChatBudgetExceededError) throw error;
+    if (error instanceof VscodeChatError || error instanceof ChatBudgetExceededError || error instanceof ChatPluginExecutionError) throw error;
     if (errorChainText(error).some(text => text.includes("Auto mode needs a prompt or a command to route a request."))) {
       throw new VscodeChatError("Copilot Auto could not route the tool follow-up through the VS Code Language Model API. Select Auto · Copilot SDK (or a specific model), then retry explicitly. Completed tool results were preserved; no automatic retry was performed.");
     }
@@ -391,5 +391,6 @@ export async function streamVscodeChat(model: VscodeChatModel, request: VscodeCh
     cancellation.cancel(); cancellation.dispose();
     inferenceClock.finish("interrupted");
     if (unreportedUsage) request.onUsage?.(unreportedUsage);
+    await loop.close?.();
   }
 }

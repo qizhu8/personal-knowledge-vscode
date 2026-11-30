@@ -1,3 +1,11 @@
+/** Exact manager selection and actual tool-schema acknowledgment; not actor authority. */
+export interface SharedDispatchGeneration {
+  selectionRevision: string;
+  generation: string;
+  runtimeBuild: string;
+  catalogSha256: string;
+}
+
 export interface SharedManagedBinding {
   origin: string;
   serviceId: string;
@@ -29,16 +37,21 @@ export function validateSharedManagedBinding(binding: SharedManagedBinding) {
 }
 
 /** No retry, redirect following, inferred origin or authority escalation. */
-export async function sharedManagedRequest(binding: SharedManagedBinding, path: string, input?: unknown) {
+export class SharedManagedResponseError extends Error {
+  constructor(readonly status: number, readonly response: Record<string, unknown>) {
+    super(JSON.stringify(response));
+  }
+}
+export async function sharedManagedRequest(binding: SharedManagedBinding, path: string, input?: unknown, timeoutMs = 120_000) {
   validateSharedManagedBinding(binding);
   if (!/^\/(?:shared|manage)\/[a-z-]+$/.test(path)) throw new Error("Invalid shared service route.");
   const response = await fetch(`${binding.origin}${path}`, {
-    method: input === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
-    headers: { Authorization: `Bearer ${binding.token}`, "X-PKM-Service-Id": binding.serviceId,
+    method: input === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+    headers: { Authorization: `Bearer ${binding.token}`, "X-PKM-Service-Id": binding.serviceId, Connection: "close",
       ...(input === undefined ? {} : { "Content-Type": "application/json" }) },
     ...(input === undefined ? {} : { body: JSON.stringify(input) }),
   });
   const value = await response.json() as Record<string, any>;
-  if (!response.ok || value.error) throw new Error(JSON.stringify(value));
+  if (!response.ok || value.error) throw new SharedManagedResponseError(response.status, value);
   return value;
 }

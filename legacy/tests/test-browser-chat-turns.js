@@ -179,9 +179,10 @@ test("native browser Send and exact Stop use the existing store, writer and stre
     let modals = 0;
     const approve = () => view.approveDetachedConversation(grant, inherited.id, () => {});
     consent = () => { modals++; };
+    cfg.apiChatActivityCreditLimit = 25;
     await assert.rejects(approve(), /requires an Unlimited activity credit limit.*Credit limit menu/);
     assert.equal(modals, 0);
-    cfg.apiChatActivityCreditLimit = -1;
+    cfg.apiChatActivityCreditLimit = 0;
     cfg.apiChatProvider = "openai-compatible";
     assert.equal(await approve(), undefined);
     assert.equal(modals, 1);

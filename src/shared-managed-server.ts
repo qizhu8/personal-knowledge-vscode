@@ -199,7 +199,15 @@ export async function startSharedManagedServer(options: {
   let backgroundChat: { active: number; uncertain: number } | undefined;
   const clients = new Set<string>(), approvals = new Map<string, Approval>(), calls = new Set<Promise<unknown>>();
   const managementExecuting = new Set<string>();
+  const ackClients = new Set<string>();
+  const acknowledgments = new Map<string, unknown>();
   let transition = false, revision = randomUUID(), catalogPin = state.catalogSha256, closing: Promise<void> | undefined;
+  const dispatchGeneration = () => ({ selectionRevision: revision, generation: backend?.generation,
+    runtimeBuild: backend?.runtimeBuild, catalogSha256: state.catalogSha256 });
+  const acknowledged = (clientId: string, ticket: unknown) => !ackClients.has(clientId)
+    || isDeepStrictEqual(ticket, dispatchGeneration()) && isDeepStrictEqual(acknowledgments.get(clientId), ticket);
+  const staleGeneration = () => ({ error: "STALE_GENERATION: Refresh the actual tool catalog and explicitly ACK before a new call; no automatic replay.",
+    code: "STALE_GENERATION", effect: "not-committed", dispatchGeneration: dispatchGeneration() });
   const status = () => ({
     schema: "pkm.shared-service-status/v1", serviceId: state.serviceId, managedRoot: root,
     phase: state.phase, generation: backend?.generation ?? state.generation, workspaceId: state.workspaceId,
@@ -251,7 +259,7 @@ export async function startSharedManagedServer(options: {
       backgroundChat = (await backend!.control!("status")).backgroundChat;
       if (backend!.generation !== expectedGeneration) fail("Core generation readiness changed.");
       const pin = createHash("sha256").update(JSON.stringify(backend!.tools)).digest("hex");
-      if (catalogPin && catalogPin !== pin) fail("Core MCP contracts changed; client re-enrollment required.");
+      // Exact catalog changes are admitted only through a fresh per-session ACK.
       catalogPin = pin; state.catalogSha256 = pin;
       state.generation = backend!.generation; state.runtimeBuild = backend!.runtimeBuild;
       backend!.child.once("exit", () => {
@@ -648,10 +656,24 @@ export async function startSharedManagedServer(options: {
         clients.add(input.clientId); return reply(200, status());
       }
       if (!clients.has(input.clientId)) fail("Client is not enrolled.");
-      if (req.url === "/shared/leave") { clients.delete(input.clientId); return reply(200, { left: true }); }
+      if (req.url === "/shared/leave") {
+        clients.delete(input.clientId); ackClients.delete(input.clientId); acknowledgments.delete(input.clientId);
+        return reply(200, { left: true });
+      }
       if (state.phase !== "accepting" || !backend || transition)
         return reply(503, { error: "Service is not accepting; no call dispatched.", effect: "not-committed" });
-      if (req.url === "/shared/tools") return reply(200, { tools: backend.tools });
+      // Persistent MCP relays opt in; stateless HTTP/browser dispatch keeps its existing admission.
+      if (["/shared/tools", "/shared/call"].includes(req.url ?? "") && input.enrollAck === true)
+        ackClients.add(input.clientId);
+      if (req.url === "/shared/ack" || req.url === "/shared/tools" && input.acknowledge !== undefined) {
+        const ticket = req.url === "/shared/ack" ? input.dispatchGeneration : input.acknowledge;
+        if (!ackClients.has(input.clientId) || !isDeepStrictEqual(ticket, dispatchGeneration()))
+          return reply(409, staleGeneration());
+        acknowledgments.set(input.clientId, ticket);
+        return reply(200, { acknowledged: true, dispatchGeneration: dispatchGeneration(), tools: backend.tools });
+      }
+      if (req.url === "/shared/tools") return reply(200, { tools: backend.tools, dispatchGeneration: dispatchGeneration() });
+      if (!acknowledged(input.clientId, input.dispatchGeneration)) return reply(409, staleGeneration());
       if (req.url !== "/shared/call" || typeof input.name !== "string" || controls.has(input.name)
         || !backend.tools.some(tool => tool.name === input.name) || !object(input.arguments)) fail("Unsupported business call.");
       if (backendKind !== "standalone-core" && ["capability_read", "capability_call"].includes(input.name)
@@ -666,6 +688,13 @@ export async function startSharedManagedServer(options: {
         await save();
         try {
           guard.assertHeld();
+          // Durable receipt admission yields: recheck custody and the exact ACK afterwards.
+          if (owned !== backend || transition || state.phase !== "accepting"
+            || !acknowledged(input.clientId, input.dispatchGeneration)) {
+            state.receipts = state.receipts.filter(item => item !== receipt);
+            await save();
+            return staleGeneration();
+          }
           businessDispatched = true;
           const result = await owned.client.callTool({ name: input.name, arguments: input.arguments }, undefined, { timeout: 60_000 });
           const envelope = result.structuredContent as { error?: { effect?: string } } | undefined;

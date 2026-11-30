@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -45,7 +45,7 @@ process.send({ready:true});
   });
   const directory = join(root, ".pkm/state/compatibility-gateway");
   const marker = join(directory, "owner-pending.json");
-  return { root, directory, marker, crash, clean: () => new Promise(resolve => {
+  return { base, root, directory, marker, crash, clean: () => new Promise(resolve => {
     child.once("message", resolve); child.send("clean");
   }) };
 }
@@ -75,12 +75,15 @@ test("dead idle owner recovery archives evidence exactly once under competing co
 });
 
 test("a live peer blocks dead-owner recovery; admitted peer identity is not silently discarded", async t => {
-  const f = await fixture(t, { peer: true });
+  const f = await fixture(t, { peer: true, operation: true });
   await f.crash();
   const review = await inspect(f.root);
   assert.equal(review.recoverable, false);
   assert(review.reasons.some(reason => /test:peer: live/.test(reason)));
   await assert.rejects(recover(f.root, review.reviewSha256), /test:peer: live/);
+  await assert.rejects(recover(f.root, review.reviewSha256, {
+    decision: "abandon-without-replay", operationIds: review.unresolved.map(item => item.id), reason: "Explicit test review.",
+  }), /test:peer: live/);
   assert.equal((await readdir(f.directory)).some(name => name.startsWith("recovered-")), false);
 });
 
@@ -94,6 +97,117 @@ test("uncertain operation survives dead-owner recovery refusal with actionable e
   await assert.rejects(recover(f.root, review.reviewSha256), /Unresolved operation.*test:uncertain-write/);
   await readFile(f.marker);
   await readFile(review.unresolved[0].evidence);
+});
+
+test("explicit UNKNOWN abandonment archives the decision but never invents completion or replays work", async t => {
+  const f = await fixture(t, { operation: true });
+  await f.crash();
+  const before = await readFile(f.marker), review = await inspect(f.root);
+  const evidence = await readFile(review.unresolved[0].evidence);
+  const names = await readdir(join(f.directory, `evidence-${review.owner}`));
+  assert.equal(review.recoverable, false);
+  assert.equal(review.abandonableUnknown, true);
+  const decision = { decision: "abandon-without-replay", operationIds: review.unresolved.map(item => item.id),
+    reason: "Human accepts unknown effects; do not retry or roll back." };
+  const result = JSON.parse(await new Promise((resolve, reject) => execFile(process.execPath,
+    [new URL("../dist/compatibility-gateway-recovery-cli.js", import.meta.url).pathname,
+      "recover", f.root, "--confirm", review.reviewSha256,
+      "--abandon-unknown", decision.operationIds.join(","), "--reason", decision.reason],
+    { timeout: 15_000 }, (error, stdout, stderr) => error ? reject(Error(stderr || error.message)) : resolve(stdout))));
+  const receipt = JSON.parse(await readFile(join(result.archive, "review.json")));
+  assert.equal(receipt.recoverable, false, "Original review must not be rewritten as a clean outcome.");
+  assert.deepEqual(receipt.unresolved, review.unresolved);
+  assert.equal(receipt.unknownResolution.effects, "UNKNOWN");
+  assert.equal(receipt.unknownResolution.decision, decision.decision);
+  assert.equal(receipt.unknownResolution.reason, decision.reason);
+  assert.equal(receipt.unknownResolution.reviewSha256, review.reviewSha256);
+  assert.deepEqual(receipt.unknownResolution.operationIds, decision.operationIds);
+  assert.equal(result.automaticReplay, false);
+  assert.deepEqual(result.abandonedUnknown, review.unresolved);
+  assert.deepEqual(await readFile(join(result.archive, "owner-pending.json")), before);
+  assert.deepEqual(await readFile(review.unresolved[0].evidence), evidence);
+  assert.deepEqual(await readdir(join(f.directory, `evidence-${review.owner}`)), names);
+  await assert.rejects(readFile(f.marker), { code: "ENOENT" });
+  await assert.rejects(recover(f.root, review.reviewSha256, decision), /ENOENT/);
+});
+
+test("UNKNOWN review rejects missing, duplicated, unrelated and stale operation confirmation", async t => {
+  const f = await fixture(t, { operation: true });
+  await f.crash();
+  const before = await readFile(f.marker), review = await inspect(f.root);
+  const id = review.unresolved[0].id;
+  for (const [operationIds, reason] of [[[], "Reviewed"], [[id, id], "Reviewed"], [[randomUUID()], "Reviewed"], [[id], "   "]]) {
+    await assert.rejects(recover(f.root, review.reviewSha256, {
+      decision: "abandon-without-replay", operationIds, reason,
+    }));
+  }
+  const decision = { decision: "abandon-without-replay", operationIds: [id], reason: "Reviewed unknown." };
+  await assert.rejects(recover(f.root, "0".repeat(64), decision), /review changed/);
+  const fence = acquireLinuxRootWriterFence(f.root, "shared", 1_000);
+  try { await assert.rejects(recover(f.root, review.reviewSha256, decision), /fence|flock/i); }
+  finally { fence.release(); }
+  assert.deepEqual(await readFile(f.marker), before);
+  assert.equal((await readdir(f.directory)).some(name => name.startsWith("recovered-")), false);
+  await mkdir(join(f.root, ".pkm/state/managed-writer-session"), { mode: 0o700 });
+  const blocked = await inspect(f.root);
+  await assert.rejects(recover(f.root, blocked.reviewSha256, decision), /native writer-session journals/);
+  assert.deepEqual(await readFile(f.marker), before);
+});
+
+test("UNKNOWN abandonment cannot ignore an independently live operation process", async t => {
+  const f = await fixture(t, { operation: true });
+  await f.crash();
+  const before = await readFile(f.marker), original = await inspect(f.root);
+  const event = JSON.parse(await readFile(original.unresolved[0].evidence));
+  event.process = originalMcpBrokerProcessPin();
+  await writeFile(original.unresolved[0].evidence, JSON.stringify(event), { mode: 0o600 });
+  const review = await inspect(f.root);
+  assert.equal(review.abandonableUnknown, false);
+  await assert.rejects(recover(f.root, review.reviewSha256, {
+    decision: "abandon-without-replay", operationIds: [event.id], reason: "Explicit review cannot override live pins.",
+  }), /test:uncertain-write: live/);
+  assert.deepEqual(await readFile(f.marker), before);
+});
+
+test("interrupted UNKNOWN release retains pending admission and a durable decision before retry", async t => {
+  const f = await fixture(t, { operation: true });
+  await f.crash();
+  const before = await readFile(f.marker), review = await inspect(f.root);
+  const decision = { decision: "abandon-without-replay", operationIds: review.unresolved.map(item => item.id),
+    reason: "Explicit reviewed abandonment." };
+  const worker = join(f.base, "interrupted-recovery.mjs");
+  await writeFile(worker, `
+import fs from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+const rename=fs.promises.rename;
+fs.promises.rename=async (source,destination)=>{
+  if(source.endsWith("/owner-pending.json"))throw Error("Injected pre-release interruption");
+  return rename(source,destination);
+};
+syncBuiltinESMExports();
+const {recoverCompatibilityGateway:recover}=await import(${JSON.stringify(new URL("../dist/compatibility-gateway-recovery.js", import.meta.url).href)});
+try{await recover(${JSON.stringify(f.root)},${JSON.stringify(review.reviewSha256)},${JSON.stringify(decision)});process.send({unexpectedSuccess:true});}
+catch(error){process.send({error:error.message});}
+process.disconnect();
+`);
+  const child = fork(worker, [], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; });
+  const outcome = await new Promise((resolve, reject) => {
+    child.once("message", resolve); child.once("error", reject);
+    child.once("exit", () => reject(Error("Recovery worker exited without a result.")));
+  });
+  await exited;
+  assert.match(outcome.error, /Injected pre-release interruption/);
+  assert.deepEqual(await readFile(f.marker), before);
+  const archive = (await readdir(f.directory)).find(name => name.startsWith("recovered-"));
+  const receipt = JSON.parse(await readFile(join(f.directory, archive, "review.json")));
+  assert.equal(receipt.unknownResolution.effects, "UNKNOWN");
+  assert.deepEqual(receipt.unknownResolution.operationIds, decision.operationIds);
+  assert.equal((await inspect(f.root)).recoverable, false);
+  const { acquireColdCompatibilityGatewayCustody } = await import("../dist/compatibility-gateway-custody.js");
+  await assert.rejects(acquireColdCompatibilityGatewayCustody(f.root), /explicit recovery/);
+  assert.equal((await recover(f.root, review.reviewSha256, decision)).automaticReplay, false);
 });
 
 test("even an explicitly requested clean close cannot discard outstanding operation evidence", async t => {
@@ -129,7 +243,7 @@ test("independent native writer sessions and old uninstrumented custody cannot b
 
 for (const state of ["replacement-pid", "unverifiable-boot"]) {
   test(`manual recovery refuses ${state} rather than treating a failed PID probe as death`, async t => {
-    const f = await fixture(t);
+    const f = await fixture(t, { operation: true });
     await f.crash();
     const marker = JSON.parse(await readFile(f.marker));
     marker.process = originalMcpBrokerProcessPin();
@@ -139,6 +253,9 @@ for (const state of ["replacement-pid", "unverifiable-boot"]) {
     const review = await inspect(f.root);
     assert.equal(review.processes[0].state, state);
     await assert.rejects(recover(f.root, review.reviewSha256), new RegExp(state));
+    await assert.rejects(recover(f.root, review.reviewSha256, {
+      decision: "abandon-without-replay", operationIds: review.unresolved.map(item => item.id), reason: "Explicit test review.",
+    }), new RegExp(state));
   });
 }
 

@@ -57,6 +57,7 @@ test("readable tool activity uses recorded inputs without changing identity or i
     ["list_directory", { path:"src" }, "List directory src"],
     ["run_process", { program:"npm", arguments:["test", "--token=secret"] }, "Run npm"],
     ["invoke_vscode_tool", { name:"external_reader", input:{ path:"private", query:"not our schema" } }, "Invoke external_reader"],
+    ["invoke_web_research_tool", { name:"provider_web_search", input:{ question:"Current facts?" } }, "Invoke provider_web_search"],
     ["external_reader", { path:"not necessarily a file" }, "external_reader"],
   ]) {
     const call = { id:"call", name, arguments:JSON.stringify(args), status:"running" };

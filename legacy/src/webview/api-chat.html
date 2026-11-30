@@ -45,7 +45,7 @@
   <div id="pkm-chat-loading" class="pkm-chat-loading" role="progressbar" aria-label="Loading PKM Chat">Loading PKM Chat…</div>
   <aside id="native-chat-experiment" class="native-chat-experiment" role="status" hidden></aside>
   <section id="library-view" hidden aria-label="Chat List">
-    <header class="toolbar"><strong class="chat-list-heading">Chats</strong><button id="group-new" title="New group" aria-label="New group"><span class="codicon codicon-new-folder"></span></button><button id="list-new" title="New Chat" aria-label="New Chat"><span class="codicon codicon-add"></span></button></header>
+    <header class="toolbar"><strong class="chat-list-heading">Chats</strong><button id="list-task-overview" type="button" title="Task overview" aria-label="Task overview" aria-haspopup="dialog"><span class="codicon codicon-dashboard" aria-hidden="true"></span></button><button id="group-new" title="New group" aria-label="New group"><span class="codicon codicon-new-folder"></span></button><button id="list-new" title="New Chat" aria-label="New Chat"><span class="codicon codicon-add"></span></button></header>
     <div id="chat-list"></div>
   </section>
   <header class="toolbar chat-toolbar">
@@ -61,9 +61,18 @@
         <button id="rename" title="Rename chat" aria-label="Rename chat"><span class="codicon codicon-edit"></span></button>
         <button id="task" title="Start Task" aria-label="Start Task"><span class="codicon codicon-checklist"></span></button>
         <button id="chat-portal" title="Chat Portal: disconnected (closed)" aria-label="Chat Portal" aria-pressed="false"><svg class="portal-door" viewBox="0 0 24 24" aria-hidden="true"><path class="portal-frame" d="M5 21V10a7 7 0 0 1 14 0v11Z"/><path class="portal-leaf" d="M8 20V10a4 4 0 0 1 8 0v10Z"/><circle cx="14" cy="14" r="1"/></svg></button>
+        <button id="open-task-overview" type="button" title="Task overview" aria-label="Task overview" aria-haspopup="dialog"><span class="codicon codicon-dashboard" aria-hidden="true"></span></button>
       </div>
     </div>
   </header>
+  <dialog id="task-overview-dialog" aria-labelledby="task-overview-title" aria-describedby="task-overview-note">
+    <header><strong id="task-overview-title">Task overview</strong><button id="task-overview-close" type="button" autofocus>Close</button></header>
+    <p id="task-overview-note">Latest recorded execution per Chat, not overall task completion. Approvals and decisions are known to this window only. Viewing does not call models or change parallelism.</p>
+    <p class="task-overview-scope"><span>Workspace</span> <code id="task-overview-namespace"></code></p>
+    <div id="task-overview-counts" role="status" aria-live="polite" aria-atomic="true"></div>
+    <p id="task-overview-empty" hidden></p>
+    <ul id="task-overview-list" aria-label="Chat execution states"></ul>
+  </dialog>
   <section id="portal-state" aria-label="Portal connection" hidden></section>
   <dialog id="persona-dialog" aria-label="Current User / Agent Profiles">
     <header><strong>Current User / Agent Profiles</strong><button id="persona-close" type="button" aria-label="Close Profiles">Close</button></header>
@@ -194,7 +203,7 @@
       <label id="credit-limit-value-label" for="credit-limit-value">Credits per response</label>
       <input id="credit-limit-value" type="number" min="0" max="1000000000" step="1" value="1000" required>
       <p id="credit-limit-default"></p>
-      <p id="credit-limit-help">Applies to future responses and their inference rounds, not a prepaid balance or a whole-task spending cap. Token, time, permission and provider limits remain unchanged. No task is resumed.</p>
+      <p id="credit-limit-help">0 means unlimited (the default); positive values enable a credit limit. Applies to future responses and their inference rounds, not a prepaid balance or a whole-task spending cap. Token, time, permission and provider limits remain unchanged. No task is resumed.</p>
       <p id="credit-limit-status" role="status"></p>
       <div class="credit-limit-actions"><button id="credit-limit-cancel" type="button">Cancel</button><button id="credit-limit-apply" type="submit">Save credit limit</button></div>
     </form>

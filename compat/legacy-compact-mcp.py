@@ -11,7 +11,8 @@ from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StdioTransport
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_NAME = "pkm-v5"
+PUBLIC_NAME = "pkm"
+BACKEND_VERSION = json.loads((PACKAGE_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 sys.path.insert(0, str(PACKAGE_ROOT / "legacy" / "resources"))
 import capability_api
 from todo_api import register_todo_api_tools
@@ -96,11 +97,11 @@ async def main():
         if not options.managed_generation.is_absolute():
             parser.error("--managed-generation must be absolute")
         manifest = json.loads((options.managed_generation / "manifest.json").read_text(encoding="utf-8"))
-        if (manifest.get("version") != "0.1.0"
+        if (manifest.get("version") not in ("0.1.0", BACKEND_VERSION)
                 or manifest.get("enabledFeatureDomains") != []
                 or manifest.get("components") != {
                     "knowledge": "0.1.0", "chat": "0.1.0", "recipes": "0.1.0", "agent_sessions": "0.1.0"}):
-            parser.error("experimental generation cannot claim production versions or complete feature domains")
+            parser.error("managed generation has an unsupported release identity or feature domain contract")
         lifecycle = ManagedMcpLifecycle.from_directory(options.managed_generation)
         if lifecycle is None:
             parser.error("--managed-generation requires an existing experimental manifest")
@@ -114,7 +115,7 @@ async def main():
              **({"PKM_ACTION_SOURCE_IDENTITY": os.environ["PKM_ACTION_SOURCE_IDENTITY"]}
                 if "PKM_ACTION_SOURCE_IDENTITY" in os.environ else {})} or None)
     async with Client(transport) as backend:
-        mcp = FastMCP(PUBLIC_NAME)
+        mcp = FastMCP(PUBLIC_NAME, version=BACKEND_VERSION)
         if options.diagnostics_directory is not None:
             log = DiagnosticLog(options.diagnostics_directory)
             log.record("runtime.started", component="unified-mcp", parentPid=os.getppid())
@@ -167,7 +168,7 @@ async def main():
             @mcp.tool(annotations={"readOnlyHint": True})
             def check_version() -> dict:
                 """Report this isolated experimental generation, not production MCP compatibility."""
-                return {"name": PUBLIC_NAME, "version": "0.1.0",
+                return {"name": PUBLIC_NAME, "version": BACKEND_VERSION,
                         "components": lifecycle.manifest["components"],
                         "enabled_feature_domains": [], "capabilities": ["managed-lifecycle-v1"],
                         "experimental": True, "runtime": lifecycle.status()}

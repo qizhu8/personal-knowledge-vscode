@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { mkdir, readFile, readdir, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,15 +14,36 @@ import { installedNativeMemoryMarkers, registerInstalledNativeMemoryProvider } f
 
 assert(process.env.PKM_TEST_WORKSPACE, "Run helper regressions in the existing private Linux framework.");
 process.umask(0o077);
-const require = createRequire(import.meta.url), installed = resolve("clients/vscode-host");
-const recovery = await import(pathToFileURL(join(installed,
-  "next-runtime/server/dist/original-mcp-component-recovery.js")).href);
+const require = createRequire(import.meta.url);
+let installed, installedPin, recovery;
+test.after(async () => {
+  // A failed setup before ownership is pinned must not mask its original error.
+  if (!installedPin) return;
+  const stat = await lstat(installed, { bigint: true });
+  assert(stat.isDirectory());
+  assert.equal(stat.dev, installedPin.dev); assert.equal(stat.ino, installedPin.ino); assert.equal(stat.uid, installedPin.uid);
+  await rm(installed, { recursive: true });
+});
+test.before(async () => {
+  // Source-helper coverage uses a private production-shaped payload, never the shared host tree.
+  installed = resolve("tests", `.memory-source-payload-${randomUUID()}`);
+  await mkdir(installed, { mode: 0o700 });
+  installedPin = await lstat(installed, { bigint: true });
+  await copyFile(resolve("legacy/package.json"), join(installed, "package.json"));
+  require("../../scripts/stage-runtime.cjs").stage(join(installed, "next-runtime"), { production: true });
+  const { verifyNextPayload } = require(join(installed, "next-runtime/server/legacy/dist/runtime/next-payload-verifier.js"));
+  const verified = verifyNextPayload(installed);
+  assert.match(verified.buildId, /^[a-f0-9]{64}$/);
+  recovery = await import(pathToFileURL(join(installed,
+    "next-runtime/server/dist/original-mcp-component-recovery.js")).href);
+});
 const hash = value => createHash("sha256").update(value).digest("hex");
 const chatPath = resolve("legacy/dist/chat/api-chat-store.js"), moduleRoot = resolve("compute");
 const chatWriter = { path: chatPath, sha256: hash(await readFile(chatPath)) };
 const engineFiles = ["pkm_memory_engine/__init__.py", "pkm_memory_engine/engine.py", "pkm_memory_engine/memory.py"];
 const files = Object.fromEntries(await Promise.all(engineFiles.map(async path => [path, hash(await readFile(join(moduleRoot, path)))])));
-const memoryEngine = { python: "/usr/bin/python3", moduleRoot, files };
+assert(process.env.PKM_TEST_PYTHON, "Set PKM_TEST_PYTHON to the explicit test interpreter.");
+const memoryEngine = { python: process.env.PKM_TEST_PYTHON, moduleRoot, files };
 async function fixture(t) {
   const base = join(homedir(), ".local/state/pkm-v5-recovery");
   await mkdir(base, { recursive: true, mode: 0o700 });

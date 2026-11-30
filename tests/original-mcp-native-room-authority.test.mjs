@@ -50,7 +50,7 @@ async function fixture(t, { nativeUi = false } = {}) {
     resolveDir: root }, bundle: false, platform: "node", format: "esm", packages: "external",
     outfile: join(directory, "native.mjs"), logLevel: "silent" });
   const api = await import(pathToFileURL(join(directory, "native.mjs")));
-  const baseline = process.env.PKM_LEGACY_VSIX || join(root, "../personal-knowledge-vscode/personal-knowledge-4.0.22.vsix");
+  const baseline = process.env.PKM_LEGACY_VSIX || join(root, "personal-knowledge-4.0.22.vsix");
   assert.equal(hash(await readFile(baseline)), "1804071cb3b9fc86edc5933d5001db6ea1a8d7a9adf30d6d2b3166fcd6048f27");
   for (const name of ["chat-persistence.js", "chat-persistence-worker.js", "chatroom/chat-persistence.js",
     "chatroom/chat-persistence-worker.js", "chatroom/meeting-state.js", "chatroom/chat-room-credentials.js",

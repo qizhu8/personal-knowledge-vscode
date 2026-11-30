@@ -33,7 +33,7 @@
   const approvalNodes = new Map();
   let workerNodesChatId;
   let revealDispatch;
-  let screen = "library";
+  let screen = document.documentElement.dataset.pkmChatRefresh === "true" && saved.screen === "chat" ? "chat" : "library";
   let renderedChatId;
   let jumpToLatest = false;
   let followPaused = false;
@@ -52,6 +52,7 @@
     });
   });
   let library;
+  const taskOverview = window.PkmChatTaskOverview({ post: (...args) => post(...args) });
   const drafts = saved.drafts || {};
   const queuedDrafts = saved.queuedDrafts || {};
   const queuedEditorNodes = new Map();
@@ -164,9 +165,9 @@
     creditTargets = { chatIds: targets.map(chat => chat.id), ...(groupId === undefined ? {} : { groupId }) };
     const limit = targets[0].activityCreditLimit;
     const mixed = targets.some(chat => chat.activityCreditLimit !== limit);
-    element("credit-limit-mode").value = mixed ? "custom" : limit === undefined ? "default" : limit === -1 ? "unlimited" : "custom";
+    element("credit-limit-mode").value = mixed ? "custom" : limit === undefined ? "default" : limit === 0 || limit === -1 ? "unlimited" : "custom";
     element("credit-limit-value").value = !mixed && limit >= 0 ? limit : 1000;
-    element("credit-limit-default").textContent = defaultLimit === -1 ? t("Global default: Unlimited credits") : `${t("Global default")} · ${defaultLimit} credits`;
+    element("credit-limit-default").textContent = defaultLimit === 0 || defaultLimit === -1 ? t("Global default: Unlimited credits") : `${t("Global default")} · ${defaultLimit} credits`;
     element("credit-limit-scope").textContent = `${targets.length} ${t("Chats")} · ${groupId === undefined ? t("This Chat only") : t("Current group members only; future additions are not affected.")}`;
     element("credit-limit-targets").replaceChildren(...targets.map(chat => {
       const row = document.createElement("li"), id = document.createElement("code");
@@ -313,20 +314,49 @@
       return status === "running" ? `${model} working...` : model;
     };
     const latestStep = run.steps[run.steps.length - 1], latestTool = latestStep?.toolCallId && message.toolCalls?.find(tool => tool.id === latestStep.toolCallId);
-    label.textContent = `Activity [${completed} / ${(run.droppedSteps || 0) + run.steps.length}] ${active ? latestTool ? globalThis.PkmAgentHarness.describeToolCall(latestTool, t) : modelStageLabel(latestStep, statusOf(latestStep || {}, run.steps.length - 1)) || "Preparing request" : { complete: "Completed", cancelled: "Cancelled", failed: "Failed or interrupted" }[run.status] || run.status}`;
+    label.textContent = `Activity [${completed} / ${(run.droppedSteps || 0) + run.steps.length}] ${active ? latestTool ? globalThis.PkmAgentHarness.describeToolCall(latestTool, t) : modelStageLabel(latestStep, statusOf(latestStep || {}, run.steps.length - 1)) || "Preparing request" : { complete: "Completed", cancelled: "Cancelled", failed: "Failed or interrupted", running: t("Execution status unconfirmed") }[run.status] || run.status}`;
     label.title = `${run.model || ""} · Completed / recorded events; future work is shown only from recorded plans`;
     const currentStep = run.steps[run.steps.length - 1];
+    const currentAttempt = run.attemptId ? state.chat.progress?.attemptId === run.attemptId : run === state.chat.progress;
+    const approval = active && currentAttempt && state.approvals?.[0];
+    const decision = active && currentAttempt && state.decisions?.[0];
+    const diagnostic = document.createElement("p"); diagnostic.className = "activity-diagnostic";
+    const stateLabel = active ? approval ? t("Awaiting permission") : decision || currentStep?.status === "waiting" ? t("Awaiting input")
+      : latestTool?.status === "running" ? t("Tool running") : t("Request active")
+      : run.status === "complete" ? t("Completed") : run.status === "cancelled" ? t("Stopped")
+        : run.status === "running" ? t("Execution status unconfirmed") : t("Failed");
+    const reason = active ? approval?.title || decision?.title || modelStageLabel(currentStep, currentStep?.status)
+      : message.error || (run.status === "running" ? t("No active execution is reported for this recorded attempt.") : undefined);
+    const nextAction = active ? approval ? t("Review the pending permission request below.")
+      : decision || currentStep?.status === "waiting" ? t("Review the pending input request below.")
+        : t("No new stage is not proof of a stall. Review Activity or Stop explicitly; no automatic retry.")
+      : run.status === "complete" ? ""
+        : t("Review the recorded tool results before sending new input or explicitly retrying. Effects are not undone.");
+    diagnostic.textContent = [stateLabel, reason, nextAction].filter(Boolean).join(" · ");
+    diagnostic.setAttribute("role", "status");
+    if (!active && run.status !== "complete" && reason) label.textContent += ` · ${reason}`;
+    if (active) {
+      const recorded = run.steps.flatMap(step => [step.at, step.finishedAt]).filter(value => Number.isFinite(value) && value >= 0);
+      const lastStageAt = Math.max(run.startedAt, ...recorded);
+      const stageAge = document.createElement("span"); stageAge.className = "activity-stage-age";
+      stageAge.append(t("Since last recorded stage"), " ");
+      const age = document.createElement("span"); age.dataset.started = lastStageAt;
+      age.textContent = elapsed(Math.max(0, Date.now() - lastStageAt));
+      stageAge.append(age);
+      stageAge.title = t("Stage timestamps do not measure token streaming, remote process health or task completion.");
+      diagnostic.append(" · ", stageAge);
+    }
     const timer = document.createElement("span"); timer.className = "elapsed"; timer.dataset.started = currentStep?.at ?? run.startedAt;
     if (!active) timer.dataset.finished = run.finishedAt ?? currentStep?.at ?? run.startedAt;
     timer.setAttribute("aria-hidden", "true"); timer.title = "Elapsed current step time";
-    summary.append(icon, label, timer); section.append(summary);
+    summary.append(icon, label, timer); section.append(summary, diagnostic);
     const filterLabel = document.createElement("label"); filterLabel.className = "activity-filter";
     filterLabel.append(document.createTextNode("Type "));
     const filter = document.createElement("select"); filter.setAttribute("aria-label", "Activity type filter");
-    for (const [value, text] of [["all", "All"], ["llm", "LLM"], ["cmd", "CMD"], ["info", "INFO"]]) {
+    for (const [value, text] of [["focused", "Current / recent"], ["all", "Full history"], ["llm", "LLM"], ["cmd", "CMD"], ["info", "INFO"]]) {
       const option = document.createElement("option"); option.value = value; option.textContent = text; filter.append(option);
     }
-    filter.value = activityFilters.get(key) || "all"; filterLabel.append(filter); section.append(filterLabel);
+    filter.value = activityFilters.get(key) || "focused"; filterLabel.append(filter); section.append(filterLabel);
     const list = document.createElement("ol"); list.className = "workflow-events";
     const tools = new Map((message.toolCalls || []).map(tool => [tool.id, tool]));
     const rows = new Map();
@@ -335,6 +365,9 @@
       const previous = rows.get(identity);
       rows.set(identity, { ...step, firstAt: previous?.firstAt ?? step.at, status: statusOf(step, index), index });
     });
+    const recentIds = new Set([...rows.keys()].slice(-8));
+    const focused = filter.value === "focused";
+    let earlierCompleted = 0;
     const sdkStarts = run.steps.map((step, index) => step.label === "Starting Copilot SDK session" ? index : -1).filter(index => index >= 0);
     const sdkGroupFor = step => {
       const index = sdkStarts.findLast(start => start <= step.index);
@@ -395,6 +428,11 @@
     for (const [id, step] of rows) {
       const tool = tools.get(step.toolCallId);
       if (tool) tools.delete(tool.id);
+      if (focused && step.status === "complete" && !recentIds.has(id)
+        && !messageExpanded.has(`${state.chat.id}:${messageId || key}:${id}`)) {
+        earlierCompleted++;
+        continue;
+      }
       const receipt = step.kind === "model" ? message.budgetReceipts?.find(item => item.round === step.round) : undefined;
       const summaries = step.kind === "model" ? message.reasoningSummaries?.filter(item => item.round === step.round) : [];
       let body;
@@ -435,7 +473,13 @@
         group.children.append(row);
       }
     }
+    const recentTools = new Set([...tools.keys()].slice(-8));
     for (const tool of tools.values()) {
+      if (focused && tool.status === "complete" && !recentTools.has(tool.id)
+        && !messageExpanded.has(`${state.chat.id}:${messageId || key}:tool:${tool.id}`)) {
+        earlierCompleted++;
+        continue;
+      }
       const body = document.createElement("pre"); body.textContent = `${tool.name}\n${tool.arguments}\n\n${tool.result || ""}`;
       const content = document.createElement("div"); content.className = "activity-event-detail"; content.append(body);
       appendRow(`tool:${tool.id}`, `${globalThis.PkmAgentHarness.describeToolCall(tool, t)}${tool.status === "complete" ? "" : ` · ${tool.status}`}`, tool.status, tool.startedAt, tool.finishedAt, content, undefined, "cmd", "command", tool);
@@ -456,6 +500,12 @@
       note.textContent = "The model did not report readable reasoning; some models keep reasoning hidden or encrypted."; list.append(note);
     }
     section.append(list);
+    if (earlierCompleted) {
+      const history = document.createElement("button"); history.type = "button"; history.className = "activity-full-history";
+      history.textContent = `${earlierCompleted} ${t("earlier completed events")} · ${t("Full history")}`;
+      history.onclick = () => { filter.value = "all"; filter.onchange(); };
+      section.append(history);
+    }
     for (const [start, group] of sdkGroups) {
       const children = [...group.children.children];
       const status = children.some(row => row.dataset.status === "failed") ? "failed"
@@ -468,10 +518,16 @@
       heading.prepend(dot);
     }
     const applyFilter = () => {
-      for (const row of list.querySelectorAll("li:not(.activity-model-call)")) row.hidden = filter.value !== "all" && (row.dataset.category || "info") !== filter.value;
+      for (const row of list.querySelectorAll("li:not(.activity-model-call)")) row.hidden = !["all", "focused"].includes(filter.value) && (row.dataset.category || "info") !== filter.value;
       for (const group of sdkGroups.values()) group.parent.hidden = ![...group.children.children].some(row => !row.hidden);
     };
-    filter.onchange = () => { activityFilters.set(key, filter.value); applyFilter(); };
+    filter.onchange = () => {
+      activityFilters.set(key, filter.value);
+      expandedState.set(key, section.open);
+      const next = activity(run, messageId, debug, message);
+      section.replaceWith(next);
+      next.querySelector("select")?.focus({ preventScroll: true });
+    };
     applyFilter();
     if (run.droppedSteps) { const omitted = document.createElement("div"); omitted.className = "workflow-tools"; omitted.textContent = `${run.droppedSteps} earlier activity events omitted; tool results retained below.`; section.append(omitted); }
     if (debug) section.append(debug);
@@ -1623,8 +1679,9 @@
     element("model-label").textContent = modelLabel;
     element("model").title = `Choose model: ${modelLabel} (${native ? "VS Code" : state.settings.provider}). ${state.busy ? "Applies to the next request; current response keeps its model." : ""}`;
     element("model").setAttribute("aria-label", `Choose model: ${modelLabel}`);
+    const creditLimit = state.chat.activityCreditLimit ?? state.settings.activityCreditLimit ?? state.settings.activityCreditLimitDefault;
     element("credit-limit-summary").textContent = state.chat.activityBudgetBypass === "session" ? t("Activity limits are disabled for this Chat session.")
-      : state.chat.activityCreditLimit === -1 ? t("Unlimited credits") : `${t("Credit limit")} · ${state.settings.activityCreditLimit ?? state.settings.activityCreditLimitDefault ?? "?"} credits`;
+      : creditLimit === 0 || creditLimit === -1 ? t("Unlimited credits") : `${t("Credit limit")} · ${creditLimit ?? "?"} credits`;
     const window = element("window");
     const maximum = state.settings.selectedProfile?.contextWindow || 4096;
     const current = Math.min(state.settings.contextWindow || maximum, maximum);
@@ -2063,6 +2120,7 @@
       }
       if (element("persona-dialog").open && element("persona-dialog").dataset.chatId !== message.chat?.id) element("persona-dialog").close();
       applyLocale(message.localization);
+      taskOverview.update(message.taskOverview);
       const previous = state?.chat.id;
       if (state) drafts[state.chat.id] = element("prompt").value;
       const retained = new Set((message.library?.chats || message.chats || []).map(chat => chat.id));
@@ -2296,7 +2354,7 @@
     event.preventDefault();
     if (creditRequest || !creditTargets || element("credit-limit-apply").disabled || !event.target.reportValidity()) return;
     const mode = element("credit-limit-mode").value;
-    const limit = mode === "default" ? null : mode === "unlimited" ? -1 : Number(element("credit-limit-value").value);
+    const limit = mode === "default" ? null : mode === "unlimited" ? 0 : Number(element("credit-limit-value").value);
     creditRequest = crypto.randomUUID();
     element("credit-limit-status").textContent = t("Saving credit settings; no task is resumed.");
     element("credit-limit-mode").disabled = true; element("credit-limit-apply").disabled = true;

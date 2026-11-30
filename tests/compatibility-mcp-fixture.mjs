@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stageCompatibilityMcp } from "../scripts/stage-compatibility-mcp.mjs";
@@ -11,7 +12,7 @@ export const compatibilityMcpValue = response => response.structuredContent
   ?? JSON.parse(response.content.filter(part => part.type === "text").map(part => part.text).join(""));
 
 export async function compatibilityMcpFixture(t, { setup } = {}) {
-  const legacy = process.env.PKM_COMPATIBILITY_EXTENSION || resolve("../personal-knowledge-vscode");
+  const legacy = process.env.PKM_COMPATIBILITY_EXTENSION || fileURLToPath(new URL("../legacy", import.meta.url));
   const require = createRequire(join(legacy, "package.json"));
   const python = process.env.PKM_TEST_PYTHON || require(join(legacy, "tests/dev-paths.js")).testPython;
   const evidence = resolve(".pkm-test-evidence");

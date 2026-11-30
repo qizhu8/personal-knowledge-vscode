@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { backendVersion } from "../dist/public-identity.js";
 
 const exec = promisify(execFile);
 const SELF = fileURLToPath(import.meta.url);
@@ -1039,7 +1040,7 @@ export async function executeOriginalMcpCutover(path, independentSha256) {
       plan: custody, writerFence, directory: plan.brokerDirectory,
       deployment, prepared,
       runtime: { node: plan.runtime.node, relay: { path: modulePath(plan, "relay"), sha256: relay.sha256 }, buildSha256: plan.runtime.buildSha256 },
-      manifest: { schema: "pkm.mcp.lifecycle/v1", managedRoot: plan.stageDirectory, generation: plan.id, version: "0.1.0",
+      manifest: { schema: "pkm.mcp.lifecycle/v1", managedRoot: plan.stageDirectory, generation: plan.id, version: backendVersion,
         runtimeBuild: plan.runtime.buildSha256, components: { knowledge: "0.1.0", chat: "0.1.0", recipes: "0.1.0", agent_sessions: "0.1.0" },
         enabledFeatureDomains: [] },
       gitProtection, contract: originalMcpNativeAttachmentContract,

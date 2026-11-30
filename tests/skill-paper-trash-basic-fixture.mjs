@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { compatibilityMcpFixture, compatibilityMcpValue } from "./compatibility-mcp-fixture.mjs";
 import { pinnedOriginalKnowledgeWriterFixture } from "./original-knowledge-writer-fixture.mjs";
 
@@ -59,7 +60,7 @@ with zipfile.ZipFile(sys.argv[2]) as archive:
    with target.open("xb") as output: output.write(archive.read(info))
 `, extension, archive], { cwd: directory, stdio: "pipe", timeout: 30000 });
   // The shared fixture's outer process supervisor is test custody, not Original business code.
-  const hostExtension = process.env.PKM_COMPATIBILITY_EXTENSION || resolve("../personal-knowledge-vscode");
+  const hostExtension = process.env.PKM_COMPATIBILITY_EXTENSION || fileURLToPath(new URL("../legacy", import.meta.url));
   await copyFile(join(hostExtension, "resources/next_mcp_subreaper.py"), join(extension, "resources/next_mcp_subreaper.py"));
   const oracleDirectory = join(directory, "oracle");
   await mkdir(oracleDirectory, { mode: 0o700 });

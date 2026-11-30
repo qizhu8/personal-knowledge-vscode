@@ -11,6 +11,10 @@ export async function createNextMcpOwnerBroker(options: {
   launch(): Launch;
   assertCurrent(): void;
   verifyOwnedDescendantsExited(child: ChildProcess): Promise<void>;
+  admitRequest?(message: Readonly<Record<string, unknown>>): boolean;
+  verifyVersion?(result: unknown): void;
+  verifyOnInitialize?: boolean;
+  drainOnDisconnect?: boolean;
 }) {
   if (process.platform !== "linux" || typeof options.launch !== "function" || typeof options.assertCurrent !== "function"
     || typeof options.verifyOwnedDescendantsExited !== "function") throw new Error("Linux owner and exact child verifier required.");
@@ -20,6 +24,7 @@ export async function createNextMcpOwnerBroker(options: {
   let legacyHandoffInProgress = false;
   let owner: ReturnType<typeof ownNextMcpStdio> | undefined;
   let client: Socket | undefined;
+  let disconnectDrain: Promise<unknown> | undefined;
   const server: Server = createServer(socket => {
     if (state !== "accepting" || owner || client) { socket.destroy(); return; }
     socket.setTimeout(5000, () => socket.destroy());
@@ -47,7 +52,40 @@ export async function createNextMcpOwnerBroker(options: {
         });
         child.on("error", () => { state = "unknown"; socket.destroy(); });
         child.stderr?.resume();
-        owner = ownNextMcpStdio(child, () => options.verifyOwnedDescendantsExited(child), options.assertCurrent);
+        let resolveVerification: ((allowed: boolean) => void) | undefined;
+        const verification = options.verifyOnInitialize
+          ? new Promise<boolean>(resolve => { resolveVerification = resolve; }) : undefined;
+        const verify = async () => {
+          if (!owner) throw new Error("Owned MCP runtime is unavailable.");
+          const result = await owner.callLegacyLifecycleTool("check_version", AbortSignal.timeout(10000));
+          try { options.verifyVersion?.(result); return true; }
+          catch (error) {
+            console.error(`PKM MCP client verification refused: ${error instanceof Error ? error.message : "identity mismatch"}`);
+            return false;
+          }
+        };
+        owner = ownNextMcpStdio(child, () => options.verifyOwnedDescendantsExited(child), options.assertCurrent,
+          message => {
+            if (options.admitRequest?.(message) !== false) return true;
+            return verification ? verification.then(allowed => allowed && options.admitRequest?.(message) !== false) : false;
+          },
+          () => {
+            if (options.verifyOnInitialize) {
+              void verify().then(allowed => resolveVerification!(allowed), () => {
+                resolveVerification!(false); state = "unknown"; socket.destroy();
+              });
+            }
+          },
+          options.drainOnDisconnect ? () => {
+            resolveVerification?.(false);
+            state = "draining";
+            disconnectDrain = owner!.drainAndClose().then(() => { state = "stopped"; closeServer(); }, error => {
+              state = "unknown"; closeServer();
+              console.error(`Disconnected PKM MCP client drain is unconfirmed: ${error instanceof Error ? error.message : "unknown failure"}`);
+              throw error;
+            });
+            void disconnectDrain.catch(() => {});
+          } : undefined);
         client = socket;
         const remainder = handshake.subarray(end + 1);
         socket.write("OK\n");
@@ -79,6 +117,30 @@ export async function createNextMcpOwnerBroker(options: {
     status() {
       reconcile();
       return { state, connection: owner?.status() ?? null, cutoverAuthorized: false as const };
+    },
+    async checkVersion(signal: AbortSignal) {
+      reconcile();
+      if (state !== "accepting" || !owner || !client) throw new Error("The MCP client has not connected to this runtime.");
+      const result = await owner.callLegacyLifecycleTool("check_version", signal);
+      options.verifyVersion?.(result);
+      return result;
+    },
+    async retire(approve: (signal: AbortSignal) => Promise<boolean>, timeoutMs = 30_000) {
+      reconcile();
+      if (disconnectDrain) {
+        await disconnectDrain;
+        return { state: "drained-and-stopped" as const, cutoverAuthorized: false as const };
+      }
+      if (!owner && !client && state === "accepting") {
+        const signal = AbortSignal.timeout(timeoutMs);
+        if (!await approve(signal)) return { state: "declined" as const, cutoverAuthorized: false as const };
+        options.assertCurrent();
+        if (signal.aborted || owner || client || state !== "accepting")
+          throw new Error("The MCP connection changed during review.");
+        state = "stopped"; closeServer();
+        return { state: "drained-and-stopped" as const, cutoverAuthorized: false as const };
+      }
+      return this.drainLegacyAndClose(approve, timeoutMs);
     },
     async drainAndClose() {
       reconcile();

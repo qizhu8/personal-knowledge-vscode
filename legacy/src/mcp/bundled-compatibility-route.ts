@@ -55,6 +55,8 @@ export function createBundledCompatibilityRoute(options: {
   root(): string; managed(): string; python(): string; assertAllowed(): void;
   startupStatus?(): { pending: boolean; error?: string };
   service?(): PkmServiceBootOptions;
+  connectionScope?(): { accountId: string; targetId: string; knowledgeRoot: string; rootIdentity: string;
+    slotId: string; authorizationId: string; writable: boolean };
   live?: { assertAdmittedRoot(): void; hasActiveChatWork(): boolean;
     confirm(review: { from: Mode; to: Mode; runtimeBuild: string }): Promise<boolean> };
 }) {
@@ -66,6 +68,14 @@ export function createBundledCompatibilityRoute(options: {
   let preparedRoot: string | undefined;
   let admissionError: unknown;
   let busy = false, disposed = false;
+  const publications = new Map<"workbench" | "chat", {
+    filename: string; scope: object; serviceId: string; revoke(): void;
+  }>();
+  const relayEnvironment = (role: "workbench" | "chat", binding: NonNullable<typeof workbenchRelay>) => {
+    const publication = publications.get(role);
+    return { PKM_SHARED_ORIGIN: binding.origin, PKM_SHARED_SERVICE_ID: binding.serviceId, PKM_SHARED_TOKEN: binding.token,
+      ...(publication ? { PKM_RELAY_RENDEZVOUS: publication.filename, PKM_RELAY_SCOPE: JSON.stringify(publication.scope) } : {}) };
+  };
   function acquireLegacyFence(root: string) {
     assertLinuxRootStillLegacyWritable(root);
     let preflight;
@@ -285,8 +295,7 @@ export function createBundledCompatibilityRoute(options: {
       return { ...selection, liveRelay: true as const,
         runtimeBuild: hash(JSON.stringify(["pkm.compatibility-relay/v1", selection.runtimeBuild, selection.config.legacy.runtimeBuild])),
         args: [path.join(selection.payload.root, "server/dist/compatibility-gateway-relay.js")],
-        env: workbenchRelay ? { PKM_SHARED_ORIGIN: workbenchRelay.origin,
-          PKM_SHARED_SERVICE_ID: workbenchRelay.serviceId, PKM_SHARED_TOKEN: workbenchRelay.token }
+        env: workbenchRelay ? relayEnvironment("workbench", workbenchRelay)
           : {} as Record<string, string> };
     },
     async managedPeerDefinition(): Promise<{ command: string; args: string[] }> {
@@ -318,12 +327,19 @@ export function createBundledCompatibilityRoute(options: {
           const authority = await (starting ??= startAuthority(selection));
           selection.assertCurrent();
           const { origin, serviceId, token } = authority.relay(role);
+          if (options.connectionScope && publications.get(role)?.serviceId !== serviceId) {
+            const { publishRelayRendezvous } = await importPayload(
+              pathToFileURL(path.join(selection.payload.root, "server/dist/shared-relay-rendezvous.js")).href);
+            const publication = publishRelayRendezvous(path.join(options.storage, "mcp-connections"),
+              { ...options.connectionScope(), role }, { origin, serviceId, token });
+            publications.set(role, { ...publication, serviceId });
+          }
           if (role === "workbench") workbenchRelay = { origin, serviceId, token };
           phase = "selected";
           return {
             ...selection, ...authority.relayIdentity, liveRelay: true as const,
             args: [path.join(selection.payload.root, "server/dist/compatibility-gateway-relay.js")],
-            env: { PKM_SHARED_ORIGIN: origin, PKM_SHARED_SERVICE_ID: serviceId, PKM_SHARED_TOKEN: token },
+            env: relayEnvironment(role, { origin, serviceId, token }),
           };
         }
         phase = "selected";
@@ -385,6 +401,7 @@ export function createBundledCompatibilityRoute(options: {
     },
     async dispose() {
       disposed = true;
+      for (const publication of publications.values()) publication.revoke();
       if (starting) await (await starting).close();
       else if (preparing && !admissionError) await (await preparing).release(true);
     },

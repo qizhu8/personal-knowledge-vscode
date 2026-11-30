@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { verifyOriginalMcpBrokerDescriptor } from "./original-mcp-broker-descriptor.js";
 import { assertOriginalMcpBrokerDirectory } from "./original-mcp-relay.js";
+import { backendVersion } from "./public-identity.js";
 
 /** Publishes a token-free v4 hot-switch locator for a separately admitted live v5 broker. */
 export async function writeOriginalMcpHotSwitchTarget(input: {
@@ -26,7 +27,7 @@ export async function writeOriginalMcpHotSwitchTarget(input: {
     command: { path: verified.nodePath, sha256: verified.nodeSha256 },
     entry: { path: verified.relayPath, sha256: verified.relaySha256 },
     args: ["relay", "--descriptor", input.descriptorPath, "--pin", input.descriptorSha256],
-    cwd: dirname(input.descriptorPath), expectedVersion: "0.1.0", runtimeBuild: verified.runtimeBuildSha256,
+    cwd: dirname(input.descriptorPath), expectedVersion: backendVersion, runtimeBuild: verified.runtimeBuildSha256,
   };
   const bytes = Buffer.from(JSON.stringify(target));
   const fd = await open(input.targetPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);

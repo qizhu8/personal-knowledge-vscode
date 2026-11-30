@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +12,26 @@ import { prepareInstalledHeldScriptCustodyParser, verifyInstalledHeldScriptCusto
 
 assert(process.env.PKM_TEST_WORKSPACE, "Use the existing isolated framework.");
 process.umask(0o077);
-const staged = resolve("clients/vscode-host");
+const require = createRequire(import.meta.url);
+let staged, stagedPin;
+test.after(async () => {
+  // Only remove the exact directory created and pinned by this setup.
+  if (!stagedPin) return;
+  const stat = await lstat(staged, { bigint: true });
+  assert(stat.isDirectory());
+  assert.equal(stat.dev, stagedPin.dev); assert.equal(stat.ino, stagedPin.ino); assert.equal(stat.uid, stagedPin.uid);
+  await rm(staged, { recursive: true });
+});
+test.before(async () => {
+  staged = resolve("tests", `.held-script-source-payload-${randomUUID()}`);
+  await mkdir(staged, { mode: 0o700 });
+  stagedPin = await lstat(staged, { bigint: true });
+  await copyFile(resolve("legacy/package.json"), join(staged, "package.json"));
+  require("../scripts/stage-runtime.cjs").stage(join(staged, "next-runtime"), { production: true });
+  const { verifyNextPayload } = require(join(staged, "next-runtime/server/legacy/dist/runtime/next-payload-verifier.js"));
+  const verified = verifyNextPayload(staged);
+  assert.match(verified.buildId, /^[a-f0-9]{64}$/);
+});
 const load = name => import(pathToFileURL(join(staged, "next-runtime/server/dist", `${name}.js`)).href);
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const heldOldScriptParser = Object.freeze({

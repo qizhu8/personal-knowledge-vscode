@@ -31,7 +31,7 @@ test("plain-Node Original Chat owner admits one exact native-approved turn and s
   const store = new ApiChatStore(join(root, ".pkm", "state"), namespace);
   const chat = store.create();
   Object.assign(chat, { permissionMode: "read-only", includeHistory: false, builtinTools: [], vscodeTools: [],
-    activityCreditLimit: -1, modelProvider: "openai-compatible", modelProfileId: "fixture" });
+    activityCreditLimit: 0, modelProvider: "openai-compatible", modelProfileId: "fixture" });
   store.save(chat);
   store.startTask(chat, "Existing Original Task");
   const sessionId = chat.sessionId;

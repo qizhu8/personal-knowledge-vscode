@@ -53,6 +53,7 @@ const moduleExports = {};
 vm.runInNewContext(fs.readFileSync(path.join(build, "ui", "action-browser.js"), "utf8"), {
   exports: moduleExports, require(name) {
     if (name === "vscode") return vscode;
+    if (name === "../runtime/application-policy") return require(path.join(build, "runtime/application-policy"));
     if (name === "../knowledge/filestore") return { getStorePath: () => storePath };
     if (name === "../knowledge/knowledge-locator") return require(path.join(build, "knowledge/knowledge-locator"));
     if (name === "../runtime/action-workbench-server") return require(path.join(build, "runtime/action-workbench-server"));

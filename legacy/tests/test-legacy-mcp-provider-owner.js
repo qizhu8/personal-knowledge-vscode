@@ -9,7 +9,7 @@ function broker() {
   return {
     status: () => ({ state, connection: null, cutoverAuthorized: false }),
     definitionEnvironment: () => ({ token: "fixture" }),
-    async drainLegacyAndClose(approve) {
+    async retire(approve) {
       if (!await approve(new AbortController().signal)) return { state: "declined", cutoverAuthorized: false };
       state = "stopped";
       return { state: "drained-and-stopped", cutoverAuthorized: false };

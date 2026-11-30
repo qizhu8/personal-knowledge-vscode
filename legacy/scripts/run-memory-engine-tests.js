@@ -3,7 +3,7 @@ const { spawnSync } = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
 const moduleRoot = path.join(root, "modules", "pkm-memory-engine");
-const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+const python = process.env.PKM_TEST_PYTHON || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 const environment = {
   ...process.env,
   PYTHON: python,
@@ -13,7 +13,7 @@ const environment = {
 
 for (const [program, args] of [
   [python, ["-m", "unittest", "discover", "-s", path.join(moduleRoot, "tests"), "-v"]],
-  [process.execPath, ["--test", path.join(root, "tests", "test-memory-engine-client.js"), path.join(root, "tests", "test-chat-memory-service.js"),
+  [process.execPath, ["--test", "--test-concurrency=1", path.join(root, "tests", "test-memory-engine-client.js"), path.join(root, "tests", "test-chat-memory-service.js"),
     path.join(root, "tests", "test-memory-accounting.js"),
     path.join(root, "tests", "test-chat-memory-delete-recovery.js")]],
 ]) {

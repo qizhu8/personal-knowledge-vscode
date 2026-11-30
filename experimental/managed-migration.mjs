@@ -378,6 +378,7 @@ export async function stageIsolatedManagedGeneration({
     } finally { database.close(); }
   }
   const runtimePackage = JSON.parse(await fs.readFile(join(repositoryRoot, "package.json"), "utf8"));
+  const extensionPackage = JSON.parse(await fs.readFile(join(repositoryRoot, "legacy", "package.json"), "utf8"));
   if (runtimePackage.runtimeMcpFacade !== undefined && runtimePackage.runtimeMcpFacade !== "native-v1")
     throw new Error("Unsupported isolated MCP facade marker.");
   let coreDeclaration;
@@ -493,7 +494,7 @@ export async function stageIsolatedManagedGeneration({
     }), { flag: "wx" });
     const files = await inventory(target);
     const originalMcpSourceProtocol = await managedOriginalMcpSourceProtocol(target, files);
-    const manifest = { schema, generation, managedRoot, version: "0.1.0", extensionVersion: "0.1.0", launcherSha256: hash(launcher),
+    const manifest = { schema, generation, managedRoot, version: runtimePackage.version, extensionVersion: extensionPackage.version, launcherSha256: hash(launcher),
       components, enabledFeatureDomains: [], experimental: true, runtimeBuild: digest(files), files,
       backendKind, backendAbi: backendKind === "standalone-core" ? "pkm.shared-core-http/v1" : "pkm.mcp.api/1",
       ...(coreProfileBytes ? { coreHostProfileSha256: hash(coreProfileBytes) } : {}),

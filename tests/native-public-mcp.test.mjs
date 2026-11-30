@@ -46,7 +46,7 @@ test(`native owner metadata and quiescence never require full attachment and rel
   t.after(async () => { try { await client.close(); } finally { await serving.close(); } });
   await client.connect(clientTransport);
   assert.equal((await client.listTools()).tools.length, 9);
-  assert.equal(jsonResult(await client.callTool({ name: "check_version", arguments: {} })).name, "pkm-v5");
+  assert.equal(jsonResult(await client.callTool({ name: "check_version", arguments: {} })).name, "pkm");
   await client.callTool({ name: "capabilities_search", arguments: { query: "get_note" } });
   for (const path of ["todo", "memory"]) {
     const discovered = jsonResult(await client.callTool({ name: "capabilities_search",

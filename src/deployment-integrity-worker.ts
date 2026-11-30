@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { setTimeout as sleep } from "node:timers/promises";
+import { backendVersion } from "./public-identity.js";
 
 export const stagedValidationMode = "core-then-background-v2";
 export const startupSchema = "pkm.deployment-startup/v2";
@@ -14,7 +15,7 @@ export const startupCodeFiles = Object.freeze([
   "dist/cli.js", "dist/native-public-mcp.js", "dist/native-public-mcp-stdio.js",
   "dist/native-public-mcp-lifecycle.js", "dist/native-public-mcp-owner.js",
   "dist/native-public-mcp-note-read.js", "dist/native-public-mcp-contracts.js",
-  "dist/root-owner.js", "dist/linux-root-writer-fence.js", "dist/workspace-validation.js",
+  "dist/root-owner.js", "dist/linux-root-writer-fence.js", "dist/workspace-validation.js", "dist/public-identity.js",
   "dist/storage-startup-classification.js", "dist/workspace-storage-paths.js", "dist/storage-bootstrap-profile.js",
   "dist/fresh-note-index-storage.js",
   "dist/workspace-runtime-control.js", "dist/workspace-git-protection.js",
@@ -102,7 +103,7 @@ export function deploymentFileHash(root: string, name: string) {
 }
 function claims(manifest: Json, root: string, generation: string) {
   if (manifest.schema !== lifecycleSchema || manifest.managedRoot !== root || manifest.generation !== generation
-    || manifest.version !== "0.1.0" || manifest.experimental !== true
+    || !["0.1.0", "3.0.0", "3.0.1", "3.0.2", backendVersion].includes(manifest.version) || manifest.experimental !== true
     || !isDeepStrictEqual(manifest.enabledFeatureDomains, [])
     || !isDeepStrictEqual(manifest.components, { knowledge: "0.1.0", chat: "0.1.0", recipes: "0.1.0", agent_sessions: "0.1.0" })
     || !hashPattern.test(manifest.runtimeBuild) || !hashPattern.test(manifest.launcherSha256)

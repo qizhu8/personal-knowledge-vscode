@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { installedKnowledgeMoveFixtureUtilities as u } from "./installed-native-knowledge-move.mjs";
@@ -12,7 +12,7 @@ function fail(code) { throw Object.assign(new Error(code), { code }); }
 async function archive(pin) {
   if (!pin || !isAbsolute(pin.vsixPath ?? "") || resolve(pin.vsixPath) !== pin.vsixPath
     || !/^[a-f0-9]{64}$/.test(pin.vsixSha256)) fail("HELD_TRASH_PARSER_EXACT_ARCHIVE_PIN_REQUIRED");
-  const stat = await lstat(pin.vsixPath);
+  const stat = await u.historicalArchiveStat(pin, "held Trash parser");
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 268435456
     || await realpath(pin.vsixPath) !== pin.vsixPath) fail("HELD_TRASH_PARSER_ARCHIVE_CHANGED");
   const bytes = await readFile(pin.vsixPath);

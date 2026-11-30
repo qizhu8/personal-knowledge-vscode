@@ -224,12 +224,74 @@ test("overlapping declared worker ownership is rejected before any child dispatc
       { title: "Competing writer", question: "Edit same source", writeScope: ["src/shared.ts"], resources: ["build"] },
     ] });
   });
+
   await provider.send("Check conflicting assignments", root);
   assert.match(result.error, /overlap/);
   assert.equal(requests.length, 2, "rejected ownership must not create worker inference requests");
   assert.equal(provider.store.load(root.id, false).messages.flatMap(message => message.delegations || []).length, 0);
 });
 
+test("specialist worker selection sends the exact configured model without changing the manager", { timeout: 10000 }, async t => {
+    let selected;
+    const fixture = await harness(t, (payload, res) => {
+      if (payload.messages.at(-1).content.includes("SPECIALIST_CHILD")) {
+        selected = payload.model;
+        answer(res, "Specialist evidence");
+      } else if (payload.messages.at(-1).role === "user") tool(res, "spawn_workers", {
+        tasks: [{ title: "Focused research", question: "SPECIALIST_CHILD", modelId: "specialist", writeScope: [] }],
+      });
+      else answer(res, "Evidence remains subject to review.");
+    });
+    const settings = fixture.provider.settings;
+    fixture.provider.settings = chat => {
+      const base = settings(chat), specialist = { ...base.selectedProfile, id: "specialist", model: "specialist" };
+      const selectedProfile = chat?.modelProfileId === specialist.id ? specialist : base.selectedProfile;
+      return { ...base, profiles: [...base.profiles, specialist], selectedProfile, model: selectedProfile.model };
+    };
+    const managerModel = fixture.root.modelProfileId;
+    await fixture.provider.send("Choose a specialist", fixture.root);
+    await until(() => selected !== undefined, "specialist request is dispatched");
+    assert.equal(selected, "specialist");
+    assert.equal(fixture.root.modelProfileId, managerModel, "Manager model configuration is retained.");
+    assert.equal(fixture.requests[0].model, "fixture");
+  });
+
+test("unavailable specialist rejects the entire batch before allocating or dispatching workers", { timeout: 10000 }, async t => {
+    let refusal;
+    const fixture = await harness(t, (payload, res) => {
+      if (payload.messages.at(-1).role === "tool") {
+        refusal = JSON.parse(payload.messages.at(-1).content);
+        answer(res, "Requested model unavailable.");
+      } else tool(res, "spawn_workers", { tasks: [
+        { title: "Otherwise valid", question: "MUST_NOT_RUN" },
+        { title: "Missing specialist", question: "MUST_NOT_RUN", modelId: "unavailable-model" },
+      ] });
+    });
+
+    await fixture.provider.send("Do not silently fall back", fixture.root);
+    assert.match(refusal.error, /unavailable.*no workers.*no fallback/i);
+    assert.equal(fixture.requests.length, 2);
+    assert.equal(fixture.provider.store.load(fixture.root.id, false).messages.flatMap(message => message.delegations || []).length, 0);
+  });
+
+test("worker model discovery reports actual provider modalities without inferring audio from a model name", { timeout: 10000 }, async t => {
+  let catalog;
+  const fixture = await harness(t, (payload, res) => {
+    if (payload.messages.at(-1).role === "tool") {
+      catalog = JSON.parse(payload.messages.at(-1).content);
+      answer(res, "Model capabilities inspected.");
+    } else tool(res, "list_worker_models", {});
+  });
+  fixture.provider.availableVscodeModels = async () => [{
+    id: "gemini-fixture", name: "Gemini Audio Specialist", vendor: "copilot",
+    maxInputTokens: 32768, maxOutputTokens: 1024, capabilities: { imageInput: true, toolCalling: true },
+  }];
+  await fixture.provider.send("Discover worker models", fixture.root);
+  assert.equal(catalog.audioInputSupported, false);
+  assert.deepEqual(catalog.models.find(model => model.id === "vscode:copilot:gemini-fixture").inputModalities, ["text", "image"]);
+  assert(catalog.models.some(model => model.id === "fixture" && model.provider === "openai-compatible"));
+  assert.equal(fixture.requests.length, 2, "Discovery performs no extra model inference.");
+});
 test("managed repeated failures permit one replan then stop without accepting unresolved work", { timeout: 10000 }, async t => {
   const missingReceipt = randomUUID();
   const fixture = await harness(t, (payload, res) => {
@@ -246,7 +308,8 @@ test("managed repeated failures permit one replan then stop without accepting un
   assert(reply.toolCalls.every(call => call.status === "failed"));
   assert.equal(saved.workGoal.status, "interrupted");
   assert(saved.workGoal.acceptance.every(item => !item.verified));
-  assert.match(reply.error, /objective remains open/);
+  assert.match(reply.error, /Inference convergence stop: repeated-failure/);
+  assert.match(reply.error, /objective remains unresolved/);
 });
 
 test("worker result identities fail explicitly and legacy assignments stay scoped to their input", async t => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   prepareInstalledHeldTrashParser, verifyInstalledHeldTrashParser, verifyInstalledHeldTrashNoteSchemaControl,
@@ -51,16 +52,27 @@ function noteControl(directory) {
 test("held Trash receiver requires explicit archive pins; missing option is unperformed, not a refusal pass", async t => {
   const args = await fixture(t);
   assert.equal(await prepareInstalledHeldTrashParser({ ...args, heldOldTrashParser: undefined }), undefined);
-  await assert.rejects(prepareInstalledHeldTrashParser({ ...args, heldOldTrashParser: { ...pin, vsixSha256: "0".repeat(64) } }),
+  await assert.rejects(prepareInstalledHeldTrashParser({ ...args, heldOldTrashParser: {
+    ...pin, vsixPath: fileURLToPath(import.meta.url), vsixSha256: "0".repeat(64),
+  } }),
     { code: "HELD_TRASH_PARSER_ARCHIVE_CHANGED" });
   await assert.rejects(prepareInstalledHeldTrashParser({ ...args, heldOldTrashParser: { ...pin, vsixSha256: "missing" } }),
     { code: "HELD_TRASH_PARSER_EXACT_ARCHIVE_PIN_REQUIRED" });
+  const missing = { ...pin, vsixPath: join(args.directory, "missing-historical-archive.vsix") };
+  await assert.rejects(prepareInstalledHeldTrashParser({ ...args, heldOldTrashParser: missing }), error => {
+    assert.equal(error.code, "HELD_HISTORICAL_ARCHIVE_EVIDENCE_MISSING");
+    assert(error.message.includes(missing.vsixPath));
+    assert(error.message.includes(missing.vsixSha256));
+    assert.equal(error.cause.code, "ENOENT");
+    return true;
+  });
   assert.deepEqual(await readdir(args.directory), []);
 });
 test("actual e876 sealed Note-v1 parser accepts only a schema control under closed permissions; forged v2 witness handles cannot qualify", {
   timeout: 90000,
 }, async t => {
-  const args = await fixture(t), handle = await prepareInstalledHeldTrashParser(args), control = noteControl(args.directory);
+  const args = await fixture(t);
+  const handle = await prepareInstalledHeldTrashParser(args), control = noteControl(args.directory);
   assert.equal(handle.buildId, pin.buildId); assert.equal(handle.vsixSha256, pin.vsixSha256);
   const proof = await verifyInstalledHeldTrashNoteSchemaControl(handle, { noteV1Control: control });
   assert.equal(proof.compatibleNoteV1DtoAccepted, true); assert.equal(proof.noteControlSchemaOnly, true);
@@ -77,7 +89,8 @@ test("actual e876 sealed Note-v1 parser accepts only a schema control under clos
   await assert.rejects(lstat(join(args.directory, "schema-only-note-root")), { code: "ENOENT" });
 });
 test("held Trash exact dependency pins reject member drift before invoking the parser", { timeout: 90000 }, async t => {
-  const args = await fixture(t), handle = await prepareInstalledHeldTrashParser(args);
+  const args = await fixture(t);
+  const handle = await prepareInstalledHeldTrashParser(args);
   const path = join(args.directory, "held-old-trash-parser/dist/document-path.js");
   const bytes = await readFile(path);
   await writeFile(path, Buffer.concat([bytes, Buffer.from("\n// fixture-only drift\n")]), { mode: 0o600 });

@@ -1,0 +1,5 @@
+# Shared test environment used by regression and Marketplace CI.
+fastmcp>=2.0.0,<4.0.0
+uone-prompt-manager==0.1.0
+websockets>=12.0
+playwright>=1.47.0,<2.0.0

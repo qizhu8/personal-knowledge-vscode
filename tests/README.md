@@ -27,6 +27,11 @@ replace those inputs with rebuilt sources or treat the skips as qualification.
 The first two inputs name authenticated extracted original extension directories,
 not the active v5 worktree. `PKM_LEGACY_VSIX` instead names the original VSIX
 archive. Extracted bytes do not qualify an installed or closed UI profile.
+Held Script/Trash parser probes additionally require their exact historical
+sealed archive. Missing bytes raise `HELD_HISTORICAL_ARCHIVE_EVIDENCE_MISSING`
+with the expected path and SHA-256; they are not a compatibility pass. Hash,
+file identity and dependency-closure checks remain enforced. Recover the
+original artifact rather than substitute a current VSIX or repin old evidence.
 If precreating `PKM_TEST_REPORTS`, use an owned external directory with mode
 `0700`; private simulation evidence rejects group- or world-accessible paths.
 Recipe Python oracles resolve the retained `legacy/tests/next-trial-electron/`

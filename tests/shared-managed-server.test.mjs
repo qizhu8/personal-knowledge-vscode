@@ -163,7 +163,33 @@ test("two actual enrolled MCP clients share one writer through approved handoff,
   assert.equal(switched.clients, 2);
   assert.notEqual(switched.backendPid, oldPid);
   assert.throws(() => process.kill(oldPid, 0), { code: "ESRCH" });
-  for (const client of sessions) assert.match(JSON.stringify(unwrap(await read(client))), /Original source bytes/);
+  // Each actual persistent session must independently refuse its old ticket first.
+  for (const client of sessions) {
+    const title = `StaleNeverDispatched${sessions.indexOf(client)}`;
+    const refused = await client.callTool({ name: "capability_call", arguments: {
+      operation: "mcp.tool.add_note", version: 1, arguments: { title, content: "Must not be replayed." } } });
+    assert.equal(refused.isError, true);
+    assert.equal(unwrap(refused).code, "STALE_GENERATION");
+    assert.equal(unwrap(refused).effect, "not-committed");
+    assert.equal(unwrap(refused).automaticReplay, false);
+    assert.equal(service.status().uncertain.length, 0);
+    await assert.rejects(readFile(join(data, "notes", `${title}.md`)), { code: "ENOENT" });
+    assert.match(JSON.stringify(unwrap(await read(client))), /Original source bytes/);
+    await assert.rejects(readFile(join(data, "notes", `${title}.md`)), { code: "ENOENT" });
+  }
+  // Exact schema discovery/ACK is per client, not an inferred generation or actor grant.
+  const ackClient = randomUUID();
+  await request("/shared/enroll", { clientId: ackClient });
+  const discovered = await request("/shared/tools", { clientId: ackClient, enrollAck: true });
+  for (const field of ["selectionRevision", "generation", "runtimeBuild", "catalogSha256"]) {
+    await assert.rejects(request("/shared/ack", { clientId: ackClient,
+      dispatchGeneration: { ...discovered.dispatchGeneration, [field]: field.includes("Sha") || field === "runtimeBuild"
+        ? "0".repeat(64) : randomUUID() } }), /STALE_GENERATION/);
+  }
+  const acked = await request("/shared/ack", { clientId: ackClient, dispatchGeneration: discovered.dispatchGeneration });
+  assert.equal(acked.acknowledged, true);
+  assert.deepEqual(acked.tools, discovered.tools);
+  await request("/shared/leave", { clientId: ackClient });
   const created = await sessions[0].callTool({ name: "capability_call",
     arguments: { operation: "mcp.tool.add_note", version: 1,
       arguments: { title: "SharedOnce", content: "One actual managed writer." } } });
@@ -189,6 +215,9 @@ test("two actual enrolled MCP clients share one writer through approved handoff,
   await failed;
   await until(() => service.status().phase === "action-required");
   assert.equal(service.status().uncertain.length, 1);
+  const relayStatus = unwrap(await sessions[1].callTool({ name: "mcp_connection_status", arguments: {} }));
+  assert.equal(relayStatus.phase, "connected", "A received unknown-outcome receipt is not a lost manager connection.");
+  assert.equal(relayStatus.uncertainCalls, 1, "The reported unknown outcome remains recorded without replay.");
   await assert.rejects(manage("recover"), /reconciliation/);
   const receiptId = service.status().uncertain[0].id;
   await manage("reconcile", { receiptId, acknowledge: "reviewed-outcome-no-replay" });
@@ -196,7 +225,10 @@ test("two actual enrolled MCP clients share one writer through approved handoff,
     .some(item => item.action === "reconcile" && item.receiptId === receiptId && item.phase === "completed"));
   const recovered = await manage("recover");
   assert.equal(recovered.phase, "accepting");
-  for (const client of sessions) assert.match(JSON.stringify(unwrap(await read(client))), /Original source bytes/);
+  for (const client of sessions) {
+    assert.equal(unwrap(await read(client)).code, "STALE_GENERATION");
+    assert.match(JSON.stringify(unwrap(await read(client))), /Original source bytes/);
+  }
   assert.deepEqual(await readFile(join(data, "notes", "SharedOnce.md")), written, "Crash recovery never replays writes.");
   await assert.rejects(readFile(join(data, "notes", "NotReplayed.md")), { code: "ENOENT" });
   assert.equal((await manage("reset-index")).phase, "accepting");
@@ -362,7 +394,16 @@ test("canonical Core MCP and HTTP share one actor and durable sessions across a 
   assert.equal((await sharedManagedRequest(admin, "/manage/operation-status",
     { operationId: switchOperation, bodySha256: switchHash })).record.phase, "completed");
   assert.notEqual(service.status().backendPid, pid);
-  for (const client of sessions) assert.deepEqual(unwrap(await read(client)).result, before);
+  for (const client of sessions) {
+    const stale = await read(client);
+    assert.equal(stale.isError, true);
+    assert.equal(stale.structuredContent, undefined, "Admission refusal is not a successful capability output envelope.");
+    const refusal = JSON.parse(stale.content.find(item => item.type === "text").text);
+    assert.equal(refusal.code, "STALE_GENERATION");
+    assert.equal(refusal.effect, "not-committed");
+    assert.equal(refusal.automaticReplay, false);
+    assert.deepEqual(unwrap(await read(client)).result, before, "A later explicit call uses the refreshed catalog and ACK.");
+  }
   const oldHumanSession = await humanRequest("read", {}, { cookie: humanCookie });
   assert.equal(oldHumanSession.status, 403, "Human approval authority is not silently rebound to the replacement process.");
   await oldHumanSession.arrayBuffer();

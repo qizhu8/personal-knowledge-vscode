@@ -1,4 +1,4 @@
-import type { ApiChatMessage, ApiChatRequest, ApiChatTool, ApiChatToolEvent, ChatToolLoopGuard } from "./api-chat-client";
+import type { ApiChatMessage, ApiChatRequest, ApiChatTool, ApiChatToolEvent, ChatToolLoop } from "./api-chat-client";
 
 function boundedToolContext(content: string | undefined): ApiChatMessage | undefined {
   if (content === undefined) return undefined;
@@ -49,7 +49,7 @@ export class ChatToolScheduler {
 
 export async function executeChatToolBatch(
   calls: NonNullable<ApiChatMessage["tool_calls"]>, request: Pick<ApiChatRequest, "tools" | "onTool" | "onToolResultContext" | "onToolResultsContext" | "afterTools">,
-  messages: ApiChatMessage[], loop: ChatToolLoopGuard, signal: AbortSignal, round: number,
+  messages: ApiChatMessage[], loop: ChatToolLoop, signal: AbortSignal, round: number,
 ): Promise<void> {
   await loop.beforeRound(round, signal);
   const scheduler = new ChatToolScheduler();

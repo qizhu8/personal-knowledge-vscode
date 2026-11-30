@@ -67,6 +67,10 @@ export function validActivityCreditLimit(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= -1 && value <= 1_000_000_000;
 }
 
+export function unlimitedActivityCreditLimit(value: unknown): value is 0 | -1 {
+  return value === 0 || value === -1;
+}
+
 export const thinkingBudgetChoices = ["900", "1500", "2048", "unlimited"] as const;
 
 export function parseThinkingBudget(value: unknown): ThinkingBudget {

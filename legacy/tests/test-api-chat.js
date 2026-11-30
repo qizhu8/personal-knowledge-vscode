@@ -29,6 +29,7 @@ const { streamApiChat, decodeChatImage, toolBudgetSummary, chatToolRoundBudgetNo
 const { ApiChatStore, agentSessionOrigin, apiChatStatus, apiChatDiagnostics, apiChatHarnessSnapshot, apiChatSessionDiagnostics, apiChatContextSummary } = require("../dist/chat/api-chat-store");
 const { ChatBudgetExceededError, modelProfiles, validateBudget, estimateInputTokens, estimateCost, assertModelAvailable, checkReportedOutput, parseThinkingBudget } = require("../dist/chat/api-chat-models");
 const fs = require("fs");
+const crypto = require("crypto");
 const os = require("os");
 const path = require("path");
 const vm = require("vm");
@@ -52,6 +53,9 @@ const base = {
 
 if (process.argv.includes("--copilot-sdk-only")) {
   testCopilotSdkChannel().then(() => console.log("Copilot SDK transport and context budget tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--library-only")) {
+  testCrossProcessStore().then(() => console.log("Chat library mutation, batch and cross-process tests passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--transports-only")) {
   (async () => { await testVscodeModels(); await testCopilotSdkChannel(); await testToolLoop(); })()
@@ -447,6 +451,9 @@ else (async () => {
     corrupt.updatedAt = 42; corrupt.context = [{ id: "bad", label: "bad", content: null }];
     fs.writeFileSync(path.join(directory, "api-chats", "0123456789abcdef", `${corrupt.id}.json`), JSON.stringify(corrupt));
     assert.throws(() => store.load(corrupt.id), /format/);
+    assert.throws(() => store.list(), /Cannot read Chat.*No Chat data was deleted/);
+    assert(fs.existsSync(path.join(directory, "api-chats", "0123456789abcdef", `${corrupt.id}.json`)));
+    fs.unlinkSync(path.join(directory, "api-chats", "0123456789abcdef", `${corrupt.id}.json`));
     assert.deepStrictEqual(store.list().map(item => item.id), [chat.id]);
     assert.throws(() => store.load("../secret"), /identity/);
     assert.deepStrictEqual(agentSessionOrigin({ hostKind: "copilot" }), { origin: "external", runtimeOwner: "external" });
@@ -660,7 +667,9 @@ async function testCrossProcessStore() {
     const inputs = ["Work", "Renamed work"];
     let approval;
     const forgotten = [];
+    const batchNotices = [];
     const host = { window: { showInputBox: async () => inputs.shift(), showQuickPick: async items => items.at(-1), showWarningMessage: async () => approval,
+      showInformationMessage: async text => batchNotices.push(text),
       createQuickPick: () => {
         let accept;
         return { value:"", items:[], selectedItems:[],
@@ -688,6 +697,26 @@ async function testCrossProcessStore() {
     assert(!store.list(true).some(item => item.id === libraryChat.id));
     assert(fs.existsSync(sessionFile), "Chat deletion must preserve Task evidence");
     assert(forgotten.includes(libraryChat.id));
+    const batchChats = [store.create(), store.create()];
+    approval = undefined;
+    await action({ type: "trashChats", ids: batchChats.map(chat => chat.id) });
+    assert(batchChats.every(chat => store.list().some(item => item.id === chat.id)));
+    await assert.rejects(action({ type: "trashChats", ids: [batchChats[0].id, batchChats[0].id] }), /distinct Chats/);
+    approval = "Move selected to Trash";
+    await assert.rejects(handleChatLibraryAction({ type: "trashChats", ids: batchChats.map(chat => chat.id) }, store, host,
+      id => id === batchChats[1].id, id => forgotten.push(id)), /partially completed \(1\/2\).*[\s\S]*Stop the running Chat/);
+    assert(!store.list().some(chat => chat.id === batchChats[0].id));
+    assert(store.list().some(chat => chat.id === batchChats[1].id));
+    await action({ type: "restoreChat", id: batchChats[0].id });
+    await action({ type: "trashChats", ids: batchChats.map(chat => chat.id) });
+    assert(batchNotices.at(-1).includes("2/2"));
+    approval = "Delete selected permanently";
+    await assert.rejects(handleChatLibraryAction({ type: "deleteChats", ids: batchChats.map(chat => chat.id) }, store, host,
+      () => false, id => forgotten.push(id), async id => {
+        if (id === batchChats[1].id) throw new Error("Batch cleanup unavailable");
+      }), /partially completed \(1\/2\).*[\s\S]*Batch cleanup unavailable/);
+    assert(!store.list(true).some(chat => batchChats.some(item => item.id === chat.id)));
+    assert(store.pendingDeletionCleanups().some(item => item.id === batchChats[1].id));
     const cleanupChat = store.create();
     store.trashChat(cleanupChat.id);
     approval = "Delete permanently";
@@ -2819,6 +2848,61 @@ async function testCopilotSdkChannel() {
   assert.ok(deleted.includes(first.sessionId), "session transcript is deleted after the request");
 
   {
+    const ledgers = [], calls = [];
+    let received = "";
+    script = async session => {
+      session.emit("assistant.turn_start", { turnId:"async-budget-0" });
+      session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"async-tool-0", name:"lookup", arguments:{} }] });
+      await session.config.tools[0].handler({}, { toolCallId:"async-tool-0" });
+      session.emit("assistant.usage", { turnId:"async-budget-0", inputTokens:100, outputTokens:10 });
+      session.emit("assistant.turn_start", { turnId:"async-budget-1" });
+      session.emit("assistant.usage", { turnId:"async-budget-1", inputTokens:120, outputTokens:5 });
+      session.emit("assistant.message", { content:"Async budget admitted.", toolRequests:[] });
+      session.emit("session.idle");
+    };
+    await streamCopilotSdkChat(model, { ...request,
+      tools:[{ name:"lookup", description:"Lookup", parameters:{ type:"object" }, execute:async () => {
+        assert.equal(ledgers.at(-1).status, "sent");
+        calls.push("lookup"); return "done";
+      } }],
+      beforeRound:async () => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        ledgers.push({ status:"prepared" });
+      },
+      onTransportPrepared:() => assert.equal(ledgers.at(-1).status, "prepared"),
+      onTransportSent:() => { ledgers.at(-1).status = "sent"; },
+      onUsage:(usage, round) => {
+        assert.equal(ledgers[round]?.status, "sent", "Usage waits for that round's asynchronous durable admission.");
+        ledgers[round].usage = usage;
+      },
+    }, text => { received += text; }, {}, deps);
+    assert.equal(received, "Async budget admitted.");
+    assert.deepEqual(calls, ["lookup"]);
+    assert.deepEqual(ledgers.map(ledger => ledger.usage.inputTokens), [100, 120]);
+    let preparations = 0, executions = 0, output = "";
+    script = async session => {
+      session.emit("assistant.turn_start", { turnId:"refused-budget-0" });
+      session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"refused-tool-0", name:"lookup", arguments:{} }] });
+      await session.config.tools[0].handler({}, { toolCallId:"refused-tool-0" });
+      session.emit("assistant.turn_start", { turnId:"refused-budget-1" });
+      session.emit("assistant.message", { content:"Unadmitted answer", toolRequests:[{ toolCallId:"refused-tool-1", name:"lookup", arguments:{} }] });
+      await session.config.tools[0].handler({}, { toolCallId:"refused-tool-1" });
+      session.emit("session.idle");
+    };
+    await assert.rejects(streamCopilotSdkChat(model, { ...request,
+      tools:[{ name:"lookup", description:"Lookup", parameters:{ type:"object" }, execute:async () => {
+        executions++; return "done";
+      } }],
+      beforeRound:async () => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        if (++preparations > 1) throw new Error("Synthetic durable admission refusal");
+      },
+    }, text => { output += text; }, {}, deps), /Synthetic durable admission refusal/);
+    assert.equal(executions, 1, "A queued next-round tool cannot outrun refused asynchronous admission.");
+    assert.equal(output, "", "Unadmitted continuation output cannot become a successful answer.");
+  }
+
+  {
     const startSessions = sessions.length;
     const gates = Array.from({ length:4 }, () => {
       let enter, release;
@@ -3156,7 +3240,7 @@ async function testCopilotSdkChannel() {
         assert.match(currentSummary, /Host's final-summary request/);
         assert.match(currentSummary, /current-attempt-tool-receipts/);
         assert.match(currentSummary, /"pkm_lookup"/, "Tool names remain available to interpret results");
-        assert.match(currentSummary, /\["0-a","pkm_lookup"/, "Call identities survive context replanning");
+        assert.match(currentSummary, /"id":"0-a","name":"pkm_lookup"/, "Call identities survive context replanning");
         assert.match(currentSummary, /value 2-b/, "Current execution evidence is in the summary request, not only older-history context");
         session.emit("assistant.turn_start", { turnId:"summary" });
         session.emit("assistant.message", { content:"Partial results; more work remains.", toolRequests:[] });
@@ -3267,6 +3351,36 @@ async function testCopilotSdkChannel() {
     assert.equal(evidence.get("closing-0-0").status, "failed");
   }
   {
+    const start = sessions.length, observed = [];
+    let executions = 0, summaries = 0, output = "";
+    script = async session => {
+      if (!session.config.tools.length) {
+        summaries++;
+        assert(sessions[start].aborted > 0, "The old tool-capable session must be stopped before summary");
+        assert(session.sent[0].prompt.includes("original evidence"));
+        assert(session.sent[0].prompt.includes("SDK context limit"));
+        session.emit("assistant.turn_start", { turnId:"context-summary" });
+        session.emit("assistant.message", { content:"Context stopped; work is unresolved.", toolRequests:[] });
+        session.emit("session.idle");
+        return;
+      }
+      session.emit("assistant.turn_start", { turnId:"near-context" });
+      session.emit("assistant.usage", { turnId:"near-context", inputTokens:3900, outputTokens:1 });
+      session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"near-context", name:"pkm_lookup", arguments:{} }] });
+      await session.config.tools[0].handler({}, { toolCallId:"near-context" });
+      await session.config.hooks.onPostToolUse({ toolName:"pkm_lookup" }, { sessionId:session.sessionId });
+    };
+    await assert.rejects(streamCopilotSdkChat(model, { ...request, contextWindow:5000, hardToolRoundLimit:undefined,
+      tools:[{ ...request.tools[0], execute:async () => { executions++; return "original evidence"; } }],
+      onTool:event => { if (event.status === "complete") observed.push(event.result); },
+      onToolResultsContext:() => "evidence reference ".repeat(40),
+    }, text => { output += text; }, {}, deps), /SDK closing context exceeds configured input budget.*work remains unresolved/);
+    assert.deepStrictEqual(observed, ["original evidence"]);
+    assert.equal(executions, 1, "A context summary must not replay tools");
+    assert.equal(summaries, 1); assert.equal(sessions.length - start, 2);
+    assert(output.includes("work is unresolved"));
+  }
+  {
     const { sdkInputBound } = require("../dist/chat/chat-context");
     const { createHash } = require("crypto");
     const startSessions = sessions.length, prepared = [], observed = [];
@@ -3274,7 +3388,13 @@ async function testCopilotSdkChannel() {
     let shadow, initialHashes, raw;
     script = async session => {
       session.emit("assistant.turn_start", { turnId:"closing-admission" });
+      if (!session.config.tools.length) {
+        session.emit("assistant.message", { content:"Context stopped; original evidence is retained and work remains unresolved.", toolRequests:[] });
+        session.emit("session.idle");
+        return;
+      }
       session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"closing-admission", name:"pkm_lookup", arguments:{} }] });
+      await new Promise(resolve => setImmediate(resolve));
       const reference = { inputTokens:prepared[0].inputTokens, outputTokens:0, messageHashes:initialHashes };
       const withoutRaw = sdkInputBound([...shadow, { role:"tool", content:"", tool_call_id:"closing-admission" }], reference);
       assert(withoutRaw < inputBudget);
@@ -3293,10 +3413,10 @@ async function testCopilotSdkChannel() {
         shadow = messages;
         initialHashes = messages.map(message => createHash("sha256").update(JSON.stringify(message)).digest("hex"));
       },
-    }, () => {}, {}, deps), /SDK closing context exceeds configured input budget/);
+    }, () => {}, {}, deps), /SDK closing context exceeds configured input budget.*work remains unresolved/);
     assert.deepStrictEqual(observed, [raw], "The original terminal result survives a notice-only admission failure");
-    assert.equal(prepared.length, 1); assert.equal(sessions.length - startSessions, 1);
-    assert.equal(sessions[startSessions].sent.length, 1, "No follow-up or summary inference after rejected context");
+    assert.equal(prepared.length, 2); assert.equal(sessions.length - startSessions, 2);
+    assert.equal(sessions[startSessions].sent.length, 1, "No further tool-capable inference after rejected context");
     assert(sessions[startSessions].aborted >= 1);
   }
   {
@@ -3330,8 +3450,11 @@ async function testCopilotSdkChannel() {
     const automatic = new Map([[optional, { ids:["optional-history"], priority:1 }]]);
     const schema = [{ role:"system", content:"original tool schema ".repeat(600) }];
     const planner = new ChatContextPlanner(messages, automatic, schema);
-    const expected = new Map(), receipts = [];
-    let preparedSummary, summaryPlan, summaries = 0;
+    const expected = new Map(), observedResults = new Map(), receipts = [];
+    let preparedSummary, summaryPlan, summaries = 0, releaseSecond, enteredSecond;
+    const secondEntered = new Promise(resolve => { enteredSecond = resolve; });
+    const secondAdmission = new Promise(resolve => { releaseSecond = resolve; });
+    let planningRounds = 0;
     script = async session => {
       if (!session.config.tools.length) {
         summaries++;
@@ -3339,30 +3462,18 @@ async function testCopilotSdkChannel() {
         assert.equal(prompt, copilotSdkPrompt(preparedSummary).prompt, "no evidence may be appended after final context planning");
         const opening = "<current-attempt-tool-receipts>\n";
         const data = Buffer.from(prompt.slice(prompt.indexOf(opening) + opening.length, prompt.lastIndexOf("\n</current-attempt-tool-receipts>")));
-        const evidence = [];
-        for (let offset = 0; offset < data.length;) {
-          const end = data.indexOf(10, offset);
-          const metadata = JSON.parse(data.subarray(offset, end).toString("utf8"));
-          const argumentsStart = end + 1;
-          if (Array.isArray(metadata)) {
-            const [id, name, batch, argumentsUtf8Bytes, resultUtf8Bytes] = metadata;
-            assert.equal(name, "pkm_lookup"); assert(Number.isSafeInteger(batch));
-            const argumentsEnd = argumentsStart + argumentsUtf8Bytes;
-            const args = data.subarray(argumentsStart, argumentsEnd).toString("utf8");
-            assert.deepEqual(JSON.parse(args), { key:id.replace(/^development-/, ""), detail:"preserve exact source".repeat(8) });
-            const resultStart = argumentsEnd + 1, resultEnd = resultStart + resultUtf8Bytes;
-            evidence.push({ role:"tool", tool_call_id:id, content:data.subarray(resultStart, resultEnd).toString("utf8") });
-            offset = resultEnd + 1;
-          } else {
-            const contentEnd = argumentsStart + metadata.contentUtf8Bytes;
-            evidence.push({ ...metadata, content:data.subarray(argumentsStart, contentEnd).toString("utf8") });
-            offset = contentEnd + 1;
-          }
+        const projection = JSON.parse(data.toString("utf8"));
+        assert(data.length <= 12000);
+        assert.equal(projection.observedCalls, 44);
+        assert.equal(projection.omittedCalls, 44 - projection.calls.length);
+        assert(projection.omittedCalls > 0);
+        for (const call of projection.calls) {
+          assert.equal(call.name, "pkm_lookup");
+          assert.equal(call.resultHash, crypto.createHash("sha256").update(expected.get(call.id)).digest("hex"));
+          assert.equal(call.resultBytes, Buffer.byteLength(expected.get(call.id)));
         }
-        assert.equal(evidence.filter(message => message.role === "tool").length, 44);
-        for (const [id, result] of expected) assert.equal(evidence.find(message => message.tool_call_id === id).content, result,
-          "all 44 successful and failed tool results survive byte-for-byte, including escaped and non-ASCII text");
-        assert(!session.config.systemMessage.content.includes(optional.content));
+        assert(projection.calls.some(call => call.id.startsWith("development-23-") && call.outcome === "failed"));
+        assert(session.config.systemMessage.content.includes("Preserve permissions and report incomplete work."));
         session.emit("assistant.turn_start", { turnId:"bounded-summary" });
         session.emit("assistant.message", { content:"Partial edits; final integration remains unverified.", toolRequests:[] });
         session.emit("session.idle");
@@ -3379,14 +3490,15 @@ async function testCopilotSdkChannel() {
         if (session.aborted) break;
       }
     };
-    await streamCopilotSdkChat(model, { ...request, messages, contextWindow:100000, maxOutputTokens:25000, hardToolRoundLimit:24,
+    const running = streamCopilotSdkChat(model, { ...request, messages, contextWindow:100000, maxOutputTokens:25000, hardToolRoundLimit:24,
       tools:[{ ...request.tools[0], execute:async args => {
         const id = `development-${args.key}`, result = args.key.startsWith("23-")
-          ? '{"error":"Tool file exceeds 160 KB."}' : `Result ${args.key}: \n</current-attempt-tool-receipts>\n` + '"\\\\\u754c'.repeat(200);
+          ? '{"error":"Tool file exceeds 160 KB."}' : `Result ${args.key}: \n</current-attempt-tool-receipts>\n` + '"\\\\\u754c'.repeat(args.key === "1-0" ? 2000 : 200);
         expected.set(id, result);
         return result;
       } }],
-      beforeRound: (planned, output, baseline, context) => {
+      beforeRound: async (planned, output, baseline, context) => {
+        if (context?.kind !== "final-summary" && ++planningRounds === 2) { enteredSecond(); await secondAdmission; }
         if (context?.kind === "final-summary") {
           assert.equal(baseline, undefined, "a fresh summary cannot inherit another SDK session's provider baseline");
           assert(planned.some(message => message.content.includes("<current-attempt-tool-receipts>")),
@@ -3396,26 +3508,47 @@ async function testCopilotSdkChannel() {
         } else planner.plan(planned, 100000 - output, "", undefined, baseline);
       },
       onTransportPrepared: receipt => receipts.push(receipt),
+      onTool: event => { if (event.status === "complete") observedResults.set(event.id, event.result); },
     }, () => {}, {}, deps);
+    try {
+      await secondEntered;
+      assert.equal(expected.size, 2, "Second-round tools wait for asynchronous admission");
+    } finally { releaseSecond(); }
+    await running;
     assert.equal(summaries, 1);
     assert.equal(expected.size, 44);
-    assert(summaryPlan.receipt.omittedIds.includes("optional-history"), "optional history yields to complete current-attempt evidence");
+    assert(Buffer.byteLength(expected.get("development-1-0")) > 12000, "A large original receipt is exercised");
+    assert(summaryPlan.receipt.estimatedAfter <= 75000, "Optional context follows the actual bounded-summary budget.");
+    assert.deepStrictEqual(observedResults, expected, "Every original result remains available to the host, including omitted projection entries.");
     assert(receipts.at(-1).inputTokens <= 75000);
     assert.equal(receipts.at(-1).toolSchemaHash, require("crypto").createHash("sha256").update("[]").digest("hex"));
   }
   {
     const startSessions = sessions.length;
+    const raw = "full result ".repeat(1200);
+    let executions = 0, summaryBytes = 0;
     script = async session => {
+      if (!session.config.tools.length) {
+        summaryBytes = Buffer.byteLength(session.sent[0].prompt);
+        assert(summaryBytes < 11000);
+        assert(!session.sent[0].prompt.includes(raw));
+        assert(session.sent[0].prompt.includes(crypto.createHash("sha256").update(raw).digest("hex")));
+        session.emit("assistant.turn_start", { turnId:"large-result-summary" });
+        session.emit("assistant.message", { content:"Original result retained; acceptance remains unresolved.", toolRequests:[] });
+        session.emit("session.idle");
+        return;
+      }
       session.emit("assistant.turn_start", { turnId:"large-result" });
       session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"large-result", name:"pkm_lookup", arguments:{} }] });
       await session.config.tools[0].handler({}, { toolCallId:"large-result" });
       session.emit("session.idle");
     };
-    await assert.rejects(streamCopilotSdkChat(model, { ...request, contextWindow:12000, maxOutputTokens:1000, hardToolRoundLimit:1,
-      tools:[{ ...request.tools[0], execute:async () => "full result ".repeat(1200) }],
-    }, () => {}, {}, deps), error => error instanceof sdkChannel.CopilotSdkSummaryBudgetError
-      && error.message.includes("Completed tool receipts were preserved without truncation; the final summary was not sent."));
-    assert.equal(sessions.length - startSessions, 1, "genuinely oversized receipts are not truncated or sent to a second session");
+    await streamCopilotSdkChat(model, { ...request, contextWindow:12000, maxOutputTokens:1000, hardToolRoundLimit:1,
+      tools:[{ ...request.tools[0], execute:async () => { executions++; return raw; } }],
+    }, () => {}, {}, deps);
+    assert.equal(sessions.length - startSessions, 2, "A bounded tool-free summary works despite an oversized original receipt.");
+    assert.equal(executions, 1);
+    assert(summaryBytes > 0);
   }
   {
     const { ChatContextPlanner, ContextBudgetExceededError } = require("../dist/chat/chat-context");
@@ -3495,6 +3628,7 @@ async function testCopilotSdkChannel() {
         if (outcome === "multi-round" || outcome === "native-multi-round") {
           for (let index = 0; index < 7; index++) {
             session.emit("assistant.turn_start", { turnId:`development-${index}` });
+            await new Promise(resolve => setImmediate(resolve));
             if (session.aborted) return;
             session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:`source-${index}`, name:"read_file", arguments:{ line:index } }] });
             await session.config.tools[0].handler({ line:index }, { toolCallId:`source-${index}` });
@@ -3509,6 +3643,7 @@ async function testCopilotSdkChannel() {
             }, { id:"late-native-usage", ephemeral:true });
           }
           session.emit("assistant.turn_start", { turnId:"development-final" });
+          await new Promise(resolve => setImmediate(resolve));
           if (session.aborted) return;
           generated = true;
           session.emit("assistant.message", { content:"Seven source-reading rounds completed.", toolRequests:[] });
@@ -3539,12 +3674,14 @@ async function testCopilotSdkChannel() {
           outputTokens:100 });
         if (outcome === "duplicate-usage") session.emit("assistant.usage", { turnId:"input-0", inputTokens:74000, outputTokens:100 });
         session.emit("assistant.turn_start", { turnId:"input-1" });
+        await new Promise(resolve => setImmediate(resolve));
         if (session.aborted) return;
         if (outcome === "stale-usage") {
           session.emit("assistant.message", { content:"", toolRequests:[{ toolCallId:"source-2", name:"read_file", arguments:{} }] });
           await session.config.tools[0].handler({}, { toolCallId:"source-2" });
           session.emit("assistant.usage", { turnId:"input-0", inputTokens:15000, outputTokens:50 });
           session.emit("assistant.turn_start", { turnId:"input-2" });
+          await new Promise(resolve => setImmediate(resolve));
           if (session.aborted) return;
         }
         generated = true;
@@ -4553,6 +4690,31 @@ async function testNativeTools() {
     assert.strictEqual(documents.has(oversized), false, "Oversized files must not be opened");
     assert.deepStrictEqual(JSON.parse(await run("find_files", {})).files, ["nested/sample.txt"]);
     assert.strictEqual(JSON.parse(await run("search_text", { query: "needle" })).matches[0].line, 2);
+    {
+      let cancelled = 0, opened = 0;
+      const stalledHost = { ...host,
+        CancellationTokenSource: class { token = {}; cancel() { cancelled++; } dispose() {} },
+        workspace: { ...host.workspace, findFiles: () => new Promise(() => {}),
+          openTextDocument: async () => { opened++; throw new Error("Discovery did not admit a read."); } },
+      };
+      const stalled = createBuiltinTools(["find_files", "search_text"], stalledHost);
+      const schedule = global.setTimeout;
+      try {
+        global.setTimeout = (callback, milliseconds, ...args) => {
+          if (milliseconds === 30000) return schedule(callback, 0, ...args);
+          return schedule(callback, milliseconds, ...args);
+        };
+        for (const tool of stalled) await assert.rejects(tool.execute(
+          tool.name === "search_text" ? { query:"needle" } : {}, new AbortController().signal), /discovery timed out after 30 seconds/);
+      } finally { global.setTimeout = schedule; }
+      assert.equal(cancelled, 2, "Timed-out discovery cancels each native search.");
+      assert.equal(opened, 0, "A timeout never reads a result or reports empty success.");
+      const stopped = new AbortController();
+      const cancelledSearch = stalled[0].execute({}, stopped.signal);
+      stopped.abort();
+      await assert.rejects(cancelledSearch, /cancelled/);
+      assert.equal(cancelled, 4, "Caller cancellation and final cleanup both cancel the native search token.");
+    }
     await assert.rejects(run("read_file", { path: path.join(outside, "secret.txt") }), /declined/);
     assert.strictEqual(documents.has(path.join(outside, "secret.txt")), false, "Unapproved outside files must not be opened");
     await assert.rejects(run("read_file", { path: "nested/sample.txt", endLine: 201 }), /200/);
@@ -4924,7 +5086,7 @@ function startPreview() {
     });
   }
   const bootstrap = `globalThis.__fixture=${JSON.stringify(fixture)};(${previewBridge.toString()})();`;
-  const deletionBootstrap = `globalThis.acquireVsCodeApi=()=>({getState:()=>JSON.parse(sessionStorage.getItem('chatState')||'null'),setState:s=>sessionStorage.setItem('chatState',JSON.stringify(s)),postMessage:async message=>{if(message.type==='hostHealth'){window.dispatchEvent(new MessageEvent('message',{data:{type:'hostHealth',id:message.id}}));return;}const confirm=!['trashChat','deleteChat','emptyTrash'].includes(message.type)||window.confirm('Confirm '+message.type+'?');const response=await fetch('/delete-action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,confirm})});const result=await response.json();if(!response.ok)throw new Error(result.error);globalThis.__deletionSnapshot=result;window.dispatchEvent(new MessageEvent('message',{data:result.state}));}});`;
+  const deletionBootstrap = `globalThis.acquireVsCodeApi=()=>({getState:()=>JSON.parse(sessionStorage.getItem('chatState')||'null'),setState:s=>sessionStorage.setItem('chatState',JSON.stringify(s)),postMessage:async message=>{if(message.type==='hostHealth'){window.dispatchEvent(new MessageEvent('message',{data:{type:'hostHealth',id:message.id}}));return;}const confirm=!['trashChat','trashChats','deleteChat','deleteChats','emptyTrash'].includes(message.type)||window.confirm('Confirm '+message.type+'?');const response=await fetch('/delete-action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,confirm})});const result=await response.json();if(!response.ok)throw new Error(result.error);globalThis.__deletionSnapshot=result;if(result.state!==undefined)window.dispatchEvent(new MessageEvent('message',{data:result.state}));}});`;
   const assets = new Set(["agent-harness.js", "agent-harness.css", "chat-visualization.js", "api-chat.css", "api-chat.js", "api-chat-library.js", "chat-retrieval-flow.js", "host-health.js", "host-health.css", "codicon.css", "codicon.ttf", "marked.umd.js", "purify.min.js", "katex.js", "katex.css", "mermaid.js", ...fs.readdirSync(path.join(webview, "fonts")).filter(name => name.endsWith(".woff2")).map(name => `fonts/${name}`)]);
   const server = http.createServer((request, response) => {
     const name = new URL(request.url, "http://localhost").pathname.slice(1);
@@ -4937,7 +5099,10 @@ function startPreview() {
           const input = JSON.parse(body);
           const result = await deletion.action(input.message, input.confirm);
           response.setHeader("Content-Type", "application/json"); response.end(JSON.stringify(result));
-        } catch (error) { response.writeHead(400, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: error.message })); }
+        } catch (error) {
+          console.error("Chat deletion preview request failed:", error);
+          response.writeHead(400, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: error.message }));
+        }
       }); return;
     }
     if (name === "delete-fixture.js") { response.setHeader("Content-Type", "text/javascript"); response.end(deletionBootstrap); return; }
@@ -4947,7 +5112,7 @@ function startPreview() {
         harnessScript:"/agent-harness.js", harnessStyles:"/agent-harness.css", visualizationScript:"/chat-visualization.js" };
       const html = fs.readFileSync(path.join(webview, "api-chat.html"), "utf8")
         .replace(/\{\{(\w+)\}\}/g, (_, key) => values[key])
-        .replace('<script nonce="preview-nonce" src="/host-health.js">', `<script nonce="preview-nonce" src="/${name === "deletion" ? "delete-fixture.js" : "fixture.js"}"></script><script nonce="preview-nonce" src="/host-health.js">`);
+        .replace('<script id="pkm-host-health-script" nonce="preview-nonce" src="/host-health.js">', `<script nonce="preview-nonce" src="/${name === "deletion" ? "delete-fixture.js" : "fixture.js"}"></script><script id="pkm-host-health-script" nonce="preview-nonce" src="/host-health.js">`);
       response.setHeader("Content-Type", "text/html"); response.end(name === "deletion" ? html.replace("default-src 'none';", "default-src 'none'; connect-src 'self';") : html); return;
     }
     if (!assets.has(name)) { response.writeHead(404); response.end(); return; }
@@ -4968,7 +5133,37 @@ with sync_playwright() as runtime:
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(sys.argv[1], wait_until="networkidle")
+    assert not errors, errors
     page.evaluate("() => window.postMessage({type: 'showChat'}, location.origin)")
+    page.evaluate("""() => {
+      const fixture = globalThis.__fixture;
+      fixture.busy = true;
+      const progress = { attemptId: "long-activity", startedAt: Date.now(), status: "running",
+        steps: Array.from({length:1000}, (_, index) => ({label:"Recorded event " + index, at:Date.now(),
+          status:index === 10 ? "failed" : index === 999 ? "running" : "complete"})) };
+      fixture.chat.progress = progress; fixture.chat.messages[1].progress = progress;
+      window.dispatchEvent(new MessageEvent("message", {data:fixture}));
+    }""")
+    timeline = page.locator('.activity[data-attempt="long-activity"]')
+    assert timeline.locator('select').input_value() == "focused"
+    assert timeline.locator('.workflow-events li').count() <= 12
+    assert timeline.get_by_text("Recorded event 10", exact=False).is_visible()
+    assert timeline.locator(".workflow-events").get_by_text("Recorded event 999", exact=False).is_visible()
+    timeline.locator('.activity-full-history').click()
+    assert timeline.locator('.workflow-events li').count() >= 1000
+    page.evaluate("""() => {
+      const fixture = globalThis.__fixture;
+      fixture.chat.progress.steps.push({label:"New recorded event", at:Date.now(), status:"running"});
+      window.dispatchEvent(new MessageEvent("message", {data:fixture}));
+    }""")
+    assert timeline.locator('select').input_value() == "all"
+    timeline.locator('select').select_option("focused")
+    assert timeline.locator('.workflow-events li').count() <= 13
+    page.evaluate("""() => {
+      const fixture = globalThis.__fixture;
+      fixture.busy = false; delete fixture.chat.progress; delete fixture.chat.messages[1].progress;
+      window.dispatchEvent(new MessageEvent("message", {data:fixture}));
+    }""")
     page.locator("#permissions").click()
     page.locator("#permission-mode").select_option("allow-all")
     page.keyboard.press("Escape")
@@ -4977,7 +5172,7 @@ with sync_playwright() as runtime:
     assert page.locator("#permission-mode").input_value() == "allow-all"
     page.keyboard.press("Escape")
     composer = page.locator("#composer").bounding_box()
-    for mode, label in [("protective", "Protective"), ("ask", "Ask before changes"), ("read-only", "Read only"), ("allow-all", "Allow All")]:
+    for mode, label in [("protective", "Protective"), ("ask", "Ask before changes"), ("read-only", "Read only"), ("allow-all", "Allow All (PKM)")]:
       page.locator("#permissions").click()
       page.locator("#permission-mode").select_option(mode)
       page.wait_for_function("mode => document.getElementById('permissions').dataset.permissionMode === mode", arg=mode)
@@ -5051,6 +5246,7 @@ with sync_playwright() as runtime:
       window.dispatchEvent(new MessageEvent("message", {data: fixture}));
     }""")
     page.locator("#memory").click()
+    page.locator("#memory-panel").get_by_text("Retrieval flow", exact=True).click()
     page.wait_for_selector("#retrieval-flow svg")
     assert page.locator("[data-retrieval-node]").count() == 11
     assert page.locator("[data-retrieval-link]").count() == 7
@@ -5059,7 +5255,7 @@ with sync_playwright() as runtime:
     assert "shortlist" in page.locator("#retrieval-status").inner_text()
     page.select_option("#retrieval-step", "round-1")
     assert page.locator("[data-retrieval-link]").count() == 2
-    assert "Sent context" in page.locator("#retrieval-status").inner_text()
+    assert "Prepared context; not confirmed sent" in page.locator("#retrieval-status").inner_text()
     assert "7000/8192" in page.locator("#retrieval-step option:checked").inner_text()
     page.select_option("#retrieval-step", "latest")
     page.evaluate("() => {globalThis.__stableArticle=document.querySelector('.message.assistant'); window.dispatchEvent(new MessageEvent('message',{data:globalThis.__fixture}));}")
@@ -5119,7 +5315,7 @@ with sync_playwright() as runtime:
     print("Chat localization browser gate passed: eleven languages, desktop/mobile, RTL and user-content/billing isolation.")
     for width, height in [(1280, 900), (390, 844)]:
       deletion = browser.new_page(viewport={"width": width, "height": height})
-      deletion.on("pageerror", lambda error: errors.append(str(error)))
+      deletion.on("pageerror", lambda error: (errors.append(str(error)), print(error.stack, flush=True)))
       decision = {"accept": True}
       deletion.on("dialog", lambda dialog: dialog.accept() if decision["accept"] else dialog.dismiss())
       deletion.goto(sys.argv[1] + "/deletion", wait_until="networkidle")
@@ -5128,6 +5324,11 @@ with sync_playwright() as runtime:
         deletion.wait_for_function("counts => globalThis.__deletionSnapshot?.active === counts[0] && globalThis.__deletionSnapshot?.stored === counts[1]", arg=[active, stored])
         receipt = deletion.request.get(sys.argv[1] + "/delete-state").json()
         assert receipt["active"] == active and receipt["stored"] == stored, receipt
+        try:
+          deletion.wait_for_function("active => document.querySelectorAll('.chat-list-group[data-group-id=\"ungroup\"] .chat-list-row').length === active", arg=active, timeout=5000)
+        except Exception:
+          print(deletion.evaluate("() => ({library:globalThis.__deletionSnapshot?.state?.library, dom:document.getElementById('chat-list').innerHTML, screen:document.body.className})"), flush=True)
+          raise
         assert deletion.locator('.chat-list-group[data-group-id="ungroup"] .chat-list-row').count() == active
         return receipt
       def menu(chat_id, label):
@@ -5167,6 +5368,22 @@ with sync_playwright() as runtime:
       expect_counts(0, 1)
       deletion.locator(".chat-trash-delete-all").click()
       expect_counts(0, 0)
+      deletion.locator("#list-new").click()
+      first_batch = expect_counts(1, 1)["state"]["chat"]["id"]
+      deletion.locator("#back").click()
+      deletion.locator("#list-new").click()
+      second_batch = expect_counts(2, 2)["state"]["chat"]["id"]
+      deletion.locator("#back").click()
+      for chat_id in [first_batch, second_batch]:
+        deletion.locator('.chat-list-open[data-chat-id="' + chat_id + '"]').locator("..").locator('input[type="checkbox"]').check()
+      decision["accept"] = False
+      deletion.get_by_role("button", name="Move selected to Trash", exact=True).click()
+      expect_counts(2, 2)
+      decision["accept"] = True
+      deletion.get_by_role("button", name="Move selected to Trash", exact=True).click()
+      expect_counts(0, 2)
+      deletion.get_by_role("button", name="Delete selected permanently", exact=True).click()
+      expect_counts(0, 0)
       deletion.reload(wait_until="networkidle")
       expect_counts(0, 0)
       assert deletion.locator(".chat-trash-delete-all").is_disabled()
@@ -5192,23 +5409,31 @@ function createDeletionPreview() {
   const originalLoad = Module._load;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-chat-deletion-e2e-"));
   const context = { extensionPath: path.join(__dirname, ".."),
+    globalStorageUri: { fsPath: path.join(directory, "global-storage") },
     workspaceState: { get: () => undefined, update: async () => {} }, globalState: { get: () => undefined } };
+  fs.mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
   let confirmed = false;
   let latest;
+  let publishedStates = 0;
   let controllers;
   try {
     Module._load = function(name, parent, ...rest) {
       if (parent?.filename.endsWith("api-chat-view.js") && name.endsWith("/filestore")) return { getStorePath: () => directory };
       if (name === "vscode") return {
         workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (key, fallback) => key === "aiModel" ? "fixture-model" : fallback }) },
-        window: { showWarningMessage: async (_message, _options, choice) => confirmed ? choice : undefined },
+        window: { showWarningMessage: async (_message, _options, choice) => confirmed ? choice : undefined,
+          showInformationMessage: async () => undefined,
+          showErrorMessage: async message => { console.error("Deletion-only fixture:", message); } },
         env: { language: "en" }, extensions: { getExtension: () => undefined },
       };
       return originalLoad.call(this, name, parent, ...rest);
     };
     const { ApiChatView } = require("../dist/chat/api-chat-view");
     controllers = [new ApiChatView(context), new ApiChatView(context)];
-    controllers[0].view = { webview: { postMessage: message => { latest = message; return Promise.resolve(true); } } };
+    controllers[0].view = { webview: { postMessage: message => {
+      if (message.type === "state") { latest = message; publishedStates++; }
+      return Promise.resolve(true);
+    } } };
     controllers[1].view = { webview: { postMessage: async () => true } };
   } catch (error) { fs.rmSync(directory, { recursive: true, force: true }); throw error; }
   finally { Module._load = originalLoad; }
@@ -5219,10 +5444,15 @@ function createDeletionPreview() {
   return {
     snapshot,
     async action(message, choice) {
-      if (!["ready", "new", "select", "libraryRefresh", "trashChat", "restoreChat", "deleteChat", "emptyTrash"].includes(message?.type)) throw new Error("This fixture does not run model or tool requests.");
+      if (message?.type === "interfaceError") throw new Error(`Deletion interface failure: ${message.message}`);
+      if (!["ready", "new", "select", "read", "chatVisibility", "chatListRender", "libraryRefresh", "trashChat", "trashChats", "restoreChat", "deleteChat", "deleteChats", "emptyTrash"].includes(message?.type)) throw new Error(`This fixture does not run model or tool requests: ${message?.type}`);
       confirmed = choice === true;
+      const previous = publishedStates;
       await controllers[0].handle(message);
-      await controllers[1].handle({ type: "ready" }); controllers[0].refresh();
+      if (["read", "chatVisibility", "chatListRender"].includes(message.type))
+        return { ...snapshot(), state: publishedStates === previous ? undefined : latest };
+      await controllers[1].handle({ type: "ready" });
+      if (!["new", "select"].includes(message.type)) controllers[0].refresh();
       return snapshot();
     },
     dispose() { for (const controller of controllers) controller.dispose(); fs.rmSync(directory, { recursive: true, force: true }); },

@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
  * Release gate: build once, run independent test groups in parallel, then package and verify the VSIX.
- * Each group keeps its own commands serial; output is buffered per group so failures stay readable.
+ * Each group runs serial steps in one isolated workspace; only the requested VSIX is exported.
  */
-const os = require("os");
 const path = require("path");
-const { spawn } = require("child_process");
+const { createCatalog, pythonExecutable } = require("../tests/framework/catalog.cjs");
+const { runSupervised } = require("../tests/framework/supervised.cjs");
+const { fixtureRequirements } = require("../tests/framework/fixtures.cjs");
 
 const root = path.join(__dirname, "..");
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const node = process.execPath;
-const python = process.env.PYTHON || "python";
+const python = pythonExecutable();
 
 const groups = {
   "note-todo": [[node, "--test", "tests/test-note-work-items.js", "tests/test-note-work-item-lifecycle.js",
@@ -48,7 +49,7 @@ const groups = {
   "portal-and-chat-units": [[node, "--test", "--test-concurrency=2", "tests/test-github-sync-intent-admission.js", "tests/test-portal-transport.js",
     "tests/test-chat-portal.js", "tests/test-portal-native-interaction.js", "tests/test-portal-profile-wiring.js", "tests/test-portal-permissions.js",
     "tests/test-portal-files.js", "tests/test-portal-resume.js", "tests/test-chat-stored-rooms-ui.js", "tests/test-portal-connections.js", "tests/test-portal-connections-browser.js",
-    "tests/test-github-sync-credentials.js", "tests/test-retained-jsonl-log.js", "tests/test-chat-context-contracts.js", "tests/test-chat-workers.js",
+    "tests/test-github-sync-credentials.js", "tests/runtime/test-retained-jsonl-log.js", "tests/test-chat-context-contracts.js", "tests/test-chat-workers.js",
     "tests/test-chat-history-storage.js", "tests/test-chat-process-runtime.js", "tests/test-chat-process-tools.js", "tests/test-chat-budget-ledger.js",
     "tests/test-chat-transport-receipts.js", "tests/test-chat-harness-records.js", "tests/test-validation-artifacts.js", "tests/test-worker-result-versions.js", "tests/test-chat-plan.js",
     "tests/test-chat-library-actions.js", "tests/test-chat-memory-delete-recovery.js"]],
@@ -57,65 +58,65 @@ const groups = {
     [node, "--test", "tests/test-user-profile-fragments.js", "tests/test-persona-profile-ui.js", "tests/test-persona-profile-browser.js"]],
 };
 
-function run(command, args, capture) {
-  return new Promise(resolve => {
-    const child = spawn(command, args, { cwd: root, stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit", windowsHide: true });
-    let output = "";
-    if (capture) {
-      child.stdout.on("data", chunk => { output += chunk; });
-      child.stderr.on("data", chunk => { output += chunk; });
-    }
-    child.on("error", error => resolve({ code: 1, output: output + String(error) }));
-    child.on("close", code => resolve({ code: code ?? 1, output }));
-  });
-}
-
-async function runGroup(name, commands) {
-  const started = Date.now();
-  let log = "";
-  for (const [command, ...args] of commands) {
-    log += `$ ${[path.basename(command), ...args].join(" ")}\n`;
-    const result = await run(command, args, true);
-    log += result.output;
-    if (result.code !== 0) return { name, ok: false, seconds: (Date.now() - started) / 1000, log };
-  }
-  return { name, ok: true, seconds: (Date.now() - started) / 1000, log };
-}
-
-async function parallel(entries, limit) {
-  const results = [];
-  let next = 0;
-  async function worker() {
-    while (next < entries.length) {
-      const [name, commands] = entries[next++];
-      const result = await runGroup(name, commands);
-      console.log(`${result.ok ? "PASS" : "FAIL"} ${name} (${result.seconds.toFixed(1)}s)`);
-      results.push(result);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, entries.length) }, worker));
-  return results;
-}
-
-async function main() {
-  const started = Date.now();
-  const selected = process.argv.slice(2).filter(arg => !arg.startsWith("--"));
+function packagePlan(catalog, selected = [], skipPackage = false) {
   const unknown = selected.filter(name => !groups[name]);
   if (unknown.length) throw new Error(`Unknown gate group(s): ${unknown.join(", ")}. Known: ${Object.keys(groups).join(", ")}`);
-  const skipPackage = process.argv.includes("--no-package") || selected.length > 0;
-  if ((await run(npm, ["run", "build"], false)).code !== 0) process.exit(1);
-  const limit = Math.max(1, Number(process.env.PKM_GATE_CONCURRENCY) || Math.min(os.cpus().length, Object.keys(groups).length));
-  const entries = Object.entries(groups).filter(([name]) => !selected.length || selected.includes(name));
-  console.log(`Running ${entries.length} test groups with concurrency ${limit}...`);
-  const results = await parallel(entries, limit);
-  const failed = results.filter(result => !result.ok);
-  for (const result of failed) console.error(`\n===== ${result.name} failed =====\n${result.log}`);
-  if (failed.length) {
-    console.error(`\n${failed.length} test group(s) failed: ${failed.map(result => result.name).join(", ")}`);
-    process.exit(1);
+  const entries = Object.entries(groups).filter(([name]) => !selected.length || selected.includes(name)).map(([name, commands]) => {
+    const members = commands.flat().filter(argument => /^tests\/.*\.(?:js|mjs|cjs|py)$/.test(argument));
+    const environments = [];
+    const caps = [...new Set(members.flatMap(file => {
+      const entry = catalog.entries.find(candidate => candidate.id === file);
+      if (!entry) throw new Error(`Package gate references missing test source: ${file}`);
+      environments.push(...entry.evidence.environments);
+      return entry.capabilities;
+    }))];
+    return {
+      id: `package:${name}`, name: `package:${name}`, role: "suite", layer: "pipeline", domain: "pipeline",
+      capabilities: caps, fixtures: fixtureRequirements({ environments: [...new Set(environments)] }),
+      resources: caps.includes("browser") ? ["browser-runtime"] : [],
+      timeoutMs: 30 * 60 * 1000,
+      steps: commands.map(command => command.includes("--test")
+        ? [...command.filter(argument => !argument.startsWith("--test-concurrency=")).slice(0, 2),
+          "--test-concurrency=1", ...command.filter(argument => !argument.startsWith("--test-concurrency=")).slice(2)] : command),
+    };
+  });
+  if (!skipPackage && !selected.length) {
+    const version = require("../package.json").version;
+    entries.push({
+      id: "package:vsix", name: "package:vsix", role: "artifact", layer: "pipeline", capabilities: [],
+      command: [node, "scripts/package-extension.js", "--prebuilt"], timeoutMs: 10 * 60 * 1000, finalizer: true,
+      exportVsix: `${process.env.PKM_PACKAGE_NEXT_REHEARSAL === "1" ? "pkm-next-rehearsal" : "personal-knowledge"}-${version}.vsix`,
+    });
   }
-  if (!skipPackage && (await run(node, [path.join(__dirname, "package-extension.js"), "--prebuilt"], false)).code !== 0) process.exit(1);
-  console.log(`Package gate passed in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  return { profile: "package", fingerprint: catalog.fingerprint, entries };
 }
 
-main().catch(error => { console.error(error); process.exit(1); });
+async function main(arguments_ = process.argv.slice(2)) {
+  const allowed = new Set(["--no-package", "--list", "--admit-native", "--admit-external", "--admit-qualification"]);
+  for (const argument of arguments_) if (argument.startsWith("--") && !allowed.has(argument))
+    throw new Error(`Unknown package gate argument: ${argument}`);
+  const selected = arguments_.filter(argument => !argument.startsWith("--"));
+  const rawJobs = process.env.PKM_GATE_CONCURRENCY || "2";
+  if (!/^[1-4]$/.test(rawJobs)) throw new Error("PKM_GATE_CONCURRENCY must be 1-4.");
+  const plan = packagePlan(createCatalog(root), selected, arguments_.includes("--no-package"));
+  if (arguments_.includes("--list")) { for (const entry of plan.entries) console.log(entry.name); return; }
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop); process.once("SIGTERM", stop);
+  try {
+    const result = await runSupervised(plan, {
+      repositoryRoot: root, jobs: Number(rawJobs), signal: controller.signal,
+      admitNative: arguments_.includes("--admit-native"), admitExternal: arguments_.includes("--admit-external"),
+      admitQualification: arguments_.includes("--admit-qualification"),
+      onEvent: event => { if (event.type === "complete") console.log(`${event.outcome.toUpperCase()} ${event.name} ${event.durationMs}ms`); },
+    });
+    console.log(JSON.stringify(result.summary, null, 2));
+    if (result.report) console.error(`Bounded failure summary: ${result.report}`);
+    if (!result.summary.successful) process.exitCode = 1;
+  } finally {
+    process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop);
+  }
+}
+
+module.exports = { groups, packagePlan, main };
+if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

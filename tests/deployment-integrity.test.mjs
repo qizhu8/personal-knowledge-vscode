@@ -126,10 +126,11 @@ test("staged core and managed descriptor do not enumerate or read the full manif
 });
 
 test("staged core rejects content, links, membership and explicit unknown or null policy", async t => {
-  for (const kind of ["content", "storage-paths-content", "link", "membership", "unknown", "null"]) await t.test(kind, async t => {
+  for (const kind of ["content", "storage-paths-content", "public-identity-content", "link", "membership", "unknown", "null"]) await t.test(kind, async t => {
     const f = await fixture(t);
     if (kind === "content") await fs.appendFile(join(f.runtime, "dist/native-public-mcp.js"), "\nchanged\n");
     if (kind === "storage-paths-content") await fs.appendFile(join(f.runtime, "dist/workspace-storage-paths.js"), "\nchanged\n");
+    if (kind === "public-identity-content") await fs.appendFile(join(f.runtime, "dist/public-identity.js"), "\nchanged\n");
     if (kind === "link") {
       const path = join(f.runtime, "dist/native-public-mcp.js");
       await fs.unlink(path); await fs.symlink(join(f.root, "launch.py"), path);

@@ -168,6 +168,22 @@ select { min-width: 0; max-width: 100%; padding: 4px; border: 1px solid transpar
 #portal-state td { padding:3px 6px; vertical-align:top; }
 #portal-state button { width:auto; padding:0 8px; }
 #portal-state[hidden] { display:none; }
+#task-overview-dialog { box-sizing:border-box; width:min(620px,calc(100vw - 24px)); max-height:80vh; overflow:auto; padding:16px; color:var(--vscode-foreground,#ddd); background:var(--vscode-editor-background,#202020); border:1px solid var(--vscode-panel-border,#777); }
+#task-overview-dialog::backdrop { background:#0008; }
+#task-overview-dialog > header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#task-overview-dialog > header button { width:auto; padding-inline:10px; }
+#task-overview-note, .task-overview-scope { font-size:11px; color:var(--vscode-descriptionForeground,#aaa); line-height:1.5; overflow-wrap:anywhere; }
+#task-overview-counts { padding-block:8px; border-block:1px solid var(--vscode-panel-border,#777); line-height:1.8; font-variant-numeric:tabular-nums; }
+#task-overview-list { margin:8px 0 0; padding:0; list-style:none; }
+#task-overview-list li + li { border-top:1px solid var(--vscode-panel-border,#777); }
+#task-overview-list button { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; width:100%; height:auto; min-height:56px; padding:10px 6px; text-align:start; border-inline-start:3px solid transparent; }
+#task-overview-list strong, .task-overview-state, .task-overview-id { min-width:0; overflow-wrap:anywhere; white-space:normal; }
+.task-overview-state { font-size:11px; max-width:180px; }
+.task-overview-id { grid-column:1 / -1; color:var(--vscode-descriptionForeground,#aaa); font-size:10px; }
+#task-overview-list [data-state="approval"] button, #task-overview-list [data-state="attention"] button { border-inline-start-color:var(--vscode-editorWarning-foreground,#cca700); }
+#task-overview-list [data-state="running"] button { border-inline-start-color:var(--vscode-progressBar-background,#007fd4); }
+#task-overview-list button:focus-visible { outline:1px solid var(--vscode-focusBorder,#007fd4); outline-offset:-1px; }
+@media (max-width:420px) { #task-overview-list button { grid-template-columns:minmax(0,1fr); } .task-overview-state { max-width:none; } }
 #persona-dialog { box-sizing:border-box; width:min(640px,calc(100vw - 24px)); max-height:80vh; overflow:auto; color:var(--vscode-foreground); background:var(--vscode-editor-background); border:1px solid var(--vscode-panel-border); padding:16px; }
 #persona-dialog>header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 #portal-state pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }
@@ -238,6 +254,9 @@ select { min-width: 0; max-width: 100%; padding: 4px; border: 1px solid transpar
 .chat-library-visible > #chat-navigation-status { display: none; }
 .chat-list-count { color: var(--vscode-descriptionForeground, #aaa); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chat-list-row { display: flex; align-items: center; min-width: 0; padding-left: 20px; border-radius: 4px; }
+.chat-list-select { flex: 0 0 auto; width: auto; }
+.chat-list-selection { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; align-items: center; }
+.chat-list-selection[hidden] { display: none; }
 .chat-list-row:hover { background: var(--vscode-list-hoverBackground, #ffffff12); }
 .chat-list-row[data-deletion-cleanup] { flex-wrap: wrap; gap: 8px; padding-block: 6px; }
 .chat-list-row[data-deletion-cleanup] > span { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
@@ -375,6 +394,8 @@ textarea { resize: vertical; min-height: 72px; max-height: 230px; width: 100%; p
 .activity { margin: 8px 0; font-size: 12px; color: var(--vscode-descriptionForeground, #aaa); }
 .activity summary { display: flex; align-items: center; gap: 6px; cursor: pointer; min-height: 26px; }
 .activity summary .activity-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.activity-diagnostic { margin: 8px 0; padding: 8px 10px; border-left: 2px solid var(--vscode-focusBorder); color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+.activity-stage-age { font-variant-numeric: tabular-nums; }
 .activity ol { list-style: none; padding: 0 0 0 10px; margin: 4px 0 4px 7px; border-left: 1px solid var(--vscode-panel-border, #ffffff30); }
 .activity li { display: flex; align-items: center; gap: 8px; min-height: 25px; overflow-wrap: anywhere; }
 .tool-call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; font-size: 11px; }
@@ -387,6 +408,8 @@ textarea { resize: vertical; min-height: 72px; max-height: 230px; width: 100%; p
 .chat-settings { position: fixed; z-index: 40; inset-inline: 8px; bottom: 150px; width: min(620px, calc(100vw - 16px)); padding: 8px; max-height: 50vh; overflow-y: auto; background: var(--vscode-editorWidget-background, #292929); border: 1px solid var(--vscode-widget-border, #555); border-radius: 4px; box-shadow: 0 4px 16px #0005; }
 .agent-config-menu button { display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; height:auto; min-height:28px; text-align: left; padding: 4px; overflow-wrap:anywhere; }
 .settings-row > span, .settings-row > select { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.chat-settings .settings-row { flex-wrap: wrap; }
+#credit-limit-open, #reset-activity-budget { width: auto; max-width: 100%; height: auto; min-height: 28px; padding: 4px 8px; white-space: normal; overflow-wrap: anywhere; }
 .approval { margin: 8px 0; padding: 8px; border-left: 2px solid var(--vscode-editorWarning-foreground, #cca700); background: var(--vscode-editorWidget-background, #292929); }
 .approval strong, .approval summary { overflow-wrap: anywhere; }
 .approval pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 150px; overflow-y: auto; }

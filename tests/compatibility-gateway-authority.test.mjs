@@ -12,6 +12,8 @@ import { build } from "esbuild";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startCompatibilityGatewayAuthority } from "../dist/compatibility-gateway-authority.js";
+import { sharedManagedRequest } from "../dist/shared-managed-client.js";
+import { backendVersion } from "../dist/public-identity.js";
 import { compatibilityMcpFixture as fixture, compatibilityMcpValue as value } from "./compatibility-mcp-fixture.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -59,7 +61,7 @@ test("Original ↔ bundled v5 on existing pkm relays; interrupted Original write
   const cold = await f.connect();
   await assert.rejects(startCompatibilityGatewayAuthority(config, bundled, host, "original"), /already held/);
   const coldIdentity = value(await cold.client.callTool({ name: "check_version", arguments: {} }));
-  assert.equal(coldIdentity.version, "0.1.0");
+  assert.equal(coldIdentity.version, backendVersion);
   await f.close(cold.client);
   const predecessorFence = acquireLinuxRootWriterFence(f.root, "shared", 500);
   try {
@@ -122,7 +124,7 @@ test("Original ↔ bundled v5 on existing pkm relays; interrupted Original write
         assert.equal(read.runtime.instanceId, read.originalConnection.instanceId);
         assert.equal(read.runtime.pid, authority.status().originalConnections.find(item => item.runtime.instanceId === read.runtime.instanceId).runtime.pid);
       } else {
-        assert.equal(read.version, "0.1.0");
+        assert.equal(read.version, backendVersion);
         assert.equal(read.backend.storageEngine, "original");
         assert.equal(read.backend.runtimeBuild, config.legacy.runtimeBuild);
         assert.notEqual(read.runtime.instanceId, read.originalConnection.instanceId);
@@ -236,10 +238,38 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
   const originalWrite = await call(clients[0].client, "note_modify", { slug: "Entry", content: "Written through Original." });
   assert.notEqual(originalWrite.isError, true);
   await sharedVersion("original");
+  const offlineBinding = authority.relay("workbench"), offlineClientId = randomUUID();
+  const enrolled = await sharedManagedRequest(offlineBinding, "/shared/enroll", { clientId: offlineClientId });
+  const oldGeneration = enrolled.dispatchGeneration;
+  await assert.rejects(sharedManagedRequest(offlineBinding, "/shared/call", {
+    clientId: offlineClientId, name: "note_read", arguments: { slug: "Entry" },
+  }), /STALE_GENERATION/);
+  await assert.rejects(sharedManagedRequest(offlineBinding, "/shared/ack", {
+    clientId: offlineClientId, dispatchGeneration: { ...oldGeneration, catalogSha256: "0".repeat(64) },
+  }), /acknowledgment required/);
+  await sharedManagedRequest(offlineBinding, "/shared/ack", { clientId: offlineClientId, dispatchGeneration: oldGeneration });
   await authority.approveSwitch(firstObservation, "bundled-v5", observeDrain);
   assert.deepEqual(phases, [{ phase: "draining", mode: "original", selectionRevision: firstObservation.selectionRevision }]);
   assert.equal(authority.status().phase, "accepting");
+  assert(authority.status().clients.every(client => client.phase === "quarantined"));
+  await assert.rejects(sharedManagedRequest(offlineBinding, "/shared/call", {
+    clientId: offlineClientId, name: "note_modify", arguments: { slug: "Entry", content: "STALE WRITE MUST NOT COMMIT" },
+    dispatchGeneration: oldGeneration,
+  }), /STALE_GENERATION/);
+  const staleCatalog = await sharedManagedRequest(offlineBinding, "/shared/tools", { clientId: offlineClientId });
+  await sharedManagedRequest(offlineBinding, "/shared/ack", {
+    clientId: offlineClientId, dispatchGeneration: staleCatalog.dispatchGeneration,
+  });
+  const resumed = await sharedManagedRequest(offlineBinding, "/shared/call", {
+    clientId: offlineClientId, name: "note_read", arguments: { slug: "Entry" },
+    dispatchGeneration: staleCatalog.dispatchGeneration,
+  });
+  assert.match(JSON.stringify(resumed), /Written through Original/);
+  assert.doesNotMatch(JSON.stringify(resumed), /STALE WRITE MUST NOT COMMIT/);
+  assert.equal(authority.status().uncertain, false);
+  await sharedManagedRequest(offlineBinding, "/shared/leave", { clientId: offlineClientId });
   const v5Version = await sharedVersion("bundled-v5");
+  assert(authority.status().clients.every(client => client.phase === "acknowledged"));
   await assert.rejects(browser.read(args), /no longer current/);
   const reboundBrowser = authority.bindBrowserReads();
   assert.match(JSON.stringify(await reboundBrowser.read(args)), /Written through Original/);

@@ -14,7 +14,7 @@ async function archive(pin) {
   if (!pin || !isAbsolute(pin.vsixPath ?? "") || resolve(pin.vsixPath) !== pin.vsixPath
     || !/^[a-f0-9]{64}$/.test(pin.vsixSha256))
     fail("HELD_SCRIPT_PARSER_EXACT_ARCHIVE_PIN_REQUIRED");
-  const stat = await lstat(pin.vsixPath);
+  const stat = await u.historicalArchiveStat(pin, "held Script parser");
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 268435456
     || await realpath(pin.vsixPath) !== pin.vsixPath)
     fail("HELD_SCRIPT_PARSER_ARCHIVE_CHANGED");

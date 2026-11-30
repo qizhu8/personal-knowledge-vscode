@@ -6,12 +6,14 @@ import { appendFile, mkdir, readFile, readdir, realpath, rm, stat, writeFile } f
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stageCompatibilityMcp } from "../scripts/stage-compatibility-mcp.mjs";
 import { createOverviewModel } from "./installed-chat-overview.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const project = resolve(here, "..");
-const shippedVsix = resolve(project, "../personal-knowledge-vscode/personal-knowledge-4.0.27.vsix");
+const shippedVsix = resolve(project, "personal-knowledge-4.0.27.vsix");
 const shippedSha = "d9deb3f1664496342ee1397c78748cb020fdf65aac0978bbbb43b880d5d2f1be";
 const wait = ms => new Promise(done => setTimeout(done, ms));
 const checked = (command, args, options = {}) => {
@@ -37,6 +39,7 @@ if (!process.argv.includes("--inside")) {
   for (const argument of process.argv.slice(2)) {
     if (argument === "--chat-overview" && !options.overview) options.overview = true;
     else if (argument === "--chat-core" && !options.core) options.core = true;
+    else if (argument === "--chat-plugin" && !options.plugin) options.plugin = true;
     else if (argument === "--same-profile-upgrade" && !options.upgrade) options.upgrade = true;
     else if (argument === "--bundled-gateway" && !options.gateway) options.gateway = true;
     else if (argument === "--browser-transcript" && !options.transcript) options.transcript = true;
@@ -51,6 +54,7 @@ if (!process.argv.includes("--inside")) {
   }
   assert(!(options.overview && options.upgrade));
   assert(!(options.core && (options.overview || options.upgrade)));
+  assert(!options.plugin || options.core, "Plugin qualification requires the installed core Chat journey.");
   assert(!options.gateway || options.upgrade);
   assert(!options.transcript || options.gateway);
   assert([options.settings, options.browser, options.transcript].filter(Boolean).length <= 1);
@@ -69,7 +73,7 @@ if (!process.argv.includes("--inside")) {
     editor, xvfb, browserPython, businessPython, options.overview ? "chat-overview" : options.core ? "chat-core" : options.upgrade ? "same-profile-upgrade" : "",
     options.candidate || "", options.sha256 || "", options.gateway ? "bundled-gateway" : "",
     options.transcript ? "browser-transcript" : options.settings ? "settings-switch" : options.browser ? "installed-browser" : "", browserCache,
-    options.nativeCold ? "native-cold-start" : ""];
+    options.nativeCold ? "native-cold-start" : "", options.plugin ? "chat-plugin" : ""];
   const require = createRequire(import.meta.url);
   const namespace = options.upgrade
     ? require("../legacy/scripts/run-next-trial-private-display.js").privateNamespaceArgs(command)
@@ -78,7 +82,8 @@ if (!process.argv.includes("--inside")) {
     env: { PATH: process.env.PATH || "" } });
 } else {
   const [editor, xvfb, browserPython, businessPython, overviewMarker, candidateVsix, candidateSha256, gatewayMarker,
-    transcriptMarker, browserCache, coldMarker] = process.argv.slice(3);
+    transcriptMarker, browserCache, coldMarker, pluginMarker] = process.argv.slice(3);
+  const plugin = pluginMarker === "chat-plugin";
   const overview = overviewMarker === "chat-overview";
   const core = overviewMarker === "chat-core";
   const candidateChat = overview || core;
@@ -98,6 +103,7 @@ if (!process.argv.includes("--inside")) {
   await writeFile(join(base, "package.json"), '{"type":"commonjs"}\n');
   console.log("INSTALLED_CHAT_EVIDENCE", base);
   let display, app, peer, browser, inference, passed = false;
+  let persistentMcp, persistentTransport, initialMcpVersion, reconnectEvidence;
   const coldPeers = [];
   const errors = [], requests = [], logs = [];
   const overviewModel = overview ? createOverviewModel({ base }) : undefined;
@@ -337,11 +343,17 @@ exports.run=async()=>{
     assert(coreChat.messages.some(m=>m.content.includes(marker)&&m.status==="complete"),marker);
   assert(coreChat.messages.some(m=>m.status==="failed"),"Failed turn must remain honest in saved history");
   assert.notEqual(initial.extensionHostPid,process.pid,"Core acceptance requires a real restarted extension host");
+  ${plugin ? `
+  const pluginEvidence=JSON.parse(fs.readFileSync(path.join(base,"chat-plugin-evidence.json"),"utf8"));
+  const pluginStatus=await vscode.commands.executeCommand("personalKnowledge.chatPluginStatus");
+  assert.equal(pluginStatus.active.digest,pluginEvidence.selected.digest,"Installed plugin selection must survive real Reload");
+  initial.chatPlugin={...pluginEvidence,reloadedHostPid:process.pid,selectionSurvivedReload:true};
+  ` : ""}
   fs.writeFileSync(path.join(base,"host-evidence.json"),JSON.stringify({...initial,coreChat:{...coreEvidence,reloadedExtensionHostPid:process.pid}}));
   progress("complete");
  };
  ` : ""}
- let overviewObservation,overviewApi;
+ let overviewObservation,overviewApi,pluginApi,pluginObservation;
  try{
   const extension=vscode.extensions.getExtension("uone.personal-knowledge");
   ${core ? `
@@ -360,6 +372,10 @@ exports.run=async()=>{
   overviewApi=await import(${JSON.stringify(new URL("./installed-chat-overview.mjs", import.meta.url).href)});
   overviewObservation=overviewApi.observeInstalledChatRegistration(installed,require);` : ""}
   const main=require(path.join(installed,${JSON.stringify(manifest.main)})),activate=main.activate;
+  ${plugin ? `
+  pluginApi=await import(${JSON.stringify(new URL("./installed-chat-plugin.mjs", import.meta.url).href)});
+  pluginObservation=pluginApi.observeInstalledPluginApi(installed,require);
+  ` : ""}
   let actualContext;
   main.activate=async function(context,...args){
    actualContext=context;assert.equal(context.extensionMode,vscode.ExtensionMode.Production);
@@ -368,7 +384,7 @@ exports.run=async()=>{
    return activate.call(this,context,...args);
   };
   progress("activating-installed-extension");
-  try{await extension.activate()}finally{main.activate=activate}
+  try{await extension.activate()}finally{main.activate=activate;pluginObservation?.restore()}
   assert(actualContext&&extension.isActive);
   assert(fs.realpathSync(actualContext.globalStorageUri.fsPath).startsWith(path.join(base,"u")));
   progress("starting-native-managed");
@@ -379,6 +395,11 @@ exports.run=async()=>{
   ${candidateChat ? `assert.equal(live.dispatchMode,"original");
   assert.equal(live.originalConnection.attribution.source,"vscode-provider");` : ""}
   fs.writeFileSync(path.join(base,"native.json"),JSON.stringify({original:{runtime:live}}));
+  ${core ? `
+  const relayDeadline=Date.now()+30000;
+  while(!fs.existsSync(path.join(base,"relay-client-ready.json"))&&Date.now()<relayDeadline)await new Promise(r=>setTimeout(r,100));
+  assert(fs.existsSync(path.join(base,"relay-client-ready.json")),"External same-session MCP client must connect before the real Reload journey");
+  ` : ""}
   ` : `progress("selecting-v5-gateway");
   const switched=await vscode.commands.executeCommand("personalKnowledge.switchMcpRuntime",${JSON.stringify(stage.targetPath)});
   assert.equal(switched.runtime.version,"0.1.0");
@@ -416,6 +437,9 @@ exports.run=async()=>{
    nativeMcpVerified:true,originalNote:note,nativeSession:session,harnessSnapshot:snapshot,
    ...(overviewEvidence?{taskOverview:overviewEvidence}:{})
   };
+  ${plugin ? `
+  await pluginApi.runInstalledChatPlugin({base,installed,library,vscode:pluginObservation.api});
+  ` : ""}
   ${core ? `
   fs.writeFileSync(initialPath,JSON.stringify(initialEvidence));
   await finishCore(initialEvidence);
@@ -446,7 +470,7 @@ exports.run=async()=>{
     await new Promise(done => portSocket.listen(0, "127.0.0.1", done));
     const port = portSocket.address().port;
     await new Promise(done => portSocket.close(done));
-    await writeFile(join(base, "fixture.json"), JSON.stringify({ base, port }));
+    await writeFile(join(base, "fixture.json"), JSON.stringify({ base, port, plugin }));
     const launchArgs = [library, "--no-sandbox", "--new-window", `--user-data-dir=${short}/u`,
       `--extensions-dir=${base}/x`, `--extensionDevelopmentPath=${short}/driver`,
       "--disable-gpu", "--disable-dev-shm-usage",
@@ -463,6 +487,28 @@ exports.run=async()=>{
     });
     const deadline = Date.now() + (candidateChat ? 360_000 : 180_000);
     while (!(await file(join(base, "host-evidence.json")))) {
+      if (core && !persistentMcp && await file(join(base, "native.json"))) {
+        const directory = join(base, "u/User/globalStorage/uone.personal-knowledge/mcp-connections");
+        const records = await Promise.all((await readdir(directory)).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+          .map(name => file(join(directory, name))));
+        const publications = records.filter(record => record?.scope.role === "workbench" && record.scope.knowledgeRoot === library);
+        assert.equal(publications.length, 1, "Exactly this installed native window's authorized publication is required.");
+        const publication = publications[0];
+        const filename = join(directory, createHash("sha256").update(JSON.stringify(publication.scope)).digest("hex") + ".json");
+        persistentMcp = new Client({ name: "installed-persistent-mcp-session", version: "1" });
+        persistentTransport = new StdioClientTransport({
+          command: process.execPath, args: [join(installed, "next-runtime/server/dist/compatibility-gateway-relay.js")],
+          env: { ...env, PKM_SHARED_ORIGIN: publication.binding.origin, PKM_SHARED_SERVICE_ID: publication.binding.serviceId,
+            PKM_SHARED_TOKEN: publication.binding.token, PKM_RELAY_RENDEZVOUS: await realpath(filename),
+            PKM_RELAY_SCOPE: JSON.stringify(publication.scope) }, stderr: "inherit",
+        });
+        await persistentMcp.connect(persistentTransport);
+        const observed = await persistentMcp.callTool({ name: "check_version", arguments: {} });
+        initialMcpVersion = observed.structuredContent ?? JSON.parse(observed.content[0].text);
+        await writeFile(join(base, "relay-client-ready.json"), JSON.stringify({
+          relayPid: persistentTransport.pid, extensionHostPid: initialMcpVersion.originalConnection.attribution.extensionHostPid,
+        }));
+      }
       const failure = await file(join(base, "host-failure.json"));
       if (failure) throw Error(`Real installed host: ${JSON.stringify(failure)}`);
       if (browser.exitCode !== null && browser.exitCode !== 0) throw Error(`Installed browser: ${browserOutput.slice(-8000)}`);
@@ -485,6 +531,27 @@ exports.run=async()=>{
     assert(browserEvidence.namedWriteApproval);
     if (!bundledGateway) assert(browserEvidence.harnessCheck && browserEvidence.harnessEnd && browserEvidence.cancelled);
     const hostEvidence = await file(join(base, "host-evidence.json"));
+    if (core) {
+      const initial = await file(join(base, "relay-client-ready.json")), deadline = Date.now() + 30000;
+      let connection;
+      while (Date.now() < deadline) {
+        const result = await persistentMcp.callTool({ name: "mcp_connection_status", arguments: {} });
+        connection = result.structuredContent ?? JSON.parse(result.content[0].text);
+        if (connection.phase === "connected" && connection.reconnects >= 1) break;
+        await wait(100);
+      }
+      assert.equal(connection.phase, "connected"); assert(connection.reconnects >= 1);
+      assert.equal(persistentTransport.pid, initial.relayPid, "The MCP relay and client must survive real window Reload.");
+      const result = await persistentMcp.callTool({ name: "check_version", arguments: {} });
+      const successor = result.structuredContent ?? JSON.parse(result.content[0].text);
+      assert.equal(successor.originalConnection.attribution.extensionHostPid, hostEvidence.coreChat.reloadedExtensionHostPid);
+      assert.notEqual(successor.originalConnection.instanceId, initialMcpVersion.originalConnection.instanceId);
+      assert.equal(connection.uncertainCalls, 0); assert.equal(connection.automaticReplay, false);
+      reconnectEvidence = { sameClient: true, sameRelayPid: persistentTransport.pid, connection,
+        initialExtensionHostPid: initial.extensionHostPid, successorExtensionHostPid: successor.originalConnection.attribution.extensionHostPid };
+      await writeFile(join(base, "mcp-reconnect-evidence.json"), JSON.stringify(reconnectEvidence, null, 2));
+      await writeFile(join(base, "mcp-reconnect-diagnostics.jsonl"), await readFile(connection.diagnostics));
+    }
     if (chatGatewayProcess?.chatId)
       assert.equal(hostEvidence.nativeSession.nativeChat.id, chatGatewayProcess.chatId);
     const accepted = hostEvidence.nativeSession.nativeChat.messages.find(message => message.content?.includes("INSTALLED_GATEWAY_ACCEPTED"));
@@ -795,6 +862,8 @@ exports.registerApiChatShell = (...args) => {
         : candidateChat ? (await file(join(base,"native.json"))).original.runtime.runtime.runtimeBuild
         : bundledGateway ? upgradeEvidence.liveBuild : target.runtimeBuild,
       actualChatGatewayProcess: chatGatewayProcess,
+      chatPlugin: hostEvidence.chatPlugin,
+      mcpReconnect: reconnectEvidence,
       storageMigrated: false, liveProfileTouched: false, fixtureGitCommits: 0,
       providerAbortedByStop: cancelled, browser: browserEvidence };
     await writeFile(join(base, "accepted.json"), JSON.stringify(report, null, 2));
@@ -806,6 +875,7 @@ exports.registerApiChatShell = (...args) => {
       stage: await file(join(base, "progress.json")), providerErrors: errors }, null, 2));
     throw error;
   } finally {
+    if (persistentMcp) await persistentMcp.close();
     await stop(browser); await stop(peer); await Promise.all(coldPeers.map(stop)); await stop(app); await stop(display);
     await writeFile(join(base, "editor.log"), logs.join(""));
     if (inference) { inference.closeAllConnections(); await new Promise(done => inference.close(done)); }

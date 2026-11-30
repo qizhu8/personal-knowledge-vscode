@@ -1,0 +1,63 @@
+name: PKM Test System
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkm-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Isolated ${{ matrix.profile }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [ci, browser]
+    env:
+      PKM_TEST_REPORTS: ${{ runner.temp }}/pkm-test-reports
+      PKM_BROWSER_CONCURRENCY: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: '3.11'
+      - run: npm ci
+      - name: Restore locked Next source fixture dependencies
+        if: matrix.profile == 'ci'
+        run: npm ci --prefix next-server --ignore-scripts --no-audit --no-fund
+      - run: python -m pip install -r tests/requirements.txt
+      - name: Install declared browser runtimes
+        if: matrix.profile == 'browser'
+        run: |
+          python -m playwright install --with-deps chromium
+          npx playwright install --with-deps chromium
+      - name: Validate inventory and isolation prerequisites
+        env:
+          PKM_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          npm run test:check
+          npm run test:framework
+      - name: Run complete selected regression layer
+        env:
+          PKM_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: npm test -- --profile ${{ matrix.profile }} --jobs 2
+      - name: Upload only the bounded failure summary
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkm-${{ matrix.profile }}-failure
+          path: ${{ runner.temp }}/pkm-test-reports/last-failure.json
+          if-no-files-found: warn
+          retention-days: 7
