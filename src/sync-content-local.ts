@@ -4,8 +4,8 @@ import * as path from "node:path";
 import { githubSyncIgnoredPath, githubSyncSafeRelativePath } from "./sync-storage-boundary.js";
 import { validateSyncContentState } from "./sync-content.js";
 import { syncNoteFileHasUnlimitedText, syncPlanLimits, type SyncManifest } from "./sync-plan-contracts.js";
-import { legacyMarkdownAssets } from "./legacy-sync-markdown-assets.js";
-import { legacySyncScriptIdentity } from "./legacy-sync-script-identity.js";
+import * as assets from "./domain/markdown-assets.js";
+import { readSyncScriptIdentity, syncScriptSidecarPath } from "./sync-script-identity.js";
 
 type Type = SyncManifest["files"][number]["type"];
 export type SyncContentSelection = Record<"public" | "private", Partial<Record<Type, { items: string[]; folders: string[] }>>>;
@@ -98,7 +98,7 @@ export function validateSelectedSyncManifest(manifest: SyncManifest, selection: 
 /** Materializes inert original root-owned source bytes only; no execution, SDK state or private profile search. */
 export function snapshotSelectedSyncContent(root: string, remote: SyncManifest, selection: SyncContentSelection,
   privateFolders: Partial<Record<Type, string[]>>, nativeTombstones: SyncManifest["deletions"] = []): SyncManifest {
-  const files: SyncManifest["files"] = [], types = syncSelectedTypes(selection), assets = legacyMarkdownAssets();
+  const files: SyncManifest["files"] = [], types = syncSelectedTypes(selection);
   const add = (relative: string, type: Type, itemId: string, category: string, member: string, privacy: "public" | "private") => {
     const bytes = read(root, relative);
     files.push({ path: relative, type, itemId, member, category, privacy,
@@ -116,9 +116,9 @@ export function snapshotSelectedSyncContent(root: string, remote: SyncManifest, 
         let itemId = source.replace(/\.[^.]+$/, "");
         let sidecar: string | undefined;
         if (type === "scripts") {
-          const candidate = legacySyncScriptIdentity().syncScriptSidecarPath(relative);
+          const candidate = syncScriptSidecarPath(relative);
           if (all.includes(candidate)) {
-            const value = legacySyncScriptIdentity().readSyncScriptIdentity(read(root, candidate));
+            const value = readSyncScriptIdentity(read(root, candidate));
             itemId = value.knowledgeId; sidecar = candidate;
           }
         }

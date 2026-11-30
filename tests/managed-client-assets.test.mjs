@@ -97,11 +97,14 @@ test("v5 payload is reproducible and retained runtime dependencies work after re
     const load = name => import(pathToFileURL(join(runtime, "dist", name)).href);
     const { pureComponentAvailable } = await load("action-pure-components.js");
     assert.equal(pureComponentAvailable(), true, "Pinned CommonJS component engine must remain usable.");
-    const { legacyMarkdownAssets } = await load("legacy-sync-markdown-assets.js");
-    const assets = legacyMarkdownAssets();
+    const assets = await load("domain/markdown-assets.js");
     assert.equal(assets.rewriteMarkdownAssetReferences("![image](old.assets/a.png)",
       reference => reference.replace("old.assets", "new.assets")), "![image](new.assets/a.png)");
     assert.equal(assets.isMarkdownAssetDirectory("old.assets"), true);
+    const { readSyncScriptIdentity } = await load("sync-script-identity.js");
+    const scriptIdentity = { schema: "pkm.script/v1", knowledgeId: "script_" + "a".repeat(24),
+      aliases: ["pkm://scripts/tools/example.py"] };
+    assert.deepEqual(readSyncScriptIdentity(Buffer.from(JSON.stringify(scriptIdentity))), scriptIdentity);
     const require = createRequire(pathToFileURL(join(runtime, "dist/cli.js")));
     const lock = require("../legacy/dist/runtime/cross-process-lock.js");
     assert.equal(await lock.withCrossProcessLock(${JSON.stringify(join(scratch, "target.lock"))},

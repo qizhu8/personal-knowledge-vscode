@@ -12,7 +12,8 @@ import {
 import { SyncTransportStore, type SyncTransportJournal } from "./sync-transport-store.js";
 import type { LegacyGitLease } from "./legacy-github-git-lease.js";
 import type { SyncNativeGitProvider } from "./sync-native-git-provider.js";
-import { legacyMarkdownAssets, skillAssetPaths } from "./legacy-sync-markdown-assets.js";
+import { isMarkdownAssetDirectory } from "./domain/markdown-assets.js";
+import { skillAssetPaths } from "./sync-markdown-assets.js";
 
 type Member = SyncManifest["files"][number] | SyncManifest["deletions"][number];
 type TreeEntry = { path: string; mode: "100644" | "100755"; type: "blob"; sha: string; size?: number };
@@ -278,7 +279,6 @@ export class GitHubSyncTransport {
     if (skills.length > 10_000) throw new SyncTransportError("DENIED");
     const files: SyncManifest["files"] = [], names = new Set<string>(), identities = new Set<string>();
     const contents = new Map<string, Buffer>(), owned = new Set<string>();
-    const retained = legacyMarkdownAssets();
     let bytesTotal = 0;
     for (const entry of skills) {
       const relative = `skills/${entry.path.slice("Skills/".length)}`;
@@ -288,7 +288,7 @@ export class GitHubSyncTransport {
       contents.set(relative, bytes);
     }
     for (const [relative, bytes] of contents) {
-      if (!/\.md$/.test(relative) || relative.split("/").slice(1, -1).some(retained.isMarkdownAssetDirectory)) continue;
+      if (!/\.md$/.test(relative) || relative.split("/").slice(1, -1).some(isMarkdownAssetDirectory)) continue;
       if (!/^skills\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.md$/.test(relative)
         || !Buffer.from(bytes.toString("utf8")).equals(bytes)) throw new SyncTransportError("DENIED");
       const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(bytes.toString("utf8"));

@@ -15,7 +15,8 @@ import { projectSelectedSyncInput } from "./sync-skills-only.js";
 import { snapshotSelectedSyncContent, syncMemberSelected, syncSelectedTypes, validateSelectedSyncManifest,
   readSyncContentFile, type SyncContentSelection } from "./sync-content-local.js";
 import { validatePrivacyPolicy } from "./legacy-root-pkm-state.js";
-import { legacyMarkdownAssets, skillAssetPaths } from "./legacy-sync-markdown-assets.js";
+import * as assets from "./domain/markdown-assets.js";
+import { skillAssetPaths } from "./sync-markdown-assets.js";
 import { assertNativeTrashRow, readNativeTrashOrigins, readOriginalTrashDeletionHistory } from "./migration-runtime.js";
 import { inspectTrashLifecycleEntry, previewTrashLifecycle, previewTrashRestoreRevision } from "./trash-lifecycle.js";
 import { trashLifecycleDefinitions } from "./trash-lifecycle-contracts.js";
@@ -419,7 +420,6 @@ function legacyRecoveryReceipt(storage: Storage, key: {
 function localManifest(root: string, remote: SyncManifest, folders: Set<string>, allowPrivate: boolean,
   nativeTrash?: { storage: Storage; workspaceId: string }, base?: SyncManifest): SyncManifest {
   const files: SyncManifest["files"] = [];
-  const assets = legacyMarkdownAssets();
   const deletions: SyncManifest["deletions"] = [];
   if (nativeTrash) {
     const database = nativeTrash.storage.connectNative();

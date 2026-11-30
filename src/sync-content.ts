@@ -8,7 +8,7 @@ import { validatePersona, portablePersonaPath } from "./domain/sync-transport-or
 import { actionDefinitionDiagnostics, actionBuiltinId, actionComponents, actionIdValid, loadModuleSet, originalDigest,
   safeModuleMember, validResourceReference } from "./domain/action-compiler-validation.js";
 import { ACTION_COMPILER_LIMITS } from "./action-compiler-contracts.js";
-import { legacySyncScriptIdentity } from "./legacy-sync-script-identity.js";
+import { readSyncScriptIdentity, syncScriptSidecarPath } from "./sync-script-identity.js";
 import { projectRecipeSchema } from "./project-recipes-contracts.js";
 import { normalizeRecipeCategory, validateRecipeRecord } from "./domain/project-recipes-storage-rules.js";
 
@@ -95,10 +95,9 @@ function validateScript(files: File[]): void {
   const sidecar = files.find(file => file.member === "identity-sidecar");
   if (stableId && !sidecar) fail("Stable Script identity requires its paired sidecar.");
   if (sidecar) {
-    const identity = legacySyncScriptIdentity();
-    const expected = identity.syncScriptSidecarPath(body.path);
+    const expected = syncScriptSidecarPath(body.path);
     if (sidecar.contentBase64 === undefined) fail("Script identity has no staged bytes.");
-    const value = identity.readSyncScriptIdentity(Buffer.from(sidecar.contentBase64, "base64"));
+    const value = readSyncScriptIdentity(Buffer.from(sidecar.contentBase64, "base64"));
     if (sidecar.path !== expected || value.knowledgeId !== body.itemId || !stableId)
       fail("Script sidecar identity or ownership differs.");
   }

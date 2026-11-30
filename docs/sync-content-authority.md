@@ -7,6 +7,12 @@ Actions, start Recipes, or restore Agent sessions.
 The original twelve-type manifest is a planning wire format, not a blanket
 filesystem or execution authorization.
 
+Script sidecar identity parsing and Markdown attachment discovery use native
+Backend modules, including for Git publication and Skills mounts. They do not
+load the Extension's compiled Sync or knowledge modules. Existing
+`pkm.script/v1` identities, validated path aliases, attachment ownership and
+reference rewriting keep their existing formats and rules.
+
 | Type | Local content application |
 | --- | --- |
 | Notes, Papers, Skills | Existing Markdown/attachment behavior and ownership fences |
