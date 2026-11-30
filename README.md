@@ -10,6 +10,14 @@ The consolidated checkout is `packages/personal-knowledge-vscode/`: Backend/MCP
 is built from its root and the current Extension is built from `legacy/`.
 Do not restore a second development copy under `next-server/`.
 
+The development branch is `pkm-v5`. The pre-rearchitecture implementation is
+preserved on `archive/pkm-before-rearchitecture-20261130`, not as another
+maintained checkout. `legacy/` is temporary migration debt, not a permanent
+second architecture. Native-only completion requires replacing its runtime,
+build and packaging dependencies while preserving Chat, MCP and existing-data
+safety; renaming the directory or deleting it before those checks pass is not
+completion. Historical VSIX copies do not belong in the source checkout.
+
 The production Extension identity remains `uone.personal-knowledge` and MCP
 identity is `pkm`; retained compatibility sources are not a second published
 product. Isolated qualification fixtures may use nonproduction identities.
