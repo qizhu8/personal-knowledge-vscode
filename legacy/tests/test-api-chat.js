@@ -70,6 +70,9 @@ if (process.argv.includes("--copilot-sdk-only")) {
 } else if (process.argv.includes("--host-writer-only")) {
   testController().then(() => console.log("Chat host-writer admission test passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--model-source-only")) {
+  testController().then(() => console.log("Connected native and SDK Chat source-isolation tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--preview") || process.argv.includes("--browser-check")) startPreview();
 else (async () => {
   const publicSummaries = [];
@@ -1517,20 +1520,20 @@ async function testController() {
     sessionApproval = "Ask Session";
     assert.strictEqual(provider.chat.modelProfileId, "next"); assert.deepStrictEqual(provider.chat.builtinTools, ["read_file"]);
     assert(!requests[0].request.messages.some(item => item.content.includes("memory snapshot")));
-    const prepareUsageRound = () => {
+    const prepareUsageRound = async () => {
       const request = requests[0].request;
-      request.beforeRound(request.messages, request.maxOutputTokens);
+      await request.beforeRound(request.messages, request.maxOutputTokens);
       const transport = client.chatTransportReceipt("http", request.messages, []);
       request.onTransportPrepared(transport); request.onTransportSent(transport);
     };
     assert.throws(() => requests[0].request.onUsage({ inputTokens: 1, outputTokens: 1 }), /matching sent budget/);
-    prepareUsageRound();
+    await prepareUsageRound();
     assert.strictEqual(requests[0].request.thinkingBudget, undefined, "Main Chat preserves Provider-default thinking");
     requests[0].request.onUsage({ inputTokens: 100, outputTokens: 10, copilotNanoAiu:1_000_000_001 });
     requests[0].request.onUsage({ inputTokens: 100, outputTokens: 10, copilotNanoAiu:1_000_000_001 });
     assert.strictEqual(provider.chat.messages[1].usage.inputTokens, 100, "Repeated cumulative frames from one inference are not double charged");
     assert.strictEqual(require("../dist/chat/api-chat-store").apiChatCreditUsage(provider.chat.messages[1]).credits, "1.000000001");
-    prepareUsageRound();
+    await prepareUsageRound();
     requests[0].request.onUsage({ inputTokens: 20, outputTokens: 5 });
     assert.strictEqual(require("../dist/chat/api-chat-store").apiChatCreditUsage(provider.chat.messages[1]).status, "partial");
     assert.strictEqual(provider.chat.messages[1].usage.inputTokens, 120); assert.strictEqual(provider.chat.messages[1].usage.outputTokens, 15);
@@ -1945,20 +1948,20 @@ async function testController() {
     assert.strictEqual(provider.store.load(first, false).queuedInputs[0].id, steerId, "steer must be saved before acknowledgement");
     assert.deepStrictEqual(provider.chat.queuedInputs[0].executionContext, provider.chat.progress.executionContext);
     const queuedBeforePlanFailure = JSON.stringify(provider.chat.queuedInputs);
-    assert.throws(() => liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.contextWindow), /required input/);
+    await assert.rejects(liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.contextWindow), /required input/);
     assert.strictEqual(JSON.stringify(provider.chat.queuedInputs), queuedBeforePlanFailure, "failed context planning never consumes steering");
     const originalSteeringPersist = provider.persist;
     provider.persist = () => { throw new Error("Fixture steering persistence failure"); };
     try {
-      assert.throws(() => liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens), /steering persistence failure/);
+      await assert.rejects(liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens), /steering persistence failure/);
       assert.strictEqual(JSON.stringify(provider.chat.queuedInputs), queuedBeforePlanFailure);
       assert.strictEqual(provider.chat.messages.filter(message => message.submissionId === steerId).length, 0);
     } finally { provider.persist = originalSteeringPersist; }
-    liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens);
+    await liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens);
     assert(liveReceiptRequest.request.messages.some(message => message.content === "Use the revised boundary"));
     assert.strictEqual(provider.chat.messages.filter(message => message.submissionId === steerId).length, 1);
     assert.strictEqual(provider.chat.queuedInputs.length, 0);
-    liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens);
+    await liveReceiptRequest.request.beforeRound(liveReceiptRequest.request.messages, liveReceiptRequest.request.maxOutputTokens);
     assert.strictEqual(liveReceiptRequest.request.messages.filter(message => message.content === "Use the revised boundary").length, 1,
       "accepted steering remains mandatory and is not duplicated on later rounds");
     const queuedRequestCount = requests.length;
@@ -2055,7 +2058,7 @@ async function testController() {
       lateRequest.onUsageMetadata(true);
       lateRequest.onOutputBudgetWarning("late warning");
       lateRequest.onInferenceTiming({});
-      assert.throws(() => lateRequest.beforeRound([], 1), /cancelled/);
+      await assert.rejects(lateRequest.beforeRound([], 1), /cancelled/);
       assert.throws(() => lateRequest.onTransportPrepared({}), /cancelled/);
       await assert.rejects(lateRequest.tools[0].execute({}, lateRequest.signal), /cancelled/);
       assert.strictEqual(JSON.stringify(provider.chat.messages.at(-1)), stoppedSnapshot, "late callbacks must not overwrite a cancelled response");
@@ -2259,6 +2262,19 @@ async function testController() {
     assert.strictEqual(provider.store.load(first).messages.at(-1).images[0].label, "output.png");
     provider.chat.images = [];
     assert.strictEqual(provider.store.load(provider.chat.id).modelProvider, "vscode");
+    if (process.argv.includes("--model-source-only")) {
+      await provider.handle({ type:"model", value:"vscode:copilot-sdk:sdk-0" });
+      const sdkStarted = new Promise(resolve => { nativeStarted = resolve; });
+      const sdkRun = provider.handle({ type:"send", text:"Use the connected SDK model without native discovery" });
+      await sdkStarted;
+      assert.equal(modelDiscoveries, 0, "a connected SDK send must not discover the native model catalog");
+      assert.equal(nativeRequests.at(-1).model.vendor, "copilot-sdk");
+      nativeRequests.at(-1).onText("SDK source isolated");
+      nativeRequests.at(-1).resolve();
+      await sdkRun;
+      assert.equal(provider.chat.messages.at(-1).status, "complete");
+      return;
+    }
     nativeClient.discoverVscodeModels = async () => models;
     const nextNativeStarted = new Promise(resolve => { nativeStarted = resolve; }); const nextNative = provider.handle({ type: "send", text: "next native question" }); await nextNativeStarted;
     assert.strictEqual(nativeRequests[1].model.id, "next-native");
@@ -2331,7 +2347,7 @@ async function testController() {
       steps:[{ id:"fix", title:"Fix and verify endpoint", dependsOn:[], verification:"Focused test must assert HTTP 200 and exact response body" }], changeReason:"Initial researched plan" };
     const originalPlanContext = planningChat.context;
     planningChat.context = [...originalPlanContext, { id:"late-context", label:"Changed requirements", content:"Change another endpoint" }];
-    assert.throws(() => planRequest.request.beforeRound(planRequest.request.messages, 1024), /Requirements changed/);
+    await assert.rejects(planRequest.request.beforeRound(planRequest.request.messages, 1024), /Requirements changed/);
     await assert.rejects(planRequest.request.tools.find(tool => tool.name === "submit_plan").execute(planBody, planRequest.request.signal), /Requirements changed/);
     planningChat.context = originalPlanContext;
     await planRequest.request.tools.find(tool => tool.name === "submit_plan").execute(planBody, planRequest.request.signal);
@@ -2585,7 +2601,7 @@ async function testController() {
       await activeRequest.prepareContext(activeRequest.messages, activeRequest.maxOutputTokens, {
         countMessage:async () => 64, countTools:async () => 128,
       });
-      activeRequest.beforeRound(activeRequest.messages, activeRequest.maxOutputTokens);
+      await activeRequest.beforeRound(activeRequest.messages, activeRequest.maxOutputTokens);
       assert(activeRequest.messages.some(message => message.tool_call_id === "measured-controller"), "Host wiring must preserve provider-measured active results");
       const measuredBudget = provider.chat.messages.at(-1).budgetReceipts.at(-1);
       assert(measuredBudget.consumed.estimatedInputTokens > measuredBudget.effective.inputBudget);

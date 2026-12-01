@@ -3965,7 +3965,9 @@ export class ApiChatView implements vscode.WebviewViewProvider, vscode.Disposabl
       if (settings.provider === "vscode") {
         if (settings.needsModelConnection) throw new Error("Choose a VS Code model using Model connection or the model picker.");
         if (!preparedNativeModels && !this.vscodeModels.length) stage("Checking VS Code model access", false, { category:"info", operation:"model-access" });
-        const available = preparedNativeModels || await this.availableVscodeModels(controller.signal);
+        const modelSource = settings.selectedProfile.id.startsWith("vscode:copilot-sdk:") ? "copilot-sdk"
+          : settings.selectedProfile.id.startsWith("vscode:copilot:") ? "copilot" : undefined;
+        const available = preparedNativeModels || await this.availableVscodeModels(controller.signal, false, modelSource);
         nativeModel = available.find(model => vscodeModelProfile(model).id === settings.selectedProfile.id);
         if (!nativeModel) throw new Error("The selected VS Code model is no longer available. Refresh the model picker; no fallback model was used.");
         const selected = nativeModel;

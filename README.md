@@ -99,6 +99,8 @@ The selection bar keeps its own layout space above the group list.
 Model discovery tolerates one catalog invalidation by repeating only the read
 within the original 30-second deadline. Repeated changes fail explicitly; no
 inference, tool call, or selected-model fallback is replayed.
+Connected sends use the selected provider's catalog cache; a native send does
+not wait for SDK discovery, and an SDK send does not wait for native discovery.
 
 Optional applications are Automation, Projects/Agent Session management,
 Collaboration/Threads/Portal, Sharing/Subscriptions, GitHub Sync, Skill Router,
