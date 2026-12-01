@@ -783,6 +783,10 @@ npm run build
 
 The final normal build recompiles and checks the regenerated profile. A stale
 profile is a build failure, not permission to refresh it silently in packaging.
+The native pure Action migration (`pkm.native-pure-components/v1`) changes a
+source-bound dependency, so it also requires this explicit profile refresh.
+Focused Action tests alone do not satisfy the build/profile acceptance gate;
+run `npm run build`, `npm run typecheck` and the focused Action tests afterward.
 
 ### Core-first deployment verification
 

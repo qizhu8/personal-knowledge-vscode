@@ -17,6 +17,84 @@ const [{ actionRuntimeDefinitions, ActionRuntime }, { createActionProcessBridge 
   load("domain/action-compiler-validation.js"), load("domain/action-runtime-original.js"),
 ]);
 
+test("native pure components replace the runtime loader with closed, pinned semantics", async () => {
+  const { pureComponentAdapter, nativePureEngineIdentity, pureComponentAvailable } = await load("action-pure-components.js");
+  const { builtinActionDefinitions, runnablePureBuiltinSourceHash } = await load("domain/action-compiler-validation.js");
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const { default: fs } = await import("node:fs");
+  // Historical code is an offline test oracle only, never a production dependency.
+  const oracle = createRequire(import.meta.url)(resolve("legacy/resources/action_components.js"));
+  const cases = [
+    ["core.constant", { value: { nested: [true, null, "literal"] } }],
+    ...["2 + 3 x 4", "-2**2", "2**-2", "2**3**2", "-7 // 3", "-7 % 3", "7 % -3",
+      "sqrt 9 + sin(pi/2)", "log(8,2)", "min(3,2,1)", "hypot(3,4)", "round(2.5)",
+      "round(1.25,1)", "copysign(2,-0.0)", "{0} + {1}", "ceil(1.2) + floor(2.8)"]
+      .map(expression => ["core.math-expression", { expression, input_0: 1.5, input_1: 2 }]),
+    ...[["42", "integer"], ["1.25e2", "number"], [" true ", "boolean", true],
+      ['{"x":[1,null]}', "object"], ["[1,2]", "array"], ["null", "null"],
+      [true, "string"], [0.00001, "string"], [" unchanged ", "string", true]]
+      .map(([value, target_type, trim = false]) => ["core.cast", { value, target_type, trim }]),
+    ["core.lookup", { dictionary: JSON.parse('{"__proto__":"own","x":null}'), key: "__proto__" }],
+    ["core.lookup", { dictionary: { x: null }, key: "x", default: "fallback" }],
+    ["core.lookup", { dictionary: {}, key: "toString", default: "fallback" }],
+  ];
+  const expected = cases.map(([component, inputs]) => oracle.run({ component, inputs,
+    context: { float_inputs: Object.keys(inputs).filter(key => typeof inputs[key] === "number" && !Number.isInteger(inputs[key])) } }).output);
+  const binding = component => ({ implementation: { kind: "pipeline" },
+    step: { component, implementation: "javascript" } });
+  const context = { signal: new AbortController().signal };
+  const saved = new Map(); let io = 0;
+  for (const key of ["readFileSync", "statSync", "realpathSync", "openSync", "writeFileSync"]) {
+    saved.set(key, fs[key]); fs[key] = () => { io++; throw new Error("Unexpected pure IO"); };
+  }
+  syncBuiltinESMExports();
+  try {
+    assert.equal(pureComponentAvailable(), true);
+    for (const [index, [component, inputs]] of cases.entries()) {
+      const adapter = pureComponentAdapter(`component:${component}`, "output-pin");
+      assert.ok(adapter.id.startsWith(`${nativePureEngineIdentity}/`));
+      assert.equal(adapter.authorizeDefinition(binding(component)), true);
+      assert.equal(adapter.authorizeDefinition({ ...binding(component), step: { component, implementation: "python" } }), false);
+      assert.deepEqual(await adapter.execute({ inputs }, context), { status: "succeeded", outputs: expected[index] }, JSON.stringify(inputs));
+    }
+    const failures = [
+      ["core.math-expression", { expression: "globalThis.process.exit()" }],
+      ["core.math-expression", { expression: "1/0" }],
+      ["core.math-expression", { expression: "2**101" }],
+      ["core.math-expression", { expression: "round(1+2)" }],
+      ["core.math-expression", { expression: "sqrt(-1)" }],
+      ["core.cast", { value: "1e-999", target_type: "number" }],
+      ["core.cast", { value: "01", target_type: "integer" }],
+      ["core.cast", { value: "9007199254740992", target_type: "integer" }],
+      ["core.cast", { value: "1", target_type: "number", trim: null }],
+      ["core.cast", { value: 1, target_type: "string" }],
+      ["core.lookup", { dictionary: {}, key: "constructor" }],
+      ["core.lookup", { dictionary: { x: 9007199254740992 }, key: "x" }],
+    ];
+    for (const [component, inputs] of failures)
+      assert.equal((await pureComponentAdapter(`component:${component}`, "pin").execute({ inputs }, context)).status, "failed", JSON.stringify(inputs));
+    assert.deepEqual(await pureComponentAdapter("component:core.constant", "pin").execute({ inputs: { value: 1 } },
+      { signal: AbortSignal.abort() }), { status: "unknown" });
+    assert.equal(pureComponentAdapter("component:core.file-path", "pin"), undefined);
+    const builtin = pureComponentAdapter("action:core.cast.string-to-float", "pin");
+    const definition = builtinActionDefinitions().get("core.cast.string-to-float");
+    const auth = { actionId: "core.cast.string-to-float", implementation: { kind: "builtin" }, definition };
+    assert.equal(builtin.authorizeDefinition(auth), true);
+    assert.equal(builtin.authorizeData({ ...auth, definition: { ...definition, description: "changed" } }), false);
+    assert.equal(builtin.authorizeDefinition({ ...auth, actionId: "core.cast.string-to-integer" }), false);
+    assert.match(runnablePureBuiltinSourceHash(auth.actionId), /^[a-f0-9]{64}$/);
+    assert.equal(builtin.authorizationDigest.length, 64);
+    assert.deepEqual(await builtin.execute({ inputs: { value: " 1.25 ", trim: true } }, context),
+      { status: "succeeded", outputs: { value: 1.25 } });
+    assert.equal((await builtin.execute({ inputs: { value: "-0" } }, context)).reason, "ACTION_COMPONENT_UNSUPPORTED");
+    assert.equal((await builtin.execute({ inputs: { value: "\u00851\u0085", trim: true } }, context)).reason, "ACTION_COMPONENT_UNSUPPORTED");
+    assert.equal(io, 0);
+  } finally {
+    for (const [key, value] of saved) fs[key] = value;
+    syncBuiltinESMExports();
+  }
+});
+
 const hash = text => createHash("sha256").update(text).digest("hex");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const nextServerRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
