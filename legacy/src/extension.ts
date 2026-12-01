@@ -1507,28 +1507,41 @@ function retrievalHostOwner(): { hostId: string; pid: number; startTimeTicks: st
 }
 
 let legacyRetrievalNoticeShown = false;
-function notifySharedLegacyRetrieval(): void {
+function notifySharedLegacyRetrieval(verifiedReadOnly = false): void {
   if (legacyRetrievalNoticeShown) return;
   legacyRetrievalNoticeShown = true;
-  void vscode.window.showWarningMessage("An existing PKM retrieval worker may be shared and was left running. A verified 4.0.22 index is read-only and may be stale. Review existing clients before switching; a separate profile alone does not isolate a shared Knowledge Root.");
+  const detail = verifiedReadOnly
+    ? "The verified 4.0.22 worker is used read-only; index freshness has not been verified."
+    : "This worker is incompatible; its index was not verified or adopted.";
+  void vscode.window.showWarningMessage(`An existing PKM retrieval worker may be shared and was left running. ${detail} Review existing clients before switching; a separate profile alone does not isolate a shared Knowledge Root.`);
 }
 
-function admitRetrievalRoot<T>(root: string, work: () => Promise<T>): Promise<T> {
-  if (process.platform !== "linux") return work();
+function assertRetrievalRoot(root: string): string {
   const configured = getStorePath();
   if (!configured) throw new Error("No Knowledge Root is configured for retrieval.");
   const currentRoot = path.resolve(configured);
-  if (currentRoot !== root && (hasManagedRetrievalSession(root) || hasManagedRetrievalSession(currentRoot)))
-    throw new Error("Retrieval worker belongs to a different managed Knowledge Root. Reload the extension before retrieval.");
+  if (currentRoot !== path.resolve(root))
+    throw new Error("Retrieval worker belongs to a different Knowledge Root. Reload the extension before retrieval.");
+  return currentRoot;
+}
+
+function admitRetrievalRoot<T>(root: string, work: () => Promise<T>): Promise<T> {
+  const currentRoot = assertRetrievalRoot(root);
   const checkRoot = () => {
     if (!getStorePath() || path.resolve(getStorePath()) !== currentRoot)
       throw new Error("Knowledge Root changed before retrieval started.");
   };
   checkRoot();
+  if (process.platform !== "linux") return work();
   return withManagedRetrievalOperation(currentRoot, () => {
     checkRoot();
     return work();
   });
+}
+
+function currentRetrievalCorpusRevision(root: string): string {
+  assertRetrievalRoot(root);
+  return currentRetrievalSnapshot().corpus_revision;
 }
 
 async function refreshRetrievalIndex(context: vscode.ExtensionContext, automatic = false, generation = scopedSyncRefreshGeneration): Promise<void> {
@@ -1555,6 +1568,7 @@ async function refreshRetrievalIndex(context: vscode.ExtensionContext, automatic
     retrievalHostOwner(),
     notifySharedLegacyRetrieval,
     work => admitRetrievalRoot(root, work),
+    () => currentRetrievalCorpusRevision(root),
   );
   const startedAt = Date.now();
   const snapshot = currentRetrievalSnapshot();
@@ -1579,6 +1593,7 @@ async function refreshRetrievalSkillsIndex(context: vscode.ExtensionContext): Pr
     retrievalHostOwner(),
     notifySharedLegacyRetrieval,
     work => admitRetrievalRoot(root, work),
+    () => currentRetrievalCorpusRevision(root),
   );
   const result = await retrievalWorker.syncSkills(currentSkillsRetrievalSnapshot());
   log.info(`retrieval Skills-only updated revision=${result.revision} upserts=${result.upserts} deletes=${result.deletes}`);

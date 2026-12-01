@@ -347,13 +347,6 @@
     const selectionBar = document.createElement("div"); selectionBar.className = "chat-list-selection"; selectionBar.hidden = true;
     const selectionCount = document.createElement("span");
     const selectedTargets = trash => [...selected].filter(id => !!latestLibrary?.chats.find(chat => chat.id === id)?.trashedAt === trash);
-    const trashSelected = document.createElement("button"); trashSelected.type = "button"; trashSelected.textContent = t("Move selected to Trash");
-    trashSelected.onclick = () => post("trashChats", { ids: selectedTargets(false) });
-    const deleteSelected = document.createElement("button"); deleteSelected.type = "button"; deleteSelected.textContent = t("Delete selected permanently");
-    deleteSelected.onclick = () => post("deleteChats", { ids: selectedTargets(true) });
-    const clearSelected = document.createElement("button"); clearSelected.type = "button"; clearSelected.textContent = t("Clear selection");
-    clearSelected.onclick = () => { selected.clear(); controller.render(latestLibrary); };
-    selectionBar.append(selectionCount, trashSelected, deleteSelected, clearSelected); root.before(selectionBar);
     let pickerGroups = [];
     let latestLibrary;
     let lastTraceSize;
@@ -370,6 +363,10 @@
       const glyph = document.createElement("span"); glyph.className = `codicon codicon-${icon}`; glyph.setAttribute("aria-hidden", "true");
       node.append(glyph); node.onclick = event => { event.stopPropagation(); action(event); }; return node;
     };
+    const trashSelected = button("trash", "Move selected to Trash", () => post("trashChats", { ids: selectedTargets(false) }));
+    const deleteSelected = button("flame", "Delete selected permanently", () => post("deleteChats", { ids: selectedTargets(true) }));
+    const clearSelected = button("clear-all", "Clear selection", () => { selected.clear(); controller.render(latestLibrary); });
+    selectionBar.append(selectionCount, trashSelected, deleteSelected, clearSelected); root.before(selectionBar);
     const openMenu = (event, actions) => {
       event.preventDefault(); event.stopPropagation(); closeMenu();
       menuOrigin = document.activeElement;

@@ -8,6 +8,65 @@ const { themes, applyTheme } = require("./ui-theme-fixtures");
 const webview = path.join(process.env.PKM_ACTIVITY_EXTENSION_ROOT || path.join(__dirname, ".."), "dist", "webview");
 const chatWebview = process.env.PKM_ACTIVITY_WEBVIEW_ROOT || webview;
 
+test("Chat selection actions use compact accessible icon buttons without overlapping groups", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.library.chats.push({ id:"trashed-fixture", title:"Trashed fixture", groupId:"ungroup", status:"idle", trashedAt:1 });
+    __state.chats = structuredClone(__state.library.chats);
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await page.locator("#chat-actions-toggle").hover();
+  await page.locator("#back").click();
+  await page.locator('.chat-list-row input[type="checkbox"]').first().check();
+  const bar = page.locator(".chat-list-selection");
+  const trash = bar.getByRole("button", { name:"Move selected to Trash", exact:true });
+  const remove = bar.getByRole("button", { name:"Delete selected permanently", exact:true });
+  const clear = bar.getByRole("button", { name:"Clear selection", exact:true });
+  for (const width of [180, 240, 320, 829]) {
+    await page.setViewportSize({ width, height:768 });
+    for (const direction of ["ltr", "rtl"]) {
+      await page.evaluate(dir => { document.documentElement.dir = dir; }, direction);
+      const layout = await bar.evaluate(node => {
+        const bounds = node.getBoundingClientRect();
+        const buttons = [...node.querySelectorAll("button")].map(button => {
+          const box = button.getBoundingClientRect();
+          return { width:box.width, height:box.height, top:box.top, bottom:box.bottom, left:box.left, right:box.right,
+            text:button.textContent, title:button.title, label:button.getAttribute("aria-label"),
+            hiddenIcon:button.querySelector(".codicon")?.getAttribute("aria-hidden") };
+        });
+        return { buttons, bottom:bounds.bottom, listTop:document.getElementById("chat-list").getBoundingClientRect().top,
+          fits:node.scrollWidth <= node.clientWidth };
+      });
+      assert(layout.fits, `${width}px ${direction}: selection toolbar fits`);
+      assert(layout.bottom <= layout.listTop + 1, "selection toolbar must not overlap the group list");
+      for (const [index, button] of layout.buttons.entries()) {
+        assert.equal(button.width, 28); assert.equal(button.height, 28);
+        assert.equal(button.text, "", "action descriptions belong in hover hints, not the toolbar");
+        assert.equal(button.title, button.label);
+        assert.equal(button.hiddenIcon, "true");
+        for (const other of layout.buttons.slice(index + 1))
+          assert(button.right <= other.left || other.right <= button.left || button.bottom <= other.top || other.bottom <= button.top);
+      }
+    }
+  }
+  assert.equal(await remove.isDisabled(), true);
+  await trash.hover();
+  assert.equal(await trash.getAttribute("title"), "Move selected to Trash");
+  await trash.click();
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => post.type === "trashChats").map(post => post.ids)), [[chatId]]);
+  await clear.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await bar.isVisible(), false);
+  const trashed = page.locator(".chat-list-trash");
+  if (!await trashed.evaluate(node => node.open)) await trashed.locator("summary").click();
+  await trashed.locator('input[type="checkbox"]').check();
+  assert.equal(await trash.isDisabled(), true);
+  assert.equal(await remove.isEnabled(), true);
+  await remove.click();
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => post.type === "deleteChats").map(post => post.ids)), [["trashed-fixture"]]);
+  assert.deepEqual(errors, []);
+});
+
 for (const width of [1280, 320]) test(`Task overview observes execution changes, preserves focus and opens owning Chat without execution actions (${width}px)`, async t => {
   const { page, errors } = await open(t, width);
   const ids = await page.evaluate(() => {

@@ -36,7 +36,7 @@ function fixture(t) {
     window: {
       registerWebviewViewProvider: (_id, provider) => { state.shell = provider; return { dispose() {} }; },
       showInputBox: async () => "Renamed fixture",
-      showErrorMessage: async message => { notices.push(message); },
+      showErrorMessage: async message => { notices.push(message); return state.noticeAction; },
     },
   };
   const mcp = {
@@ -130,6 +130,61 @@ function fixture(t) {
     chatFile:path.join(directory, ".pkm/state/api-chats", store.namespace, `${chat.id}.json`),
   };
 }
+
+test("a Webview that never sends ready reports outside the broken page without starting Chat", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let loads = 0;
+  f.state.noticeAction = "Open Developer Tools";
+  f.shell.registerApiChatShell(f.context, async () => { loads++; return { attachWebviewView() {} }; });
+  f.state.shell.resolveWebviewView(f.view);
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS - 1);
+  assert.equal(f.notices.length, 0);
+  t.mock.timers.tick(1);
+  await tick();
+  assert.equal(loads, 0);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /interface ready signal.*Service Worker/);
+  assert(f.trace.some(message => message.includes("interface ready signal")));
+  assert.deepEqual(f.state.commands, ["workbench.action.toggleDevTools"]);
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS * 2);
+  assert.equal(f.notices.length, 1, "readiness failure must not create a retry loop");
+});
+
+test("a hidden Webview gets a fresh readiness deadline when shown", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.shell.registerApiChatShell(f.context, async () => { assert.fail("readiness check must not load Chat"); });
+  f.view.visible = false;
+  f.state.shell.resolveWebviewView(f.view);
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS * 2);
+  assert.equal(f.notices.length, 0);
+  f.view.visible = true;
+  f.state.visibility();
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS - 1);
+  assert.equal(f.notices.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(f.notices.length, 1);
+});
+
+test("a ready or closed Webview does not report a startup failure", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let loads = 0;
+  f.shell.registerApiChatShell(f.context, async () => { loads++; return { attachWebviewView() {} }; });
+  f.state.shell.resolveWebviewView(f.view);
+  const ready = f.view.emit({ type: "ready" });
+  t.mock.timers.tick(0);
+  await ready;
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS);
+  assert.equal(loads, 1);
+  assert.equal(f.notices.length, 0);
+  f.state.shell.resolveWebviewView(f.view);
+  f.view.close();
+  t.mock.timers.tick(f.shell.CHAT_INTERFACE_READY_TIMEOUT_MS);
+  assert.equal(f.notices.length, 0);
+  assert.equal(loads, 1);
+});
 
 test("PKM-FAULT-001: failed lazy backend import reports initializationError and allows a later explicit ready retry", { timeout:15000 }, async t => {
   const f = fixture(t);

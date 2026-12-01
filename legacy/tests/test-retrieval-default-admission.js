@@ -4,10 +4,55 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { RetrievalWorkerManager } = require(path.join(process.env.PKM_TEST_DIST || path.resolve("dist"), "retrieval/retrieval-worker"));
 const { ManagedWriterAdmissionDenied } = require(path.join(process.env.PKM_TEST_DIST || path.resolve("dist"), "runtime/managed-writer-session"));
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { createRequire } = require("node:module");
 
 const endpoint = { pid: 123, port: 4321, token: "fixture" };
 const manager = owner => new RetrievalWorkerManager("/unused/state", "/unused/worker.py", "/unused/python", "fixture", undefined, undefined, owner);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("shared read-only retrieval rejects stale indexes and source changes during a query without writing", async () => {
+  const query = { schema: "pkm.retrieval.query/v1", requestId: "freshness-fixture", text: "evidence",
+    route: "lexical", topK: 5, scope: { capabilityId: "test" }, generation: { mode: "latest-ready" }, diagnostics: "summary" };
+  for (const scenario of ["current", "stale", "not-ready", "changed-during-query", "worker-changed-revision"]) {
+    let revision = scenario === "stale" ? "current-revision" : "indexed-revision", searches = 0;
+    const current = new RetrievalWorkerManager("/unused/state", "/unused/worker.py", "/unused/python", "fixture",
+      undefined, undefined, undefined, undefined, undefined, () => revision);
+    current.legacyReadOnly = endpoint;
+    current.ensureInner = async () => endpoint;
+    current.request = async (_endpoint, route) => {
+      if (route === "/status") return { ready: scenario !== "not-ready", ready_generation: 1, corpus_revision: "indexed-revision" };
+      assert.equal(route, "/search", "freshness checks must not update or stop a shared worker");
+      searches++;
+      if (scenario === "changed-during-query") revision = "changed-revision";
+      return { ok: true, request_id: query.requestId, ready_generation: 1, route: "lexical", hits: [],
+        corpus_revision: scenario === "worker-changed-revision" ? "other-revision" : "indexed-revision" };
+    };
+    if (scenario === "current") assert.equal((await current.query(query)).corpusRevision, "indexed-revision");
+    else await assert.rejects(current.query(query), /shared read-only retrieval index is stale or not ready/);
+    assert.equal(searches, ["stale", "not-ready"].includes(scenario) ? 0 : 1);
+  }
+});
+
+test("non-Linux managers apply explicit root admission before dispatch", async () => {
+  const compiled = path.join(process.env.PKM_TEST_DIST || path.resolve("dist"), "retrieval/retrieval-worker.js");
+  for (const platform of ["win32", "darwin"]) {
+    const exports = {};
+    const sandbox = { exports, require: createRequire(compiled), process: { platform } };
+    vm.runInNewContext(fs.readFileSync(compiled, "utf8"), sandbox, { filename: compiled });
+    let dispatched = false, admissions = 0;
+    const current = new exports.RetrievalWorkerManager("/unused/state", "/unused/worker.py", "/unused/python", "fixture",
+      undefined, undefined, undefined, undefined, async () => {
+        admissions++;
+        throw new Error("Knowledge Root changed");
+      });
+    current.ensureInner = async () => { dispatched = true; return endpoint; };
+    await assert.rejects(current.ensure(), /Knowledge Root changed/);
+    assert.equal(admissions, 1);
+    assert.equal(dispatched, false);
+  }
+});
 
 test("ordinary Linux manager closes local admission and waits for admitted work without stopping its shared worker",
   { skip: process.platform !== "linux" }, async () => {

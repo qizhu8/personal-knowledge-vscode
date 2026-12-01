@@ -8,9 +8,9 @@ const { randomUUID } = require("node:crypto");
 
 async function queryWorker(serving, solution, routes = ["bm25"]) {
   const manager = new RetrievalWorkerManager("/unused-fixture", "/unused-worker", "/unused-python", "requested-version");
-  manager.status = async () => ({ ready_generation:1, engine_version:"actual-engine-version" });
-  manager.ensure = async () => ({});
-  manager.request = async () => ({
+  manager.ensureInner = async () => ({});
+  manager.request = async (_endpoint, route) => route === "/status"
+    ? { ready_generation:1, engine_version:"actual-engine-version" } : ({
     ok:true, request_id:"serving-fixture", ready_generation:1, corpus_revision:"revision", route:"lexical",
     solution, skill_serving:serving,
     hits:[{ rank:1, score:3, source_id:"pkm://fixture/source", source_revision:"r1",

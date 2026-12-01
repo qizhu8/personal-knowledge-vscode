@@ -300,6 +300,83 @@ test("source discoveries coalesce, and a source-only cache cannot masquerade as 
   } finally { controller.abort(); native.resolve([]); for (const discovery of provider.discoveries) discovery.abort(); }
 });
 
+test("catalog invalidation during a read refreshes once without reusing stale models or sending inference", async () => {
+  const reads = [deferred(), deferred()];
+  let calls = 0;
+  const original = host.lm.selectChatModels;
+  host.lm.selectChatModels = () => reads[calls++].promise;
+  const provider = Object.assign(Object.create(ApiChatView.prototype), {
+    modelEpoch:0, vscodeModels:[], modelDiscoveries:new Map(), discoveries:new Set(), refresh() {},
+  });
+  try {
+    const pending = provider.availableVscodeModels(undefined, true, "copilot");
+    await new Promise(resolve => setImmediate(resolve));
+    provider.invalidateModels();
+    reads[0].resolve([{id:"stale", vendor:"copilot"}]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.deepEqual(provider.vscodeModels, []);
+    reads[1].resolve([{id:"current", vendor:"copilot"}]);
+    assert.deepEqual((await bounded(pending)).map(model => model.id), ["current"]);
+    assert.deepEqual(provider.vscodeModels.map(model => model.id), ["current"]);
+    assert.equal(provider.discoveries.size, 0);
+  } finally { host.lm.selectChatModels = original; reads.forEach(read => read.resolve([])); }
+});
+
+test("repeated catalog changes fail after two reads without caching stale models", async () => {
+  const reads = [deferred(), deferred()];
+  let calls = 0;
+  const original = host.lm.selectChatModels;
+  host.lm.selectChatModels = () => reads[calls++].promise;
+  const provider = Object.assign(Object.create(ApiChatView.prototype), {
+    modelEpoch:0, vscodeModels:[], modelDiscoveries:new Map(), discoveries:new Set(), refresh() {},
+  });
+  try {
+    const pending = provider.availableVscodeModels(undefined, true, "copilot");
+    const rejection = assert.rejects(pending, /catalog kept changing.*No model request was sent/);
+    for (const read of reads) {
+      await new Promise(resolve => setImmediate(resolve));
+      provider.invalidateModels();
+      read.resolve([{id:"stale", vendor:"copilot"}]);
+    }
+    await rejection;
+    assert.equal(calls, 2);
+    assert.deepEqual(provider.vscodeModels, []);
+    assert.equal(provider.discoveries.size, 0);
+  } finally { host.lm.selectChatModels = original; reads.forEach(read => read.resolve([])); }
+});
+
+test("catalog rediscovery shares the original deadline and rejects its late result", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const reads = [deferred(), deferred()];
+  let calls = 0, settled = false;
+  const original = host.lm.selectChatModels;
+  host.lm.selectChatModels = () => reads[calls++].promise;
+  const provider = Object.assign(Object.create(ApiChatView.prototype), {
+    modelEpoch:0, vscodeModels:[], modelDiscoveries:new Map(), discoveries:new Set(), refresh() {},
+  });
+  try {
+    const pending = provider.availableVscodeModels(undefined, true, "copilot");
+    const rejection = assert.rejects(pending, /model discovery timed out after 30 seconds/)
+      .then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(20_000);
+    provider.invalidateModels();
+    reads[0].resolve([{id:"stale", vendor:"copilot"}]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    t.mock.timers.tick(9_999);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false);
+    t.mock.timers.tick(1);
+    await rejection;
+    reads[1].resolve([{id:"late", vendor:"copilot"}]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(provider.vscodeModels, []);
+    assert.equal(provider.discoveries.size, 0);
+  } finally { host.lm.selectChatModels = original; reads.forEach(read => read.resolve([])); }
+});
+
 test("a catalog deadline reports timeout, not user cancellation, and rejects late catalog results", async t => {
   t.mock.timers.enable({apis:["setTimeout"]});
   native = deferred(); sdkCalls = 0;

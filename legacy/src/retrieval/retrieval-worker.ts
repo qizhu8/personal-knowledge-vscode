@@ -270,6 +270,12 @@ export class RetrievalWorkerManager {
       throw new RetrievalWorkerCompatibilityError("The original PKM retrieval worker is shared. Its existing index is read-only and may be stale; use an isolated profile and Knowledge Root for newer indexing.");
   }
 
+  private assertLegacyFreshness(corpusRevision: string, ready = true): void {
+    if (!this.legacyReadOnly || !this.currentCorpusRevision) return;
+    if (!ready || this.currentCorpusRevision() !== corpusRevision)
+      throw new RetrievalWorkerCompatibilityError("The shared read-only retrieval index is stale or not ready. Coordinate existing clients before upgrading and rebuilding; no shared worker was stopped.");
+  }
+
   private async checkLegacyBeforeLocalWrite(): Promise<void> {
     if (this.readEndpoint()) await this.ensure();
     this.rejectLegacyWrite();
@@ -501,10 +507,11 @@ export class RetrievalWorkerManager {
     private readonly configurationHash = "exact-bm25-fuzzy-dual-rrf-v1",
     private readonly managedModelEnvironment = path.join(stateDir, "model-environment"),
     private readonly hostOwner?: { hostId: string; pid: number; startTimeTicks: string },
-    private readonly onSharedLegacyWorker?: () => void,
+    private readonly onSharedLegacyWorker?: (verifiedReadOnly?: boolean) => void,
     private readonly operationAdmission?: <T>(work: () => Promise<T>) => Promise<T>,
+    private readonly currentCorpusRevision?: () => string,
   ) {
-    if (process.platform === "linux") {
+    if (process.platform === "linux" || operationAdmission) {
       for (const name of ["prepareModel", "solutions", "setAdaptiveResultCount", "observeLearning", "submitFeedback",
         "setSolution", "configureModelRuntime", "importSolution", "ensure", "waitUntilReady", "index", "sync",
         "syncSkills", "status", "observeStatus", "search", "query"] as const) {
@@ -850,7 +857,7 @@ export class RetrievalWorkerManager {
           && status.engine_version === this.engineVersion && status.configuration_hash === this.configurationHash) {
           if (this.registration) throw new RetrievalWorkerCompatibilityError("The retrieval worker changed while this host was registered; its outcome is unknown.");
           this.legacyReadOnly = current;
-          this.onSharedLegacyWorker?.();
+          this.onSharedLegacyWorker?.(true);
           return current;
         }
         this.legacyReadOnly = undefined;
@@ -1347,6 +1354,7 @@ export class RetrievalWorkerManager {
       status = await this.status();
     }
     if (!matchesGeneration()) throw new Error(`Retrieval generation policy was not satisfied before the deadline.`);
+    this.assertLegacyFreshness(status.corpus_revision, status.ready);
     const waitFinishedAt = Date.now();
     const result = await this.request<any>(await this.ensure(), "/search", "POST", {
       query: input.text,
@@ -1370,6 +1378,7 @@ export class RetrievalWorkerManager {
       diagnostics: input.diagnostics,
       deadline_at_ms: deadlineAt,
     }, { signal, timeoutMs: Math.max(1, deadlineAt - Date.now()) });
+    this.assertLegacyFreshness(result.corpus_revision);
     const completedAt = Date.now();
     const normalized = {
       ...result,

@@ -859,19 +859,25 @@ export class ApiChatView implements vscode.WebviewViewProvider, vscode.Disposabl
     const key = source || "all";
     const cached = source ? this.vscodeModels.filter(model => model.vendor === source) : this.vscodeModels;
     if (!force && cached.length && (source || this.modelCatalogComplete)) return cached;
-    const epoch = this.modelEpoch;
     let pending = this.modelDiscoveries.get(key);
     if (!pending) {
       const controller = new AbortController();
       this.discoveries.add(controller);
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 30_000); timer.unref();
-      const discovery = discoverVscodeModels(vscode, controller.signal, source).then(models => {
-        if (epoch !== this.modelEpoch) throw new Error("VS Code model catalog changed during discovery. Send again with the selected model.");
-        this.vscodeModels = source ? [...this.vscodeModels.filter(model => model.vendor !== source), ...models] : models;
-        if (!source) this.modelCatalogComplete = true;
-        return models;
-      }).catch(error => {
+      const readCurrentCatalog = async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const epoch = this.modelEpoch;
+          const models = await discoverVscodeModels(vscode, controller.signal, source);
+          if (controller.signal.aborted || this.disposed) throw new Error("Request cancelled.");
+          if (epoch !== this.modelEpoch) continue;
+          this.vscodeModels = source ? [...this.vscodeModels.filter(model => model.vendor !== source), ...models] : models;
+          if (!source) this.modelCatalogComplete = true;
+          return models;
+        }
+        throw new Error("VS Code model catalog kept changing during discovery. No model request was sent. Refresh the catalog and send again with the selected model.");
+      };
+      const discovery = readCurrentCatalog().catch(error => {
         if (timedOut) throw new Error(`${source || "VS Code"} model discovery timed out after 30 seconds. No model was changed or selected as a fallback. Reconnect the VS Code window and refresh the catalog.`);
         throw error;
       }).finally(() => {

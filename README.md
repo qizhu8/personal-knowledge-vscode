@@ -93,6 +93,13 @@ Settings). Knowledge, basic knowledge MCP, Chat, Settings and data-safety facili
 remain core. Chat always loads; the deprecated `apiChatEnabled` setting is ignored.
 `apiChatPluginDevelopment` enables trusted development hot-switching only.
 
+Chat selection actions use compact icon buttons, with localized descriptions in
+hover tooltips and accessible labels rather than persistent multiline button text.
+The selection bar keeps its own layout space above the group list.
+Model discovery tolerates one catalog invalidation by repeating only the read
+within the original 30-second deadline. Repeated changes fail explicitly; no
+inference, tool call, or selected-model fallback is replayed.
+
 Optional applications are Automation, Projects/Agent Session management,
 Collaboration/Threads/Portal, Sharing/Subscriptions, GitHub Sync, Skill Router,
 Developer Tools, Knowledge Tools and Visualization. New profiles start with only
@@ -127,6 +134,25 @@ qualification; this work does not replace a deployed
 archive or resolve existing uncertain operations.
 
 ## Reviewed compatibility custody recovery
+
+### Retrieval roots and Chat startup failures
+
+A retrieval manager stays bound to its original Knowledge Root. Changing the
+configured root refuses further work through that manager on every platform;
+reload the Extension to bind a new manager. A separate VS Code profile does not
+isolate a shared Knowledge Root, and unknown shared workers must not be stopped.
+The Extension compares a verified old read-only worker's corpus revision with the
+current root snapshot before searching and again before returning results. Stale
+or unready indexes and source changes during a search fail explicitly instead of
+returning apparently current results. This does not upgrade the shared worker;
+that still requires coordinating its existing clients.
+
+If the Chat Webview never sends its interface-ready signal, the Extension reports
+the timeout outside the page after 30 seconds, with explicit Developer Tools and
+PKM log actions. This can expose failures before page scripts run, including
+Service Worker registration failures; it does not identify their underlying
+client-side cause or repair Chromium state. The watchdog never retries a Chat
+request, changes models, clears caches, or restarts shared services.
 
 `node dist/compatibility-gateway-recovery-cli.js inspect ROOT` produces a
 credential-free, exact-hash review. Ordinary `recover ROOT --confirm REVIEW_SHA256`

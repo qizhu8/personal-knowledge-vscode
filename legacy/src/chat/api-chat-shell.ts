@@ -15,6 +15,7 @@ import type { bindNativeBrowserChatTranscriptConsent } from "./detached-browser-
 import { selectedChatPluginUiRoot, onChatPluginUiChanged, chatPluginUiFiles } from "./chat-plugin-ui";
 
 export const CHAT_STARTUP_TIMEOUT_MS = 180_000;
+export const CHAT_INTERFACE_READY_TIMEOUT_MS = 30_000;
 
 /** Startup timing sink (PKM log). Slow first starts are diagnosed from these lines, not guessed. */
 export let chatStartupTrace: ((message: string) => void) | undefined;
@@ -198,7 +199,32 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
       let closed = false;
       let connecting = false;
       let assetFailure = false;
+      let interfaceReady = false;
+      let readinessTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearReadinessTimer = () => {
+        if (readinessTimer) clearTimeout(readinessTimer);
+        readinessTimer = undefined;
+      };
+      const watchInterface = () => {
+        clearReadinessTimer();
+        interfaceReady = false;
+        readinessTimer = setTimeout(() => {
+          readinessTimer = undefined;
+          if (closed || interfaceReady || !view.visible) return;
+          const message = "PKM Chat did not receive the interface ready signal within 30 seconds. VS Code may have failed to initialize the Webview (including its Service Worker). No Chat request was sent by this readiness check.";
+          chatStartupTrace?.(message);
+          void Promise.resolve(vscode.window.showErrorMessage(message, "Open Developer Tools", "Open PKM Log")).then(async action => {
+            if (closed || interfaceReady) return;
+            if (action === "Open Developer Tools") await vscode.commands.executeCommand("workbench.action.toggleDevTools");
+            else if (action === "Open PKM Log") await vscode.commands.executeCommand("personalKnowledge.showLogs");
+          }).catch(error => {
+            console.error("PKM Chat startup diagnostics failed:", error);
+          });
+        }, CHAT_INTERFACE_READY_TIMEOUT_MS);
+        readinessTimer.unref?.();
+      };
       const render = () => {
+        watchInterface();
         chatStartupTrace?.("PKM Chat interface render started");
         try {
           renderApiChat(view, context);
@@ -225,7 +251,10 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
           chatStartupTrace?.(`PKM Chat interface failure: ${String(message.message || "A script failed to load.").slice(0, 600)}`);
           return;
         }
-        if (message.type !== "ready" || connecting) return;
+        if (message.type !== "ready") return;
+        interfaceReady = true;
+        clearReadinessTimer();
+        if (connecting) return;
         if (assetFailure) { render(); return; }
         connecting = true;
         try {
@@ -243,7 +272,10 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
         } finally { connecting = false; }
       });
       const pluginListener = onChatPluginUiChanged(() => { if (!backend && !closed) render(); });
-      view.onDidDispose(() => { closed = true; listener.dispose(); pluginListener.dispose(); });
+      const visibilityListener = view.onDidChangeVisibility(() => {
+        if (!closed && !interfaceReady && view.visible) watchInterface();
+      });
+      view.onDidDispose(() => { closed = true; clearReadinessTimer(); listener.dispose(); pluginListener.dispose(); visibilityListener.dispose(); });
       render();
     },
   };

@@ -417,11 +417,31 @@ test("the ordinary manager uses the same session admission for its real top-leve
   assert.equal(await manager.closeOwned(), "unused");
 });
 
-test("production retrieval paths preserve unmanaged root changes and reject managed rebinding", async () => {
+test("shared-worker notices distinguish verified read-only compatibility from an unverified index", () => {
+  const text = fs.readFileSync(path.resolve("src/extension.ts"), "utf8");
+  const ast = ts.createSourceFile("extension.ts", text, ts.ScriptTarget.Latest, true);
+  const notify = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "notifySharedLegacyRetrieval");
+  assert(notify);
+  for (const verified of [false, true]) {
+    const notices = [];
+    const sandbox = { vscode: { window: { showWarningMessage: message => notices.push(message) } } };
+    vm.runInNewContext(ts.transpileModule(`let legacyRetrievalNoticeShown = false;
+      ${notify.getText(ast)}; notifySharedLegacyRetrieval(${verified}); notifySharedLegacyRetrieval(${verified});`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, sandbox);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], verified ? /used read-only; index freshness has not been verified/
+      : /index was not verified or adopted/);
+    if (!verified) assert(!notices[0].includes("verified 4.0.22"));
+  }
+});
+
+test("production retrieval paths reject root rebinding before worker dispatch on every platform", async () => {
   const text = fs.readFileSync(path.resolve("src/extension.ts"), "utf8");
   const ast = ts.createSourceFile("extension.ts", text, ts.ScriptTarget.Latest, true);
   const admission = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "admitRetrievalRoot");
   assert(admission);
+  const rootAssertion = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "assertRetrievalRoot");
+  assert(rootAssertion);
   const callbacks = [];
   const visit = node => {
     if (ts.isNewExpression(node) && node.expression.getText(ast) === "RetrievalWorkerManager")
@@ -430,34 +450,39 @@ test("production retrieval paths preserve unmanaged root changes and reject mana
   };
   visit(ast);
   assert.equal(callbacks.length, 2);
-  for (const callback of callbacks) {
+  for (const callback of callbacks) for (const platform of ["linux", "win32", "darwin"]) {
     assert(callback && ts.isArrowFunction(callback));
     const calls = [];
     let currentRoot = "/captured/root";
     let managed = false;
-    const sandbox = { root: currentRoot, path, process: { platform: "linux" },
+    const sandbox = { root: currentRoot, path, process: { platform },
       getStorePath: () => currentRoot, hasManagedRetrievalSession: () => managed,
       withManagedRetrievalOperation: async (root, action) => {
       calls.push(root);
       return action();
     } };
-    vm.runInNewContext(ts.transpileModule(`${admission.getText(ast)}; globalThis.admit = ${callback.getText(ast)};`, {
+    vm.runInNewContext(ts.transpileModule(`${rootAssertion.getText(ast)}; ${admission.getText(ast)}; globalThis.admit = ${callback.getText(ast)};`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 },
     }).outputText, sandbox);
     assert.equal(await sandbox.admit(async () => "ran"), "ran");
-    assert.deepEqual(calls, ["/captured/root"]);
+    assert.deepEqual(calls, platform === "linux" ? ["/captured/root"] : []);
     currentRoot = "/other/root";
-    assert.equal(await sandbox.admit(async () => "ran after switch"), "ran after switch");
-    assert.deepEqual(calls, ["/captured/root", "/other/root"]);
+    let dispatched = false;
+    assert.throws(() => sandbox.admit(async () => { dispatched = true; }), /different Knowledge Root/);
+    assert.equal(dispatched, false);
     managed = true;
-    assert.throws(() => sandbox.admit(async () => "wrong root"), /different managed Knowledge Root/);
-    assert.deepEqual(calls, ["/captured/root", "/other/root"]);
+    assert.throws(() => sandbox.admit(async () => { dispatched = true; }), /different Knowledge Root/);
+    assert.equal(dispatched, false);
+    assert.deepEqual(calls, platform === "linux" ? ["/captured/root"] : []);
+    currentRoot = "";
+    assert.throws(() => sandbox.admit(async () => { dispatched = true; }), /No Knowledge Root/);
+    assert.equal(dispatched, false);
     currentRoot = "/captured/root";
+    if (platform !== "linux") continue;
     sandbox.withManagedRetrievalOperation = async (_root, action) => {
       currentRoot = "/other/root";
       return action();
     };
-    let dispatched = false;
     await assert.rejects(sandbox.admit(async () => { dispatched = true; }), /Knowledge Root changed/);
     assert.equal(dispatched, false);
   }
