@@ -6,6 +6,84 @@ const { createNativeHarnessServer } = require("../dist/runtime/native-harness-se
 const { fixture, sessionId } = require("./native-harness-fixture");
 const { createChatBudgetLedger, recordChatBudgetUsage, recordChatBudgetRuntime } = require("../dist/chat/chat-budget-ledger");
 const { themes, applyTheme } = require("./ui-theme-fixtures");
+test("queue Harness controls use the authorized route and re-read canonical source without starting inference", async t => {
+  const fs = require("node:fs"), os = require("node:os"), { randomUUID } = require("node:crypto");
+  const { ApiChatStore, apiChatHarnessSnapshot } = require("../dist/chat/api-chat-store");
+  const { CanonicalAgentQueue } = require("../dist/chat/agent-control");
+  const { captureExecutionContext } = require("../dist/chat/execution-context");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-queue-harness-browser-"));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  const directory = path.join(root, ".pkm", "state"), store = new ApiChatStore(directory, "0123456789abcdef");
+  const chat = store.create(), ids = [randomUUID(), randomUUID()];
+  const context = captureExecutionContext(randomUUID(), [], root, true, "ask");
+  ids.forEach((id, index) => store.enqueueInput(chat, { id, text:`Queue task ${index + 1}`, mode:"task", executionContext:context }));
+  let dispatches = 0, grants = true;
+  const queue = new CanonicalAgentQueue(store, {
+    authorize() { if (!grants) throw new Error("Current queue grant revoked"); }, authorizeEvent() { return true; },
+    requestInput() { return {}; }, reconcile() { throw new Error("No reconciliation receipt"); },
+    checkpoint() {}, validateRestore() { throw new Error("No restore proof"); }, async dispatch() { dispatches++; },
+  });
+  const server = await createNativeHarnessServer({ extensionPath:path.join(__dirname, ".."), sessionId,
+    access() {}, async request(method) {
+      assert.equal(method, "snapshot");
+      return { ...fixture(), todos:[], runs:[], actionRuns:[], harness:apiChatHarnessSnapshot(store.load(chat.id, false)) };
+    }, async queueAction(command) { queue.control(chat.id, command); return { changed:true }; } });
+  t.after(() => server.dispose());
+  const browser = await chromium.launch({ headless:true }); t.after(() => browser.close());
+  const page = await browser.newPage({ viewport:{ width:390, height:850 } });
+  const errors = []; page.on("pageerror", error => errors.push(error.message));
+  const url = new URL(server.url), token = new URLSearchParams(url.hash.slice(1)).get("token");
+  await page.route(`${url.origin}/agent-harness.js`, route => route.fulfill({
+    contentType:"text/javascript", body:fs.readFileSync(path.join(__dirname, "../src/webview/agent-harness.js"), "utf8"),
+  }));
+  await page.route(`${url.origin}/agent-harness.css`, route => route.fulfill({
+    contentType:"text/css", body:fs.readFileSync(path.join(__dirname, "../src/webview/agent-harness.css"), "utf8"),
+  }));
+  await page.goto(url.origin);
+  await page.evaluate(async token => {
+    window.queueRequest = async (method, params = {}) => {
+      const response = await fetch("api", { method:"POST", headers:{ "Content-Type":"application/json", Authorization:`Bearer ${token}` },
+        body:JSON.stringify({ method, params }) });
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error);
+      return result.data;
+    };
+    document.getElementById("harness").replaceChildren();
+    window.queueView = PkmAgentHarness.mount(document.getElementById("harness"), {
+      initial:await window.queueRequest("snapshot"), request:window.queueRequest,
+    });
+  }, token);
+  const box = page.getByRole("region", { name:"Task queue and Agent status" });
+  assert.match(await box.innerText(), /2 current.*2 ready/);
+  assert.match(await box.innerText(), new RegExp(chat.id));
+  const second = box.locator(`[data-queue-task="${ids[1]}"]`);
+  const raise = second.getByRole("button", { name:"Raise priority", exact:true });
+  await raise.focus(); await page.keyboard.press("Enter");
+  await page.waitForFunction(id => document.querySelector(`[data-queue-task="${id}"] small`)?.textContent.includes("priority 1"), ids[1]);
+  assert.equal(queue.projection(chat.id).ready[0].id, ids[1]);
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Raise priority");
+  await box.getByRole("button", { name:"Pause admission", exact:true }).click();
+  await page.waitForFunction(() => document.querySelector(".pkm-harness-queue-summary")?.textContent.includes("2 paused"));
+  assert.equal(store.load(chat.id, false).paused, true);
+  grants = false;
+  await box.getByRole("button", { name:"Resume admission", exact:true }).click();
+  await page.waitForFunction(() => document.querySelector(".pkm-harness-error")?.textContent.includes("grant revoked"));
+  assert.equal(store.load(chat.id, false).paused, true);
+  grants = true;
+  const stale = queue.projection(chat.id).queue.revision - 1;
+  const denial = await page.evaluate(async expectedRevision => {
+    try { await window.queueRequest("queueAction", { command:{ operation:"resume", expectedRevision } }); }
+    catch (error) { return error.message; }
+  }, stale);
+  assert.match(denial, /Stale queue snapshot/);
+  await box.getByRole("button", { name:"Resume admission", exact:true }).click();
+  await page.waitForFunction(() => document.querySelector(".pkm-harness-queue-summary")?.textContent.includes("2 ready"));
+  const bounds = await box.boundingBox();
+  assert(bounds.x >= 0 && bounds.x + bounds.width <= 391, "the compact queue fits a narrow viewport");
+  assert.equal(dispatches, 0, "reads and admission/order controls never invoke model dispatch");
+  assert.deepEqual(errors, []);
+});
+
 test("changed descendant versions demote ancestor acceptance across browser refresh/remount until the chain revalidates", async t => {
   const fs = require("node:fs"), os = require("node:os"), { randomUUID } = require("node:crypto");
   const { ApiChatStore, apiChatHarnessSnapshot, verifyHarnessArtifacts } = require("../dist/chat/api-chat-store");

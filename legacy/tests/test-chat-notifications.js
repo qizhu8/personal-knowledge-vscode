@@ -49,6 +49,61 @@ exports.testPermissions = async (provider, notifications, owner) => {
     assert(!chat.permissionGrants.includes("notification-fixture"), "Allow once must not remember a grant");
     assert(!provider.store.load(chat.id, false).permissionGrants.includes("notification-fixture"));
 
+    const { withCrossProcessLock } = require("../dist/runtime/cross-process-lock");
+    const lockPath = path.join(provider.store.stateDirectory, "api-chats", "chats.lock");
+    const pendingSave = request();
+    const pendingSaveId = [...provider.approvals.keys()][0];
+    let release, acquired;
+    const ready = new Promise(resolve => { acquired = resolve; });
+    const held = withCrossProcessLock(lockPath, "approval responsiveness fixture", 2000, async () => {
+      acquired(); await new Promise(resolve => { release = resolve; });
+    });
+    await ready;
+    const saving = provider.handle({ type:"approval", chatId:chat.id, id:pendingSaveId, value:"approve-once",
+      requestId:"approval-save-fixture", params:{ attemptId:chat.progress?.attemptId } });
+    try {
+      await settle();
+      assert(provider.approvals.has(pendingSaveId), "The card remains pending until durable save");
+      let responsive = false;
+      await Promise.race([
+        provider.handle({ type:"hostHealth", id:"approval-heartbeat" }).then(() => { responsive = true; }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Approval lock blocked Host heartbeat")), 500)),
+      ]);
+      assert(responsive, "Waiting on the history lock must not block Host messages");
+    } finally { release(); await held; }
+    await saving;
+    assert.strictEqual(await pendingSave, true);
+
+    const abortDuringSave = new AbortController();
+    const abortedSave = request(abortDuringSave.signal);
+    const abortedSaveId = [...provider.approvals.keys()][0];
+    let releaseAbort, acquiredAbort;
+    const readyAbort = new Promise(resolve => { acquiredAbort = resolve; });
+    const heldAbort = withCrossProcessLock(lockPath, "cancelled approval fixture", 2000, async () => {
+      acquiredAbort(); await new Promise(resolve => { releaseAbort = resolve; });
+    });
+    await readyAbort;
+    const cancelledSave = provider.resolveApproval(abortedSaveId, "allow-all");
+    const rejectedSave = assert.rejects(cancelledSave, /no longer pending/);
+    try {
+      abortDuringSave.abort();
+      await assert.rejects(abortedSave, /cancelled/);
+    } finally { releaseAbort(); await heldAbort; }
+    await rejectedSave;
+    assert.strictEqual(chat.permissionMode, "ask", "Cancellation during lock wait must invalidate the grant");
+
+    const saveAsync = provider.store.saveAsync;
+    const failedSave = request();
+    const failedSaveId = [...provider.approvals.keys()][0];
+    try {
+      provider.store.saveAsync = async (_chat, beforeSave) => { beforeSave(); throw new Error("Approval disk fixture failed"); };
+      await assert.rejects(provider.resolveApproval(failedSaveId, "allow-all"), /disk fixture failed/);
+      assert.strictEqual(chat.permissionMode, "ask", "Failed persistence cannot retain Allow All in memory");
+      assert(provider.approvals.has(failedSaveId), "Failed save leaves the decision available for retry");
+    } finally { provider.store.saveAsync = saveAsync; }
+    await provider.resolveApproval(failedSaveId, "deny");
+    assert.strictEqual(await failedSave, false);
+
     const openPending = request();
     const openId = [...provider.approvals.keys()][0];
     notifications.at(-1).resolve("Open Chat");
@@ -162,6 +217,82 @@ exports.testTerminal = async (provider, notifications) => {
   provider.notifyChat(chat, "memory-fixture", "memoryFailed", "Extraction budget exceeded.");
   assert.match(notifications.at(-1).title, /response saved, but memory organization failed/);
   assert.strictEqual(notifications.at(-1).kind, "error");
+  await exports.testFailureReporting();
 };
+
+exports.testFailureReporting = async () => {
+  const { ApiChatView } = require(path.join(process.env.PKM_TEST_DIST || path.resolve(__dirname, "../dist"), "chat/api-chat-view"));
+  const diagnostics = [], originalError = console.error;
+  console.error = (...args) => { diagnostics.push(args); };
+  const fixture = () => {
+    const provider = Object.create(ApiChatView.prototype);
+    provider.disposed = false;
+    provider.notificationKeys = new Set();
+    provider.extension = { extensionPath: path.resolve(__dirname, "..") };
+    provider.chat = { id: "notification-lifecycle", title: "Unknown owner" };
+    provider.chats = new Map([[provider.chat.id, provider.chat]]);
+    provider.runtime = { language: "en", configuration: () => ({ get: (_name, fallback) => fallback }),
+      dialogs: { showErrorMessage: async () => undefined } };
+    return provider;
+  };
+  try {
+    const repeated = fixture(), inline = [], notices = [];
+    repeated.chat.progress = { attemptId:"notification-attempt-one" };
+    repeated.view = { webview:{ postMessage:message => { inline.push(message); return Promise.resolve(true); } } };
+    repeated.runtime.dialogs.showErrorMessage = message => { notices.push(message); return Promise.resolve(undefined); };
+    repeated.notify(new Error("Repeated discovery failure"), {chatId:repeated.chat.id});
+    repeated.notify(new Error("Repeated discovery failure"), {chatId:repeated.chat.id});
+    await settle();
+    assert.equal(notices.length,1,"identical failures in one attempt show one toast");
+    assert.equal(inline.length,2,"every failure remains visible inline");
+    repeated.notify(new Error("A different failure"), {chatId:repeated.chat.id});
+    repeated.chat.progress.attemptId="notification-attempt-two";
+    repeated.notify(new Error("Repeated discovery failure"), {chatId:repeated.chat.id});
+    await settle();
+    assert.equal(notices.length,3,"new failure or new attempt is not hidden by deduplication");
+
+    const fenced = fixture(), delivered = [];
+    let configurationReads = 0, dialogCalls = 0;
+    fenced.runtime.configuration = () => {
+      configurationReads++;
+      throw new Error("Host writer scope is not current and accepting.");
+    };
+    fenced.runtime.dialogs.showErrorMessage = () => { dialogCalls++; throw new Error("No fallback authority"); };
+    fenced.view = { webview: { postMessage: message => { delivered.push(message); return Promise.resolve(true); } } };
+    assert.doesNotThrow(() => fenced.notify(new Error("Interrupted receiver"), { chatId: fenced.chat.id }));
+    await settle();
+    assert(delivered.some(message => message.message === "Interrupted receiver"), "The original cancellation remains observable");
+    assert.equal(configurationReads, 1, "Error reporting must not retry fenced configuration");
+    assert.equal(dialogCalls, 0, "A failed Root must not gain a fallback dialog or execution authority");
+    assert(diagnostics.some(args => /writer scope/.test(String(args[1]))));
+
+    const synchronous = fixture();
+    synchronous.runtime.dialogs.showErrorMessage = () => { throw new Error("Detached notification surface"); };
+    assert.doesNotThrow(() => synchronous.notifyChat(synchronous.chat, "sync-dialog", "failed", "Cancelled"));
+    synchronous.view = { webview: { postMessage: () => { throw new Error("Detached browser"); } } };
+    assert.doesNotThrow(() => synchronous.notify(new Error("Cancelled")));
+    synchronous.chat = undefined;
+    synchronous.view = undefined;
+    assert.doesNotThrow(() => synchronous.notify(new Error("Cancelled without a selected Chat")));
+
+    const asynchronous = fixture();
+    let deliveries = 0;
+    asynchronous.view = { webview: { postMessage: () => {
+      deliveries++;
+      return Promise.reject(new Error("Disconnected browser"));
+    } } };
+    asynchronous.runtime.dialogs.showErrorMessage = () => Promise.reject(new Error("Disconnected notification surface"));
+    assert.doesNotThrow(() => asynchronous.notify(new Error("Worker supervisor cancellation")));
+    await settle(); await settle();
+    assert.equal(deliveries, 3, "Rejected delivery is logged once, never recursively reported");
+    assert(diagnostics.some(args => /Detached notification surface/.test(String(args[1]))));
+    assert(diagnostics.some(args => /Disconnected notification surface/.test(String(args[1]))));
+  } finally { console.error = originalError; }
+};
+
+if (require.main === module) {
+  exports.testFailureReporting().then(() => console.log("Chat notification lifecycle regressions passed."),
+    error => { console.error(error); process.exitCode = 1; });
+}
 
 if (require.main === module) exports.testCatalogs();

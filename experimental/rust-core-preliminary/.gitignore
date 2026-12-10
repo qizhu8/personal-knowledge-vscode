@@ -1,0 +1,8 @@
+/.cargo/
+/.rustup/
+/.tmp/
+/downloads/
+/target/
+/dist/
+/runs/
+*.sqlite*

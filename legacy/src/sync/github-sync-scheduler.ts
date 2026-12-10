@@ -41,13 +41,14 @@ export function isGitHubSyncCredentialChannelFailure(failure: Pick<NonNullable<A
 export function isGitHubSyncRemoteAuthenticationFailure(failure: AutomaticGitHubSyncTarget["lastFailure"]): boolean {
   return !!failure && failure.retryable !== false
     && !isGitHubSyncCredentialChannelFailure(failure)
-    && (failure.phase === "authenticating" || /^CREDENTIAL_/.test(failure.errorCode || "")
-      || /authentication (?:failed|expired|required|error)|bad credentials|invalid username or (?:password|token)|could not read (?:username|password)|permission denied \(publickey\)/i.test(failure.error));
+    && (/^AUTH_(?:FAILED|EXPIRED|REQUIRED)$/.test(failure.errorCode || "")
+      || /authentication (?:failed|expired|required)|bad credentials|invalid username or (?:password|token)|could not read (?:username|password)|permission denied \(publickey\)/i.test(failure.error));
 }
 
 export function isGitHubSyncCredentialRetryFailure(failure: AutomaticGitHubSyncTarget["lastFailure"]): boolean {
   return !!failure && failure.retryable !== false
-    && (isGitHubSyncCredentialChannelFailure(failure) || isGitHubSyncRemoteAuthenticationFailure(failure));
+    && (isGitHubSyncCredentialChannelFailure(failure) || isGitHubSyncRemoteAuthenticationFailure(failure)
+      || failure.phase === "authenticating" || /^CREDENTIAL_/.test(failure.errorCode || ""));
 }
 
 // Existing hosts/coordinators use this predicate for retry budgeting, not UI labels.
@@ -234,7 +235,7 @@ export class GitHubSyncScheduler {
   private scheduleWhenEligible(target: AutomaticGitHubSyncTarget): void {
     const previousTimer = this.scheduledTimers.get(target.id);
     if (previousTimer) this.clearTimer(previousTimer);
-    const intervalMs = isGitHubSyncCredentialRetryFailure(target.lastFailure)
+    const intervalMs = isGitHubSyncRemoteAuthenticationFailure(target.lastFailure)
       ? GITHUB_SYNC_AUTHENTICATION_RETRY_MS : target.intervalMinutes * 60_000;
     const lastSuccess = Date.parse(target.lastSuccessAt || "");
     const lastFailure = Date.parse(target.lastFailure?.at || "");

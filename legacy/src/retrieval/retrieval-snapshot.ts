@@ -34,7 +34,7 @@ export function indexedRetrievalDocument(document: RetrievalDocument): Retrieval
     visibility:document.visibility || "available", links:document.links || [] };
 }
 
-function retrievalSourceContentType(document: RetrievalDocument): RetrievalContentType {
+export function retrievalSourceContentType(document: RetrievalDocument): RetrievalContentType {
   if (document.content_type !== "subscription") return document.content_type;
   switch (document.metadata.upstream_type) {
     case "skills": return "skill";

@@ -19,6 +19,10 @@ try {
   ({ ApiChatStore, apiChatCreditUsage } = require("../dist/chat/api-chat-store"));
   ({ captureExecutionContext } = require("../dist/chat/execution-context"));
 } finally { Module._load = load; }
+ApiChatView = require("./fixtures/chat-controller-runtime").bindChatControllerRuntime(ApiChatView, host, {
+  knowledgeRoot: () => require("../dist/knowledge/filestore").getStorePath(),
+  memoryPython: () => ({ path: process.env.PKM_TEST_PYTHON || "python3", valid: true, error: "" }),
+});
 
 test("active approval may change permission policy but cannot retarget an owned request to another host", async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-active-permission-host-"));

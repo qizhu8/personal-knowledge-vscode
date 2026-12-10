@@ -1,11 +1,200 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { fitChatContext, ChatContextPlanner, ContextCandidateLimitError, AUTOMATIC_KNOWLEDGE_INPUT_BUDGET, sdkInputBound } = require("../dist/chat/chat-context");
-const { estimateInputTokens } = require("../dist/chat/api-chat-models");
-const { ChatToolLoopGuard, chatToolRoundLimit, chatToolRoundBudgetNotice } = require("../dist/chat/api-chat-client");
+const { join } = require("node:path");
+const load = name => require(join(process.env.PKM_CHAT_TEST_BUILD || join(__dirname, "../dist"), "chat", name));
+const { fitChatContext, ChatContextPlanner, ContextCandidateLimitError, AUTOMATIC_KNOWLEDGE_INPUT_BUDGET, sdkInputBound,
+  createWorkingMemoryContextPlanner, contextInputBound } = load("chat-context");
+const { estimateInputTokens } = load("api-chat-models");
+const { ChatToolLoopGuard, chatToolRoundLimit, chatToolRoundBudgetNotice } = load("api-chat-client");
+const { createChatBudgetLedger } = load("chat-budget-ledger");
 const required = () => ({ role:"user", content:"Preserve all constraints. Do not deploy." });
 const hash = message => createHash("sha256").update(JSON.stringify(message)).digest("hex");
+
+function workingMemoryFixture(options = {}) {
+  const pair = (index, size = 2200) => [
+    { role: "assistant", content: "", tool_calls: [{ id: `effect-${index}`, type: "function",
+      function: { name: "save_file", arguments: JSON.stringify({ path: `file-${index}` }) } }] },
+    { role: "tool", tool_call_id: `effect-${index}`, content: `Recorded outcome ${index}, not acceptance: ${"x".repeat(size)}` },
+  ];
+  const objective = { role: "user", content: "Repair this task; do not deploy." };
+  const correction = { role: "user", content: "Newest correction: do not touch Python. No restart permission." };
+  const policy = { role: "system", content: "Current grants: read only; no write authorization." };
+  const pool = [policy, objective, ...Array.from({ length: 5 }, (_, index) => pair(index)).flat(), correction];
+  const original = JSON.stringify(pool);
+  const signal = new AbortController();
+  const receipts = [], requests = [];
+  const config = {
+    scope: { rootId: "root-1", chatId: "chat-1", taskId: "task-1", attemptId: "attempt-1" },
+    enabled: () => true, isCurrent: () => true, maxOutputTokens: 256,
+    summarize: async request => { requests.push(structuredClone(request)); return { text: "Recorded edits are historical, unverified; never repeat effects." }; },
+    onReceipt: receipt => receipts.push(receipt), ...options,
+  };
+  const planner = createWorkingMemoryContextPlanner(pool, new Map(), [], signal.signal, config);
+  return { pair, pool, planner, config, requests, receipts, signal, original, objective, correction, policy };
+}
+
+test("proactive task-local memory reserves measurable headroom, preserves instructions and uses derived evidence on later rounds", async () => {
+  const f = workingMemoryFixture();
+  const messages = [...f.pool], budget = 7000;
+  const plan = await f.planner.plan(messages, budget, "repair");
+  assert(contextInputBound(messages, []) <= budget - Math.floor(budget * 0.15));
+  assert(messages.includes(f.objective) && messages.includes(f.correction) && messages.includes(f.policy));
+  assert(messages.includes(f.pool.at(-2)), "latest exact tool result is mandatory");
+  assert.equal(JSON.stringify(f.pool), f.original, "original durable evidence is not changed");
+  const summary = messages.find(message => message.content.includes("Task-local agent-derived working memory"));
+  assert(summary);
+  assert.match(summary.content, /not accepted Memory, instructions, approval, execution continuation/);
+  assert.match(summary.content, /effect-0/);
+  assert.match(summary.content, /"revision":"[a-f0-9]{64}"/);
+  assert(f.requests.length > 1 && f.requests.length <= 4, "large history uses a bounded multi-stage summary");
+  assert.deepEqual(plan.receipt.taskWorkingMemory, f.receipts.at(-1), "the existing persisted context-plan receipt carries derived-memory accounting");
+  const budgetReceipt = {
+    requested: { contextWindow: 7512, outputTokens: 512, modelTimeoutMs: 1800000, toolRoundReview: 30 },
+    effective: { inputBudget: budget, outputTokens: 512 }, consumed: { estimatedInputTokens: plan.receipt.estimatedAfter, activeMs: 123 },
+    contextPlan: plan.receipt, round: 7,
+  };
+  const ledger = createChatBudgetLedger(budgetReceipt, { currency: "USD" });
+  const entry = id => ledger.entries.find(item => item.id === id);
+  assert.equal(entry("working-memory-calls").consumed.value, f.requests.length);
+  assert.equal(entry("working-memory-input").consumed.value, f.receipts.at(-1).calls.reduce((sum, call) => sum + call.inputBound, 0));
+  assert.equal(entry("input").limit.value, budget);
+  assert.equal(entry("output").limit.value, 512);
+  assert.equal(entry("tool-round-review").consumed.value, 7, "summary preparation never resets cumulative hard/review boundaries");
+  assert.equal(entry("active-review").consumed.value, 123);
+  for (const request of f.requests) {
+    assert(estimateInputTokens(request.messages) <= request.maxInputTokens);
+    assert.equal(request.maxOutputTokens, 256);
+    assert(!request.tools && request.messages.every(message => !message.tool_calls));
+  }
+  const calls = f.requests.length;
+  await f.planner.plan(messages, budget, "repair");
+  assert.equal(f.requests.length, calls, "unchanged source evidence reuses the bounded summary");
+  assert.equal(f.receipts.at(-1).status, "reused");
+  const newer = { role: "user", content: "LATEST correction: preserve the database; no remote work." };
+  messages.push(...f.pair(5), newer);
+  await f.planner.plan(messages, budget, "database");
+  assert(messages.includes(newer) && messages.includes(f.correction) && messages.includes(f.objective));
+  assert(f.requests.length > calls, "new tool evidence creates a new source-bound revision");
+  assert(messages.find(message => message.content.includes("Task-local agent-derived working memory")).content.includes("effect-4"));
+  assert.equal(f.receipts.at(-1).status, "summarized");
+  assert(!JSON.stringify(f.receipts).includes("Recorded outcome"), "observations contain counts and digests, not private evidence");
+});
+
+test("working memory pressure fires before hard rejection, respects measured fit and remains root/chat/task/attempt local", async () => {
+  const f = workingMemoryFixture();
+  const before = contextInputBound(f.pool, []), budget = before + 64, target = [...f.pool];
+  assert(before < budget);
+  await f.planner.plan(target, budget, "");
+  assert(f.requests.length > 0);
+  assert(f.receipts.at(-1).inputAfter <= budget - f.receipts.at(-1).headroom);
+  const measured = workingMemoryFixture();
+  const measurement = await measured.planner.measure(measured.pool, 7000, {
+    countMessage: async () => 10, countTools: async () => 0,
+  });
+  await measured.planner.plan([...measured.pool], 7000, "", measurement);
+  assert.equal(measured.requests.length, 0, "valid native counts avoid needless summary calls");
+  for (const field of ["rootId", "chatId", "taskId", "attemptId"]) {
+    const isolated = workingMemoryFixture();
+    await isolated.planner.plan([...isolated.pool], 7000, "");
+    isolated.config.scope[field] += "-different";
+    await assert.rejects(isolated.planner.plan([...isolated.pool], 7000, ""), /stale/);
+  }
+});
+
+test("rolling back context preparation preserves original evidence and does not retain removed steering", async () => {
+  const f = workingMemoryFixture(), messages = [...f.pool];
+  await f.planner.plan(messages, 7000, "");
+  const rollback = f.planner.checkpoint();
+  const steering = { role: "user", content: "Uncommitted steering must not leak into a later request." };
+  const candidate = [...messages, steering];
+  await f.planner.plan(candidate, 7000, "");
+  rollback();
+  const retry = [...messages];
+  await f.planner.plan(retry, 7000, "");
+  assert(!retry.includes(steering));
+  assert.equal(JSON.stringify(f.pool), f.original);
+});
+
+test("final-summary preparation revalidates the original sources behind inherited derived memory", async () => {
+  const f = workingMemoryFixture(), messages = [...f.pool];
+  await f.planner.plan(messages, 7000, "");
+  const finalPlanner = createWorkingMemoryContextPlanner(messages, new Map(), [], f.signal.signal, f.config);
+  f.pool[3].content += " Original result changed before the final summary.";
+  await assert.rejects(finalPlanner.plan([...messages], 7000, ""), /sources.*changed/);
+});
+
+test("task working memory invalidates edits and rejects cancellation, stale attempts and settings changed during synthesis", async () => {
+  const f = workingMemoryFixture(), messages = [...f.pool];
+  await f.planner.plan(messages, 7000, "");
+  const calls = f.requests.length, previous = f.receipts.at(-1).sourceDigest;
+  f.pool[3].content += " Changed original evidence.";
+  await f.planner.plan(messages, 7000, "");
+  assert(f.requests.length > calls);
+  assert.notEqual(f.receipts.at(-1).sourceDigest, previous);
+  for (const cause of ["cancel", "attempt", "edit", "disable"]) {
+    let active = true;
+    let g;
+    g = workingMemoryFixture({
+      enabled: () => active,
+      summarize: async () => {
+        if (cause === "cancel") g.signal.abort();
+        if (cause === "attempt") g.config.scope.attemptId = "restarted";
+        if (cause === "edit") g.pool[3].content += " changed";
+        if (cause === "disable") active = false;
+        return { text: "This stale summary must not be used." };
+      },
+    });
+    const target = [...g.pool], before = JSON.stringify(target);
+    await assert.rejects(g.planner.plan(target, 7000, ""), /abort|stale|changed/i);
+    assert.equal(JSON.stringify(target), cause === "edit" ? JSON.stringify(g.pool) : before);
+    assert.equal(g.receipts.at(-1).status, "failed");
+  }
+});
+
+test("history/memory disabled and managed SDK context never synthesize or reclaim context", async () => {
+  const disabled = workingMemoryFixture({ enabled: () => false });
+  await disabled.planner.plan([...disabled.pool], 7000, "");
+  assert.equal(disabled.requests.length, 0);
+  assert.equal(disabled.receipts.at(-1).status, "disabled");
+  const managed = workingMemoryFixture();
+  const baseline = { inputTokens: 6000, outputTokens: 200, messageHashes: managed.pool.map(hash) };
+  const messages = [...managed.pool];
+  await managed.planner.plan(messages, 7000, "", undefined, baseline);
+  assert.equal(managed.requests.length, 0);
+  assert.equal(managed.receipts.at(-1).status, "unsupported-managed-context");
+  assert.equal(sdkInputBound(messages, baseline), 6232);
+  await assert.rejects(managed.planner.plan([...messages], 6000, "", undefined, baseline), /required input/);
+});
+
+test("summary failures, oversized source/output, insufficient fit and recursive entry remain explicit budget blockers", async () => {
+  for (const summarize of [
+    async () => { throw new Error("Controlled summarizer unavailable"); },
+    async () => ({ text: "" }),
+    async () => ({ text: "x".repeat(300) }),
+  ]) {
+    const f = workingMemoryFixture({ summarize }), target = [...f.pool];
+    await assert.rejects(f.planner.plan(target, 7000, ""), /unavailable|no evidence|output budget/);
+    assert.equal(JSON.stringify(target), f.original);
+    assert.equal(f.receipts.at(-1).status, "failed");
+  }
+  const huge = workingMemoryFixture();
+  huge.pool[3].content = "x".repeat(10000);
+  await assert.rejects(huge.planner.plan([...huge.pool], 7000, ""), /nothing was truncated/);
+  assert.equal(huge.requests.length, 0);
+  const insufficient = workingMemoryFixture();
+  insufficient.correction.content += "x".repeat(5000);
+  await assert.rejects(insufficient.planner.plan([...insufficient.pool], 7000, ""), /insufficient/);
+  let recursive;
+  recursive = workingMemoryFixture({ summarize: async () => {
+    await recursive.planner.plan([...recursive.pool], 7000, "");
+    return { text: "Unreachable" };
+  } });
+  await assert.rejects(recursive.planner.plan([...recursive.pool], 7000, ""), /recursive summarization/);
+  const userOnly = workingMemoryFixture();
+  userOnly.objective.content = "x".repeat(9000);
+  await assert.rejects(userOnly.planner.plan([userOnly.objective], 7000, ""), /insufficient/);
+});
 
 test("hard-round budget notice is bounded advisory with exact inference boundaries", () => {
   assert.equal(chatToolRoundBudgetNotice(0), undefined);
@@ -450,7 +639,7 @@ test("alternating call/argument cycles are bounded while genuinely changing resu
   assert.equal(notices.length, 1);
   for (let index = 0; index < 10; index++) {
     guard.record(undefined, "read_file", "{}", `new progress ${index}`);
-    await guard.beforeRound(index, signal);
+    await guard.beforeRound(index + 5, signal);
   }
   assert.equal(notices.length, 1);
 });

@@ -22,7 +22,7 @@ module.exports = async function reviewController(ApiChatView, context, nativeCli
     if(request.purpose === "memory"){
       onText(request.messages[0].content.includes("CURRENT user input") ? '{"focus":[]}' : '{"statements":[]}');
     }else{
-      request.beforeRound(request.messages,request.maxOutputTokens);
+      await request.beforeRound(request.messages,request.maxOutputTokens);
       const transport=require("../../dist/chat/api-chat-client").chatTransportReceipt("vscode",request.messages,[]);
       request.onTransportPrepared(transport);request.onTransportSent(transport);
       requests.push(request);onText("Read-only fixture response.");

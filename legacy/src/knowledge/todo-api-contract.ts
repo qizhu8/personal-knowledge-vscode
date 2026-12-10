@@ -2,7 +2,7 @@ import { workItemIcons } from "./note-work-items";
 
 export const todoStateNames = { todo:"Planning", active:"WIP", blocked:"Blocked", "on-hold":"OnHold", completed:"Done" } as const;
 export const todoDetailFields = ["title", "goal", "scope", "acceptance", "projectId", "dependsOn", "plannedStart", "plannedEnd", "links",
-  "description", "icon", "collaboratorIds", "monitoring"];
+  "description", "icon", "collaboratorIds", "monitoring", "developmentKind"];
 const string = { type:"string", minLength:1, maxLength:1024 };
 const paging = { offset:{ type:"integer", minimum:0 }, limit:{ type:"integer", minimum:1, maximum:100 } };
 const board = { board_slug:string };
@@ -17,6 +17,7 @@ const details = {
   description:{ type:"string", minLength:1, maxLength:16000 }, icon:{ type:"string", enum:workItemIcons },
   collaboratorIds:{ ...strings, maxItems:20 },
   monitoring:{ type:"object", properties:{ until:string, endCondition:{ type:"string", minLength:1, maxLength:8000 } }, additionalProperties:false },
+  developmentKind:{ type:"string", enum:["direction", "feature", "idea", "task"] },
 };
 const patch = { type:"object", properties:{ ...details, storyStatus:{ type:"string", enum:["draft", "confirmed"] } }, additionalProperties:false };
 const newItem = { type:"object", properties:{ id:string, ...details, parentId:string, storyStatus:{ type:"string", enum:["draft", "confirmed"] } },
@@ -46,12 +47,12 @@ export const todoApiDefinitions = [
   definition("list_userstories", true, "List User Stories with state and child counts.", { ...board, ...paging, ...filters, ...version }, ["board_slug"]),
   definition("get_userstory", true, "Read Story high-level contract and paginated children, including completed tasks.", { ...identity, ...paging, include_deleted:{ type:"boolean" } }, ["board_slug", "id"]),
   definition("list_agents", true, "List actual PKM Chat names/IDs/URLs and recorded external owner IDs for this Board; assignment starts no Agent.", { ...board, ...paging, query:string }, ["board_slug"]),
-  definition("add_workitem", false, "Create a Planning task. Optional description/icon/collaboratorIds grant no ownership or permissions. Explicit monitoring requires until (UTC timestamp) or endCondition; no scheduler or automatic completion.", { ...board, ...version, item:newItem }, ["board_slug", "expected_digest", "item"]),
-  definition("update_workitem", false, "Patch task contract/schedule/dependencies. clear_fields removes optional metadata; state/owner/audit use dedicated APIs. reason is required.", { ...writeIdentity, patch, clear_fields:strings, ...reason }, [...writeRequired, "patch", "reason"]),
+  definition("add_workitem", false, "Create a Planning task. Optional developmentKind direction/feature/idea/task enrolls an arbitrary-depth hierarchy: explicit projectId and same-Board, same-project enrolled parentId/dependencies required. Legacy kind stays Task. Optional description/icon/collaboratorIds grant no ownership or permissions. Explicit monitoring requires until (UTC timestamp) or endCondition; no scheduler or automatic completion.", { ...board, ...version, item:newItem }, ["board_slug", "expected_digest", "item"]),
+  definition("update_workitem", false, "Patch task contract/schedule/dependencies or developmentKind direction/feature/idea/task; enrolled edges require the same explicit projectId. clear_fields removes optional metadata only when hierarchy remains valid; use move_workitem for parent changes. State/owner/audit use dedicated APIs. reason is required.", { ...writeIdentity, patch, clear_fields:strings, ...reason }, [...writeRequired, "patch", "reason"]),
   definition("delete_workitem", false, "Soft-delete task with reason; reject live dependent references. Audit remains.", { ...writeIdentity, ...reason }, [...writeRequired, "reason"]),
   definition("restore_workitem", false, "Restore deleted task with reason; parent and dependencies must be live.", { ...writeIdentity, ...reason }, [...writeRequired, "reason"]),
-  definition("move_workitem", false, "Change parent Story; omit story_id to move to Unassigned. State/owner preserved.", { ...writeIdentity, story_id:string, ...reason }, [...writeRequired, "reason"]),
-  definition("add_userstory", false, "Create an independent Planning User Story contract.", { ...board, ...version, item:newItem }, ["board_slug", "expected_digest", "item"]),
+  definition("move_workitem", false, "Change parent Story, or enrolled same-project Work Item at any depth using story_id. Omit story_id to remove the parent. Legacy/enrolled hierarchies cannot mix. State/owner preserved.", { ...writeIdentity, story_id:string, ...reason }, [...writeRequired, "reason"]),
+  definition("add_userstory", false, "Create an independent Planning User Story contract. Explicit developmentKind direction/feature/idea/task and projectId opt into the same enrolled hierarchy as Work Items, allowing an enrolled same-project parentId without changing legacy kind.", { ...board, ...version, item:newItem }, ["board_slug", "expected_digest", "item"]),
   definition("update_userstory", false, "Patch Story contract/schedule; no ownership, lifecycle, reviewer or audit overrides.", { ...writeIdentity, patch, clear_fields:strings, ...reason }, [...writeRequired, "patch", "reason"]),
   definition("delete_userstory", false, "Soft-delete Story with reason; reject live children or dependents.", { ...writeIdentity, ...reason }, [...writeRequired, "reason"]),
   definition("restore_userstory", false, "Restore soft-deleted Story without restoring children automatically.", { ...writeIdentity, ...reason }, [...writeRequired, "reason"]),

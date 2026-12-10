@@ -17,6 +17,7 @@ test("source fixtures use the consolidated Backend beside the Extension, not a n
   const environment = sourceEnvironment(repositoryRoot);
   assert.equal(environment.PKM_TEST_DIST, path.join(repositoryRoot, "dist"));
   assert.equal(environment.PKM_TEST_NEXT_DIST, path.resolve(repositoryRoot, "..", "dist"));
+  assert.equal(environment.PKM_NODE_EXECUTABLE, process.execPath);
 });
 
 function context(t) {

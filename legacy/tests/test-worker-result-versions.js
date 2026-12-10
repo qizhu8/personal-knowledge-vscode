@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { ApiChatStore, apiChatHarnessSnapshot, apiChatSessionHarnessSnapshot, verifyHarnessArtifacts } = require("../dist/chat/api-chat-store");
-const { workerResultVersion, readWorkerResultVersion, workerEvidenceState, assertCurrentWorkerEvidence } = require("../dist/chat/worker-result-versions");
+const { workerHandoff, workerResultVersion, readWorkerResultVersion, workerEvidenceState, assertCurrentWorkerEvidence } = require("../dist/chat/worker-result-versions");
 const { createHarnessReportTool } = require("../dist/chat/chat-harness-records");
 const { prepareWorkGoal, reportWork, workGoalInputs, rootWorkCriterion } = require("../dist/chat/chat-work-goal");
 const { build } = require("../src/webview/agent-harness");
@@ -72,6 +72,59 @@ function addDescendant(f, manager, depth = 1) {
   cite();
   return { worker, record, cite };
 }
+
+test("pinned blocked handoffs remain diagnostic while readiness and version checks stay strict", t => {
+  const f = fixture(t);
+  const input = { id:randomUUID(), role:"user", status:"complete", content:"Please fix the assigned task." };
+  f.worker.messages.unshift(input);
+  f.worker.messages.at(-1).inputId = input.id;
+  prepareWorkGoal(f.worker, input.id, input.content, "a".repeat(64));
+  f.worker.workGoal.status = "blocked";
+  f.store.save(f.worker);
+  const version = workerResultVersion(f.manager, f.record, f.worker);
+  const result = workerHandoff(f.manager, f.record, f.worker, false, version.sha256);
+  assert.equal(result.ready, false);
+  assert.deepEqual(result.workerVersion, version);
+  assert.throws(() => workerHandoff(f.manager, f.record, f.worker, true, version.sha256), /not ready/);
+  assert.equal(f.worker.workGoal.status, "blocked");
+  assert.equal(f.worker.workGoal.acceptance[0].verified, false);
+  f.worker.messages.at(-1).content += " changed";
+  assert.throws(() => workerHandoff(f.manager, f.record, f.worker, false, version.sha256), /version changed/);
+});
+
+test("failed pre-inference attempts remain readable without borrowing another attempt or certifying acceptance", t => {
+  const f = fixture(t), oldVersion = workerResultVersion(f.manager, f.record, f.worker);
+  f.record.status = "failed";
+  f.record.error = "Model discovery timed out before inference.";
+  f.worker.workerActivity.state = "failed";
+  f.worker.messages[0].progress.attemptId = randomUUID();
+  f.worker.progress.attemptId = f.worker.messages[0].progress.attemptId;
+  const result = workerHandoff(f.manager, f.record, f.worker);
+  assert.equal(result.ready, false);
+  assert.equal(result.resultAvailable, false);
+  assert.equal(result.workerVersion, undefined);
+  assert.equal(result.effects, "unknown");
+  assert.match(result.note, /No assistant result/);
+  assert.equal(f.record.unavailableAttemptId, f.record.attemptId);
+  assert.throws(() => workerHandoff(f.manager, f.record, f.worker, true), /not ready/);
+  assert.throws(() => workerHandoff(f.manager, f.record, f.worker, false, oldVersion.sha256), /version changed/);
+  assert.throws(() => workerHandoff({ ...f.manager, id:randomUUID() }, f.record, f.worker), /different manager/);
+  assert.equal(workerEvidenceState([{ name:"read_chat_result", status:"complete", result:JSON.stringify(result) }],
+    f.manager.id, f.read).status, "unavailable");
+  f.worker.workerActivity.state = "completed";
+  assert.throws(() => workerHandoff(f.manager, f.record, f.worker), /attempt is unavailable/,
+    "a prior unavailable marker cannot excuse a missing completed result");
+  f.worker.workerActivity.state = "failed";
+  f.store.save(f.manager);
+  f.worker.workerActivity = undefined;
+  f.store.save(f.worker);
+  const savedRecord = f.store.load(f.manager.id, false).messages.at(-1).delegations[0];
+  const reread = workerHandoff(f.manager, savedRecord, f.store.load(f.worker.id, false));
+  assert.equal(reread.resultAvailable, false, "diagnostic identity survives release and reload");
+  assert.equal(reread.workerVersion, undefined);
+  assert.throws(() => workerHandoff(f.manager, { ...savedRecord, unavailableAttemptId:undefined }, f.worker),
+    /attempt is unavailable/, "unmarked missing evidence remains an error");
+});
 
 test("grandchild changes invalidate ancestor validation despite unchanged intermediate result bytes", async t => {
   const f = fixture(t), child = addDescendant(f, f.worker);
@@ -363,6 +416,7 @@ test("production Host report callback and native snapshot reader recheck current
   let assertions = 0;
   const host = { assertCurrentWorkerEvidence, readWorkerResultVersion, path, chat:f.manager, reply:f.reply, executionContext:{},
     getStorePath:() => f.directory, assertRunnable() { assertions++; } };
+  host.runtime = { knowledgeRoot: () => f.directory };
   vm.runInNewContext(ts.transpileModule(`globalThis.verify = ${verify};`, { compilerOptions:{ target:ts.ScriptTarget.ES2022 } }).outputText, host);
   host.verify([call]); assert.equal(assertions, 1);
   await f.report("start"); await f.report("complete", [call.id]);

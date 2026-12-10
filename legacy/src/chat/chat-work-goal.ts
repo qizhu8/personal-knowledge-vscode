@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "crypto";
+import { validExecutionContext } from "./execution-context";
 import type { ApiConversation, ChatMessage } from "./api-chat-store";
 import { activeTaskContextCheckpoint } from "./task-context-checkpoint";
 import { assertCurrentWorkerEvidence, type WorkerVersionReader } from "./worker-result-versions";
@@ -188,11 +189,23 @@ export function prepareWorkGoal(chat: ApiConversation, inputId: string, text: st
   const explicit = startsNewGoal || delegation || resumeWork.test(text) || !!unfinished && finishUnfinishedWork.test(text);
   if (!explicit && !(unfinished && previous.status === "active" && !explanatory.test(text)) && !answer) return;
   if (unfinished) {
-    if (previous.executionDigest !== executionDigest) throw new Error("The unfinished goal belongs to another execution context. Resume it in its original context; it was not retargeted.");
+    const reloaded = previous.executionDigest !== executionDigest;
+    if (reloaded) {
+      const input = chat.messages.find(message => message.id === inputId && message.role === "user");
+      const destination = input?.executionContext;
+      const sameScopeResume = resumeWork.test(text) && !explanatory.test(text) && input?.content === text
+        && !input.workerEventIds?.length && !input.fromChatId
+        && validExecutionContext(destination) && destination.digest === executionDigest
+        && chat.messages.some(message => message.role === "user" && validExecutionContext(message.executionContext)
+          && message.executionContext.digest === previous.executionDigest
+          && message.executionContext.contextId === destination.contextId
+          && message.executionContext.permissionMode === destination.permissionMode);
+      if (!sameScopeResume) throw new Error("The unfinished goal belongs to another execution context. Resume it in its original context; it was not retargeted.");
+    }
     if (["paused", "interrupted"].includes(previous.status) && !explicit) return;
-    const reason: WorkGoalTransitionReason = ["paused", "interrupted"].includes(previous.status) ? "user_resumed"
+    const reason: WorkGoalTransitionReason = reloaded || ["paused", "interrupted"].includes(previous.status) ? "user_resumed"
       : ["needs_input", "blocked"].includes(previous.status) ? "user_answered" : "user_followup";
-    chat.workGoal = recordWorkGoalTransition({ ...previous, attemptInputId: inputId,
+    chat.workGoal = recordWorkGoalTransition({ ...previous, executionDigest, attemptInputId: inputId,
       phase: "locating",
       acceptance: previous.acceptance.map(item => ({ ...item, verified: false, evidenceCallIds: [] })),
       reason: undefined, nextAction: undefined }, "active", reason, inputId);
@@ -230,20 +243,26 @@ Choose the next authorized action yourself; do not ask the user to supervise ord
 Use report_work to record acceptance criteria and continue/resolved/blocked/needs_input. Resolved requires each criterion verified with actual current-attempt evidence. These remain agent claims, not independent certification.
 session_info, report_work, finish_debug, and record_harness IDs are not acceptance evidence; correct rejected reports before claiming recorded success.
 At the first report establish a compact contract (scope, nonGoals, stopWhen) and phase (locating, implementing, verifying, delivering). The contract records the existing authorization, never expands it. Advance acceptance with evidence, not narration. Once all required checks pass, report resolved and deliver; do not start optional improvements.
-Do not spend a separate tool round reporting that work is about to begin. For a small bounded task, the first report can be the final resolved/blocked/needs_input report with its contract and evidence. Use the sourceInputIds and acceptance criteria already present here; call session_info only when current evidence identities or changed requirements are missing. Reserve time to report the outcome before the tool-round budget ends.
+Do not spend a separate tool round reporting that work is about to begin. For a small bounded task, the first report can be the final resolved/blocked/needs_input report with its contract and evidence. The Host can bind all sourceInputIds captured for this attempt automatically; omit the field rather than copying opaque IDs. Explicit IDs must still match exactly, and changed requirements invalidate the captured scope. Use the acceptance criteria already present here; call session_info only when current evidence identities or changed requirements are missing. Reserve time to report the outcome before the tool-round budget ends.
 Batch independent read/search calls in one model response. Only Host-annotated parallel reads overlap; writes, commands and unknown tools are ordered barriers. Do not mix a read that depends on a preceding result into an independent batch. Prepare tests independently, but final validation must use a ready, version-pinned implementation handoff. Do not poll independent workers.
 Copy EVERY existing acceptance criterion verbatim from the current work objective (or session_info.workGoal.acceptance when a refresh is needed), including the original-objective criterion; append new criteria rather than replacing the list. Explicitly report each criterion's verified state and current-attempt evidenceCallIds. Leave unmet criteria unverified; never infer that specific subcriteria automatically verify the original objective.
 If only part is done, record continue with the next action and keep working. For a genuine blocker, name the exact missing input/permission/external result and leave unverified criteria open.
 Cancellation/interruption disarms work: never replay uncertain effects. A resumed attempt must inspect recorded effects before repeating any operation. Existing permission, context, queue, worker and budget guards still apply.`;
 }
 
-export function reportWork(chat: ApiConversation, reply: ChatMessage, args: Record<string, unknown>, readWorker?: WorkerVersionReader): string {
+export function reportWork(chat: ApiConversation, reply: ChatMessage, args: Record<string, unknown>, readWorker?: WorkerVersionReader,
+  capturedSourceInputIds?: readonly string[]): string {
   const goal = chat.workGoal;
   if (!goal || goal.attemptInputId !== reply.inputId || goal.status === "paused" || goal.status === "interrupted") throw new Error("No active work objective belongs to this attempt.");
+  const sourceInputIds = workGoalInputs(chat);
+  if (capturedSourceInputIds !== undefined && JSON.stringify(capturedSourceInputIds) !== JSON.stringify(sourceInputIds)) {
+    throw new Error("User requirements changed after dispatch. Resume this same goal with current inputs before reporting; no work state was changed.");
+  }
+  const reportedSourceInputIds = args.sourceInputIds === undefined ? capturedSourceInputIds : args.sourceInputIds;
   if (!["continue", "resolved", "blocked", "needs_input"].includes(String(args.status))
     || typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 2000
-    || !Array.isArray(args.sourceInputIds) || JSON.stringify(args.sourceInputIds) !== JSON.stringify(workGoalInputs(chat))) {
-    throw new Error("Report an outcome, a concrete reason and all ordered sourceInputIds from session_info.workGoal.");
+    || !Array.isArray(reportedSourceInputIds) || JSON.stringify(reportedSourceInputIds) !== JSON.stringify(sourceInputIds)) {
+    throw new Error(`Report an outcome, a concrete reason and all ordered sourceInputIds from session_info.workGoal. Expected IDs (first 32 of ${sourceInputIds.length}): ${JSON.stringify(sourceInputIds.slice(0, 32))}.${sourceInputIds.length > 32 ? " This list is incomplete; read session_info.workGoal.sourceInputIds for the full list." : " Copy these IDs exactly."} No work state was changed.`);
   }
   const acceptance = args.acceptance;
   const missingCriteria = goal.acceptance.filter(previous => !Array.isArray(acceptance)
@@ -282,7 +301,7 @@ export function reportWork(chat: ApiConversation, reply: ChatMessage, args: Reco
     : args.status === "resolved" ? "agent_claimed_resolved"
       : args.status === "blocked" ? "agent_blocked" : "agent_needs_input";
   chat.workGoal = recordWorkGoalTransition(candidate, candidate.status, reason);
-  return JSON.stringify({ recorded: true, goal: candidate, agentClaimNotIndependentCertification: true });
+  return JSON.stringify({ recorded: true, goal: candidate, sourceInputIds, agentClaimNotIndependentCertification: true });
 }
 
 export function workEvidenceKey(reply: ChatMessage): string {

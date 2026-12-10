@@ -34,6 +34,8 @@ if (rehearsal) {
     env.PKM_PACKAGE_PREBUILT = "1";
   }
   run(npm, ["--prefix", core, "run", "build"]);
+  run(process.execPath, [path.join(__dirname, "package-caffeinate.js")]);
+  run(process.execPath, [path.join(__dirname, "postbuild.js")]);
   let staged = false;
   try {
     require("../../scripts/stage-runtime.cjs").stage(path.join(root, "next-runtime"), {

@@ -151,6 +151,7 @@ async function hostChild(options) {
 
 async function main() {
   const runtimeRoot = path.join(__dirname, `.runtime-pkm-service-${process.pid}`);
+  process.env.PKM_SERVICE_TEST_BACKEND_DIRECTORY = path.join(runtimeRoot, "account-backend");
   const clients = new Set();
   const children = new Set();
   const descriptors = [];
@@ -208,8 +209,14 @@ async function main() {
     fs.rmSync(probe);
     console.log(`Native fsync probe: platform=${process.platform} runtime=${process.execPath} version=${process.version} readonly=${readonlyResult} writable=succeeded`);
     const persistenceOptions = optionsFor("persistence");
-    const hosts = await Promise.all([launchHost(persistenceOptions), launchHost(persistenceOptions)]);
+    const parallelOptions = optionsFor("parallel-root");
+    const hosts = await Promise.all([launchHost(persistenceOptions), launchHost(persistenceOptions), launchHost(parallelOptions)]);
     assert.strictEqual(hosts[0].daemonPid, hosts[1].daemonPid, "concurrent independent host processes must create one daemon");
+    assert.notStrictEqual(hosts[0].daemonPid, hosts[2].daemonPid, "Root-specific Sync workers remain isolated children");
+    const account = await require(path.join(buildRoot, "runtime", "account-backend.js")).inspectAccountBackend();
+    assert.strictEqual(account.roots.length, 2, "one account Backend supervises both independent Roots");
+    assert.deepStrictEqual(new Set(account.roots.map(record => record.pid)), new Set(hosts.map(host => host.daemonPid)));
+    assert(!hosts.some(host => host.child.pid === account.pid || host.daemonPid === account.pid));
     assert.notStrictEqual(hosts[0].daemonPid, process.pid);
     assert.notStrictEqual(hosts[0].daemonPid, hosts[0].child.pid);
     const descriptor = readMetadata(persistenceOptions);
@@ -518,8 +525,8 @@ async function main() {
     const executionsBeforeBackoff = fixtureExecutionCount;
     await fixtureClient.configure([automaticAuthenticationTarget]);
     await until(() => fixtureClient.snapshot().fixture?.nextSyncAt, "persisted authentication retry deadline");
-    assert.equal(Date.parse(fixtureClient.snapshot().fixture.nextSyncAt) - Date.parse(authenticationFailure.at), 15 * 60_000,
-      "the real independent service preserves fifteen-minute authentication backoff over RPC after three failures");
+    assert.equal(Date.parse(fixtureClient.snapshot().fixture.nextSyncAt) - Date.parse(authenticationFailure.at), 2 * 60_000,
+      "the real independent service preserves the configured cadence for local credential-channel failures over RPC after three failures");
     assert.equal(await fixtureClient.request("fixture", "configuration"), false);
     await fixtureClient.notifyContentChanged();
     await wait(100);
@@ -764,6 +771,8 @@ async function main() {
       }
     }
     for (const client of clients) client.dispose();
+    const backend = require(path.join(buildRoot, "runtime", "account-backend.js"));
+    await backend.inspectAccountBackend(true);
     fs.rmSync(runtimeRoot, { recursive: true, force: true });
   }
 }

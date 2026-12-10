@@ -2,7 +2,6 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import * as net from "net";
-import { spawn } from "child_process";
 import { createHash, randomUUID } from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import {
@@ -22,6 +21,11 @@ import { GitHubSyncContentRepairError } from "../sync/github-sync-content-repair
 import { readInstalledExtensionBuild, readInstalledExtensionRuntime } from "./extension-host-runtime";
 import { managedWriterAdmissionState, withManagedWriterOperation } from "./managed-writer-session";
 import { startServiceBrowserTranscript } from "./pkm-service-browser-transcript";
+import {
+  serviceProcessAlive as alive, ownedServicePath as owned, privateServiceDirectory as privateDirectory,
+  privateServiceFile as privateFile, withServiceLifecycleLock,
+} from "./service-private-state";
+import { launchAccountBackendChild } from "./account-backend";
 
 export const PKM_SERVICE_PROTOCOL = "pkm-github-sync/1";
 const SERVICE_METHODS = ["health", "register", "drain", "configure", "request", "report",
@@ -126,35 +130,11 @@ interface WireMessage {
 }
 
 function delay(ms: number): Promise<void> { return new Promise(resolve => setTimeout(resolve, ms)); }
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error: any) { return error?.code === "EPERM"; }
-}
 function validVersion(version: unknown): version is string {
   return typeof version === "string" && compareVersionOrder(version, version) === 0;
 }
 function account(): string {
   return process.getuid ? String(process.getuid()) : os.userInfo().username;
-}
-function owned(file: string, directory = false): fs.Stats {
-  const stat = fs.lstatSync(file);
-  if (stat.isSymbolicLink() || (directory && !stat.isDirectory())
-    || (process.getuid && stat.uid !== process.getuid())) {
-    throw new Error("PKM service path is not owned by the current account or is a symbolic link.");
-  }
-  return stat;
-}
-function privateDirectory(directory: string): void {
-  try { fs.mkdirSync(directory, { mode: 0o700 }); }
-  catch (error: any) { if (error?.code !== "EEXIST") throw error; }
-  owned(directory, true);
-  if (process.platform !== "win32") fs.chmodSync(directory, 0o700);
-}
-function privateFile(file: string): void {
-  const stat = owned(file);
-  if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) {
-    throw new Error("PKM service metadata/result is not a private regular file.");
-  }
 }
 
 export function pkmServiceIdentity(options: PkmServiceBootOptions): ServiceIdentity {
@@ -475,36 +455,7 @@ async function compatiblePeer(metadata: EndpointMetadata, version: string): Prom
 }
 
 async function lifecycleLock<T>(identity: ServiceIdentity, action: () => Promise<T>, lockName = "lifecycle.lock"): Promise<T> {
-  const directory = path.join(identity.serviceDirectory, lockName);
-  const recordPath = path.join(directory, "owner.json");
-  const nonce = randomUUID(), deadline = Date.now() + LONG_TIMEOUT + SHORT_TIMEOUT;
-  while (true) {
-    try {
-      fs.mkdirSync(directory, { mode: 0o700 });
-      fs.writeFileSync(recordPath, JSON.stringify({ pid: process.pid, nonce }), { mode: 0o600, flag: "wx" });
-      break;
-    } catch (error: any) {
-      if (error?.code !== "EEXIST") throw error;
-      const stat = owned(directory, true);
-      let owner: { pid: number; nonce: string } | undefined;
-      try { privateFile(recordPath); owner = JSON.parse(fs.readFileSync(recordPath, "utf8")); }
-      catch (failure: any) { if (failure?.code !== "ENOENT") throw failure; }
-      // Never expire a lock while its owner is alive, including long idle-upgrade drains.
-      if (owner && Number.isSafeInteger(owner.pid) && owner.pid > 0 && !alive(owner.pid)) {
-        fs.rmSync(directory, { recursive: true });
-      } else if (!owner && Date.now() - stat.mtimeMs > SHORT_TIMEOUT) {
-        fs.rmdirSync(directory);
-      } else if (Date.now() >= deadline) throw new Error("PKM service lifecycle lock timed out.");
-      else await delay(50);
-    }
-  }
-  try { return await action(); }
-  finally {
-    try {
-      const owner = JSON.parse(fs.readFileSync(recordPath, "utf8"));
-      if (owner.nonce === nonce) { fs.unlinkSync(recordPath); fs.rmdirSync(directory); }
-    } catch { /* A subsequent start will recover a dead owner, without stealing a live lock. */ }
-  }
+  return withServiceLifecycleLock(identity.serviceDirectory, action, lockName);
 }
 function cleanupEndpoint(identity: ServiceIdentity, metadata: EndpointMetadata): void {
   if (alive(metadata.pid)) throw new Error("Refusing to unlink a live PKM service endpoint.");
@@ -574,40 +525,39 @@ async function ensureService(options: PkmServiceClientOptions): Promise<RpcPeer>
     }
     const entry = boot.serviceEntryPath || path.join(__dirname, "pkm-service-entry.js");
     if (!fs.statSync(entry).isFile()) throw new Error("Bundled PKM service entry is missing.");
-    const logPath = path.join(identity.serviceDirectory, "service.log");
-    if (fs.existsSync(logPath)) privateFile(logPath);
-    const log = fs.openSync(logPath, "a", 0o600);
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(process.execPath, [entry, JSON.stringify({
+    const child = await launchAccountBackendChild({
+      root: identity.knowledgeRoot, subsystem: "sync", command: fs.realpathSync(process.execPath),
+      args: [fs.realpathSync(entry), JSON.stringify({
         globalStoragePath: identity.globalStoragePath, knowledgeRoot: identity.knowledgeRoot,
         stateDirectory: identity.stateDirectory, extensionVersion: boot.extensionVersion,
         serviceEntryPath: entry,
-      })], {
-        detached: true, windowsHide: true, stdio: ["ignore", log, log],
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        cwd: path.dirname(entry),
-      });
-    } finally { fs.closeSync(log); }
+      })],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, cwd: fs.realpathSync(path.dirname(entry)),
+      log: path.join(identity.serviceDirectory, "service.log"),
+    });
     let failure: Error | undefined;
     child.on("error", error => { failure = error; });
-    child.unref();
-    const deadline = Date.now() + SHORT_TIMEOUT;
-    while (Date.now() < deadline) {
-      if (failure) throw failure;
-      if (child.exitCode !== null) throw new Error("PKM service failed to start; inspect the private service log.");
-      existing = readMetadata(identity);
-      if (existing) {
-        const peer = await compatiblePeer(existing, options.extensionVersion);
-        try {
-          const health = await peer.request("health");
-          if (health.pid !== existing.pid || health.nonce !== existing.nonce || health.extensionVersion !== boot.extensionVersion) throw new Error("PKM service startup identity mismatch.");
-          return peer;
-        } catch (error) { peer.close(); throw error; }
+    try {
+      const deadline = Date.now() + SHORT_TIMEOUT;
+      while (Date.now() < deadline) {
+        if (failure) throw failure;
+        if (child.exitCode !== null) throw new Error("PKM service failed to start; inspect the private service log.");
+        existing = readMetadata(identity);
+        if (existing) {
+          const peer = await compatiblePeer(existing, options.extensionVersion);
+          try {
+            const health = await peer.request("health");
+            if (health.pid !== existing.pid || health.nonce !== existing.nonce || health.extensionVersion !== boot.extensionVersion) throw new Error("PKM service startup identity mismatch.");
+            return peer;
+          } catch (error) { peer.close(); throw error; }
+        }
+        await delay(40);
       }
-      await delay(40);
+      throw new Error("PKM service startup timed out. No second daemon was started.");
+    } finally {
+      child.disconnect();
+      child.unref();
     }
-    throw new Error("PKM service startup timed out. No second daemon was started.");
   });
 }
 

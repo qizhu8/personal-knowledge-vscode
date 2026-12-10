@@ -50,8 +50,21 @@ test("compact native tools reduce schemas, preserve selected leaves and retain e
   const write = compact.find(tool => tool.name === "capability_call"), read = compact.find(tool => tool.name === "capability_read");
   const args = { operation: "todo.workitem.claim", version: 1,
     arguments: { board_slug: "Board", id: "task", expected_digest: "0".repeat(64) } };
-  await assert.rejects(read.execute(args, new AbortController().signal), { code: "ACCESS_DENIED" });
+  await assert.rejects(read.execute(args, new AbortController().signal), error => {
+    assert.equal(error.code, "ACCESS_DENIED");
+    assert.match(error.message, /todo\.workitem\.claim is mutating; use capability_call/);
+    assert.match(error.message, /No operation was executed/);
+    return true;
+  });
   assert.equal(invoked, 0);
+  const readOperation = todoCapabilities.find(item => item.readOnly);
+  await assert.rejects(write.execute({ operation:readOperation.id, version:1, arguments:{} },
+    new AbortController().signal), error => {
+    assert.equal(error.code, "ACCESS_DENIED");
+    assert.match(error.message, /is read-only; use capability_read/);
+    return true;
+  });
+  assert.equal(invoked, 0, "wrong dispatch never reaches validation or the original leaf");
   await assert.rejects(write.execute(args, new AbortController().signal), /Leaf approval declined/);
   assert.equal(invoked, 1);
   const selected = capabilityTools([leaves[0]], todoCapabilities, true);
@@ -62,6 +75,24 @@ test("compact native tools reduce schemas, preserve selected leaves and retain e
   await assert.rejects(write.execute(args, cancelled.signal), { code: "CANCELLED" });
   assert.equal(invoked, 1);
   console.log(JSON.stringify({ pilotLegacySchemaBytes: measure(leaves), compactSchemaBytes: measure(compact), legacyTools: leaves.length, compactTools: compact.length }));
+});
+
+test("empty multi-tool searches suggest separate enabled queries without broadening matches or scope", () => {
+  const leaves = ["list_chats", "assign_workers", "read_chat_result"].map(name => ({
+    name, description: name, parameters: { type: "object" }, execute: async () => "unused",
+  }));
+  const registry = new CapabilityRegistry(nativeToolCapabilities(leaves, []));
+  const result = registry.discover({ query: "list_chats assign_workers spawn_workers read_chat_result" }, true);
+  assert.equal(result.total, 0, "Whitespace still means all terms, not alternative operations");
+  assert.deepEqual(result.operations, []);
+  assert.deepEqual(result.suggestedQueries, ["list_chats", "assign_workers", "read_chat_result"]);
+  for (const query of result.suggestedQueries) {
+    assert.equal(registry.discover({ query }, true).operations[0].transportName, query);
+  }
+  assert.equal(registry.discover({ path: "todo", query: "list_chats assign_workers" }, true).suggestedQueries, undefined,
+    "Suggestions cannot disclose operations outside the requested scope");
+  assert.equal(registry.discover({ query: "spawn_workers" }, true).suggestedQueries, undefined,
+    "Disabled or absent operations are never suggested");
 });
 
 test("shared capability dispatch preserves real Todo CAS, task ownership and acceptance authority", async t => {

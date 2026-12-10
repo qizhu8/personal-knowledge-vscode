@@ -38,8 +38,9 @@ export function nativeChatHarnessSnapshot(value: Json, sessionId: string, fullRe
       });
     }
   }
-  const chat = { ...(workerId ? {} : record.nativeChat), ...metadata, version: 1, sessionId, messages,
-    permissionMode: "read-only", queuedInputs: [], portalCommands: [], portalTransfers: [],
+  const base = { ...(workerId ? {} : record.nativeChat), ...metadata };
+  const chat = { ...base, version: 1, sessionId, messages,
+    permissionMode: "read-only", queuedInputs: base.queuedInputs || [], portalCommands: [], portalTransfers: [],
     ...(messages.at(-1)?.progress ? { progress: messages.at(-1).progress } : {}) };
   delete chat.messageHistory;
   const projected = { ...record, task: title, nativeChat: chat };

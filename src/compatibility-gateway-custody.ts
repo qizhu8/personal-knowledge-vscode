@@ -6,11 +6,42 @@ import { assertOriginalMcpBrokerDirectory, originalMcpBrokerProcessPin } from ".
 import { originalMcpPrivateBytes } from "./original-mcp-root-custody.js";
 import { acquireSharedManagerControlGuard } from "./shared-manager-control.js";
 
+type ExternalRetirementProof = {
+  schema: "pkm.compatibility-external-retirement/v1";
+  participantId: string;
+  process: ReturnType<typeof originalMcpBrokerProcessPin>;
+  backendDrainConfirmed: true;
+  processDrainInferred: false;
+  automaticReplay: false;
+};
+export type ExternalParticipantRetirement = ExternalRetirementProof & (
+  { reason: "external-process-exited-with-no-outstanding-work" }
+  | { reason: "external-join-failed-before-relay-publication"; relayPublished: false }
+);
+
 export interface LegacySharedFence {
   readonly root: string;
   readonly mode: "shared";
   assertHeld(): void;
   release(): void;
+}
+
+function assertNoPendingCustody(entries: readonly string[], live: boolean): void {
+  if (entries.includes("owner-pending.json") || live
+    && entries.some(name => name.startsWith("cold-pending-") || name.startsWith("original-pending-")))
+    throw new Error("Original compatibility custody requires explicit recovery; no adapter was started.");
+}
+
+/** Read-only startup rejection; actual admission still rechecks under its custody guard. */
+export async function assertCompatibilityGatewayStartAvailable(root: string): Promise<void> {
+  let entries: string[];
+  try { entries = await readdir(join(root, ".pkm/state/compatibility-gateway")); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  await compatibilityGatewayRootDirectory(root);
+  assertNoPendingCustody(entries, true);
 }
 
 export async function compatibilityGatewayRootDirectory(root: string, create = false) {
@@ -41,9 +72,7 @@ async function acquireRoute(root: string, mode: "live" | "cold",
     const { directory, identity } = await compatibilityGatewayRootDirectory(root, true);
     guard = await acquireSharedManagerControlGuard(join(directory, "owner.guard"), mode === "live" ? "exclusive" : "shared");
     const existing = await readdir(directory);
-    if (existing.includes("owner-pending.json") || mode === "live"
-      && existing.some(name => name.startsWith("cold-pending-") || name.startsWith("original-pending-")))
-      throw new Error("Original compatibility custody requires explicit recovery; no adapter was started.");
+    assertNoPendingCustody(existing, mode === "live");
     const owner = randomUUID();
     const evidenceDirectory = join(directory, `evidence-${owner}`);
     await mkdir(evidenceDirectory, { mode: 0o700 });
@@ -101,9 +130,16 @@ async function acquireRoute(root: string, mode: "live" | "cold",
           owner, id, category, label, process: processPin });
         return id;
       },
-      async completeRecoveryEvidence(id: string) {
+      async completeRecoveryEvidence(id: string, retirement?: ExternalParticipantRetirement) {
         if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid recovery evidence identity.");
-        await record(`${id}.end.json`, { schema: "pkm.compatibility-recovery-event/v1", owner, id });
+        if (retirement) {
+          const begin = JSON.parse(originalMcpPrivateBytes(join(evidenceDirectory, `${id}.begin.json`), 4096).toString());
+          if (begin.category !== "participant" || begin.label !== `peer:${retirement.participantId}`
+            || JSON.stringify(begin.process) !== JSON.stringify(retirement.process))
+            throw new Error("External retirement does not match the admitted participant.");
+        }
+        await record(`${id}.end.json`, { schema: "pkm.compatibility-recovery-event/v1", owner, id,
+          ...(retirement ? { retirement } : {}) });
         pendingEvidence.delete(id);
       },
       assertHeld() {

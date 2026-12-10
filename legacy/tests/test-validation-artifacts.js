@@ -240,6 +240,7 @@ test("production Host capture enforces trust, dirty editors and execution-contex
     chat:f.chat, reply:f.reply, executionContext:{}, executionRoots:[{ scheme:"file", fsPath:f.directory }],
     assertRunnable() { checked++; },
     vscode:{ workspace:{ isTrusted:true, textDocuments:[] } } };
+  host.runtime = { isTrusted: () => host.vscode.workspace.isTrusted, native: () => host.vscode };
   vm.runInNewContext(ts.transpileModule(`globalThis.capture = ${callback};`,
     { compilerOptions:{ target:ts.ScriptTarget.ES2022 } }).outputText, host);
   const versions = await host.capture([{ path:"output.txt", workspace:0 }], signal());

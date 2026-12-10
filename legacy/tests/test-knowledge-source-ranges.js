@@ -254,6 +254,12 @@ test("Script root escapes fail explicitly while a linked Knowledge Root retains 
     fs.symlinkSync(actual, linked, "dir");
     setStorePath(linked); storage.setStorePath(linked);
     assert.equal(JSON.parse(readChatKnowledge("pkm_read", "script", "fixture.py")).content, "text only");
+    const replacement = path.join(directory, "replacement");
+    fs.mkdirSync(path.join(replacement, "scripts"), { recursive:true });
+    fs.writeFileSync(path.join(replacement, "scripts", "fixture.py"), "wrong root");
+    fs.unlinkSync(linked); fs.symlinkSync(replacement, linked, "dir");
+    assert.equal(JSON.parse(readChatKnowledge("pkm_read", "script", "fixture.py")).content, "text only",
+      "Retargeting the original alias must not change the root admitted by storage");
     fs.renameSync(path.join(actual, "scripts"), path.join(actual, "elsewhere"));
     fs.symlinkSync(path.join(actual, "elsewhere"), path.join(actual, "scripts"), "dir");
     assert.throws(() => readChatKnowledge("pkm_search", "script", "fixture"), /Script root resolves outside/);

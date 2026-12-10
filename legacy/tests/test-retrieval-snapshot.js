@@ -6,6 +6,44 @@ const path = require("path");
 const { createRetrievalSnapshot } = require("../dist/retrieval/retrieval-snapshot.js");
 const storage = require("../dist/knowledge/storage.js");
 const extension = fs.readFileSync(path.join(__dirname, "..", "src", "extension.ts"), "utf8");
+{
+  const ts = require("typescript"), vm = require("vm"), { createHash } = require("crypto");
+  const ast = ts.createSourceFile("extension.ts", extension, ts.ScriptTarget.Latest, true);
+  const declaration = ast.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "retrievalSkillRows");
+  assert(declaration);
+  const rows = [{ name: "One", _key: "Folder/one", category: "Folder" }, { name: "Two", _key: "two" }];
+  const details = [{ skill: { content: "attached content", knowledgeId: "knowledge_one" }, path: "/fixture/skills/Folder/one.md" },
+    { skill: { content: "plain content", knowledgeId: "knowledge_two" }, path: "/fixture/skills/two.md" }];
+  let bulkReads = 0;
+  const sandbox = vm.createContext({
+    path, createHash, getStorePath: () => "/fixture", skillList: () => rows,
+    skillDetailsWithPaths: names => {
+      assert.deepStrictEqual(Array.from(names), rows.map(row => row.name));
+      bulkReads++;
+      return details;
+    },
+    skillGet: () => { throw new Error("Per-item full-store lookups must not return."); },
+    knowledgeFilePath: () => { throw new Error("Per-item full-store lookups must not return."); },
+    referencedMarkdownAssets: (root, area, relative, content) => {
+      assert.strictEqual(root, "/fixture");
+      assert.strictEqual(area, "skills");
+      if (content !== "attached content") return [];
+      assert.strictEqual(relative, "Folder/one.md");
+      return [{ path: "Folder/one.assets/image.png", digest: "asset-digest" }];
+    },
+  });
+  vm.runInContext(ts.transpileModule(`${declaration.getText(ast)}\nglobalThis.readRows = retrievalSkillRows;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, sandbox);
+  const result = JSON.parse(JSON.stringify(sandbox.readRows()));
+  assert.strictEqual(bulkReads, 1, "one snapshot must use a single fresh bulk lookup");
+  assert.strictEqual(result[0]._key, "Folder/one");
+  assert.strictEqual(result[0].knowledgeId, "knowledge_one");
+  assert.strictEqual(result[0].resourceDigest, createHash("sha256")
+    .update(JSON.stringify([["Folder/one.assets/image.png", "asset-digest"]])).digest("hex"));
+  assert.strictEqual(result[1].resourceDigest, undefined);
+  details[1] = undefined;
+  assert.throws(() => sandbox.readRows(), /Skill disappeared during retrieval indexing: Two/);
+}
 
 const groups = ["Broker A", "Broker B", "Broker C"].map((alias, index) => ({
   subscriptionId: `sub-${index}`,

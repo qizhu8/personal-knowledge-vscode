@@ -25,7 +25,6 @@
 <body spellcheck="true">
 <div id="topbar" hidden>
   <strong>Personal Knowledge</strong>
-  <button id="open-applications-button" type="button" class="topbar-help-button" onclick="ask('openApplications')" title="Applications" aria-label="Applications" data-i18n-title="applications.title" data-i18n-aria-label="applications.title"><span class="codicon codicon-extensions" aria-hidden="true"></span></button>
   <button id="open-pkm-chat-button" type="button" class="topbar-help-button" onclick="ask('openApiChat')" title="PKM Chat" aria-label="PKM Chat"><span class="codicon codicon-comment-discussion" aria-hidden="true"></span></button>
   <button id="duplicate-pkm-tab" type="button" class="topbar-help-button" onclick="duplicatePkmTab()" title="Duplicate PKM tab" aria-label="Duplicate PKM tab"><span class="codicon codicon-split-horizontal" aria-hidden="true"></span></button>
   <span id="workspace-title">Knowledge</span>
@@ -37,7 +36,6 @@
 <div id="mcp-global-warning" class="hidden" role="status" hidden>
   <span id="mcp-global-warning-text"></span>
   <button class="tbtn mcp-setup-action" onclick="mcpSetupAction(this)">Continue setup</button>
-  <button class="tbtn mcp-help-action" onclick="openHelpSection('setup')">Setup guide</button>
 </div>
 <div id="workspace-shell" hidden>
 <nav id="workspace-rail" aria-label="Primary workspaces">
@@ -52,6 +50,11 @@
   <button class="workspace-button" data-workspace="settings" title="Settings" aria-label="Settings"><svg class="academy-icon academy-dials" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle class="dial dial-one" cx="9" cy="6" r="2"/><circle class="dial dial-two" cx="15" cy="12" r="2"/><circle class="dial dial-three" cx="8" cy="18" r="2"/><path class="dial-spark" d="m19 8 .5 1.2 1.2.5-1.2.5-.5 1.2-.5-1.2-1.2-.5 1.2-.5z"/></svg></button>
   <span class="workspace-separator" aria-hidden="true"></span>
   <button class="workspace-button" data-workspace="help" title="Help" aria-label="Help"><span class="codicon codicon-question" aria-hidden="true"></span></button>
+  <div class="workspace-rail-actions" role="group" aria-label="PKM actions">
+    <span class="workspace-separator" aria-hidden="true"></span>
+    <button id="open-applications-button" type="button" class="workspace-button" onclick="ask('openApplications')" title="Plugin Marketplace" aria-label="Plugin Marketplace" data-i18n-title="navigation.pluginMarketplace" data-i18n-aria-label="navigation.pluginMarketplace"><span class="codicon codicon-extensions" aria-hidden="true"></span></button>
+    <button id="open-browser-button" type="button" class="workspace-button" onclick="ask('openSharedBrowser')" title="Open in Browser" aria-label="Open in Browser" data-i18n-title="navigation.openInBrowser" data-i18n-aria-label="navigation.openInBrowser"><span class="codicon codicon-browser" aria-hidden="true"></span></button>
+  </div>
 </nav>
 <div id="workspace-stage">
   <nav id="workspace-context" aria-label="Workspace navigation">

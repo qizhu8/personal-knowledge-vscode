@@ -5,9 +5,11 @@ import json
 import os
 import platform
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -19,6 +21,42 @@ from action_modules import ModuleRuntime
 from action_monitoring import append_event, event_page
 from action_runtime import ActionRuntime, register_action_tools
 from fastmcp import Client, FastMCP
+
+
+def fixture_effect_authority(test_case, runtime):
+    token = os.urandom(32).hex()
+    epoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            request = json.loads(self.rfile.readline(8193))
+            result = {"ok": False, "trusted": False, "reason": "FIXTURE_AUTHORITY_DENIED"}
+            if request.get("token") == token and request.get("storePath") == str(runtime.store):
+                if request.get("operation") == "status":
+                    result = {"ok": True, "trusted": True, "trustEpoch": epoch}
+                elif request.get("operation") == "effect_consent" and request.get("trustEpoch") == epoch:
+                    definition = runtime.definition(request["actionId"])
+                    if (definition["action_id"].startswith("fixture.")
+                            and definition["content_hash"] == request.get("contentHash")
+                            and set(definition["effects"]) <= {"pure", "remote-read"}):
+                        result = {"ok": True, "trusted": True, "consented": True}
+            self.wfile.write((json.dumps({**result, "trustEpoch": epoch}) + "\n").encode())
+
+    authority = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=authority.serve_forever, daemon=True)
+    thread.start()
+    config = runtime.root / "host-authority.json"
+    config.write_text(json.dumps({"schema": "pkm.action.host-authority/v1", "host": "127.0.0.1",
+                                 "port": authority.server_address[1], "token": token,
+                                 "trust_epoch": epoch, "store_path": str(runtime.store)}))
+    config.chmod(0o600)
+
+    def close():
+        authority.shutdown()
+        authority.server_close()
+        thread.join()
+
+    test_case.addCleanup(close)
 
 
 class StatusAdapter(unittest.TestCase):
@@ -67,8 +105,10 @@ class StatusAdapter(unittest.TestCase):
                 "    print(json.dumps({'records':[]}))\n"
                 "else: raise ValueError('No mutations permitted by fixture')\n")
             executable.chmod(0o700)
+            (root / "store").mkdir(mode=0o700)
             runtime = ModuleRuntime(root / "store")
             runtime.configure_workspace(str(root / "workspace"))
+            fixture_effect_authority(self, runtime)
             with patch("action_azuredevops.shutil.which", return_value=str(executable)):
                 definition = status_definition("fixture.ado.status")
             inputs = {"organization": "https://example.visualstudio.com", "project": "Fixture", "run_id": "900719925474099312345"}
@@ -143,8 +183,10 @@ class Monitoring(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="pkm-action-monitoring-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        (self.root / "store").mkdir(mode=0o700)
         self.runtime = ModuleRuntime(self.root / "store")
         self.runtime.configure_workspace(str(self.root / "workspace"))
+        fixture_effect_authority(self, self.runtime)
         self.state_file = self.root / "fixture.json"
         self.script = self.root / "query.py"
         self.script.write_text(

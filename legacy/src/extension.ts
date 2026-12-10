@@ -1,6 +1,7 @@
 import { PanelRegistry, clonePanelSnapshot as panelsSnapshot } from "./ui/panel-registry";
 import { initializeApplicationCenter } from "./ui/application-center";
-import { applicationEnabled, applicationForMessage, applicationForTab, OPTIONAL_APPLICATIONS, assertApplicationEnabled, automationApplication as actionApplication } from "./runtime/application-policy";
+import { initializeFeaturePlugins } from "./plugins/vscode";
+import { applicationEnabled, applicationInstalled, applicationForMessage, applicationForTab, OPTIONAL_APPLICATIONS, assertApplicationEnabled, automationApplication as actionApplication, configureApplicationDistribution, loadApplicationDistribution } from "./runtime/application-policy";
 import { closeNextManagedTrial, registerNextManagedTrial } from "./ui/next-managed-trial";
 import { registerPrivateNextMcp } from "./runtime/next-mcp-private-activation";
 import { adoptedRoomHostOwner, selectRoomHostHub, type RoomHostHub } from "./chatroom/room-host-owner";
@@ -17,7 +18,7 @@ import { assertPkmWatchRootAllowed, createBoundedFileWatcher, isPkmWatchDirector
 import { stableUserPort } from "./runtime/user-service-ports";
 import { KnowledgeInventoryManager, notesFromInventoryOrFallback } from "./knowledge/knowledge-inventory";
 import { BackgroundProcessInventory } from "./runtime/background-processes";
-import { panelSearchTarget } from "./retrieval/panel-search";
+import { lexicalPanelSearch, panelSearchTarget } from "./retrieval/panel-search";
 import { performanceSummary, recordPerformanceMetric, recordPerformanceMetrics } from "./runtime/performance-telemetry";
 import { PKM_ENTRY_POINTS, projectExecution } from "./runtime/pkm-projection";
 import { baselineReport, recordBaselineEvent } from "./runtime/pkm-baseline";
@@ -31,10 +32,19 @@ import { DiagnosticLog } from "./runtime/diagnostic-log";
 import { RetainedJsonlLog } from "./runtime/retained-jsonl-log";
 import { createChatKnowledgeRetriever } from "./chat/chat-knowledge-retriever";
 import { ExtensionHostRegistry, loadedExtensionBuild, readInstalledExtensionBuild } from "./runtime/extension-host-runtime";
+import { NativeMcpSupervisor } from "./mcp/native-mcp-supervisor";
+import { registerAccountBackendManagement } from "./runtime/account-backend-management";
+import { registerAccountApplicationManagement } from "./runtime/account-application-vscode";
+import { activateAccountApplicationClient } from "./runtime/account-native-client";
+import { renderPanelPage } from "./host/panel-renderer";
 import { activateManagedProfileWriter, observeManagedProfileInstallations } from "./runtime/managed-profile-activation";
 import { LegacyRootUpgradeCheck } from "./runtime/legacy-root-upgrade";
 import { HostWriterAdmission } from "./runtime/host-writer-admission";
 import { closeOriginalBrowserActivation, registerOriginalBrowserActivation } from "./runtime/original-browser-activation";
+import { closeSharedBrowserActivation, registerSharedBrowserActivation } from "./runtime/shared-browser-activation";
+import { refreshDevelopmentChatPlugin } from "./chat/chat-plugin-vscode";
+import { BrowserPanel, BrowserChatView } from "./ui/browser-webview";
+import { currentBrowserHostUi, editBrowserDocument, withBrowserHostUi } from "./ui/browser-vscode";
 import { drainManagedHost } from "./runtime/managed-host-drain";
 import { createManagedHostReload } from "./runtime/managed-host-reload";
 import { HostDrainRequests, hostDrainRootFingerprint } from "./runtime/host-drain-requests";
@@ -44,7 +54,7 @@ import { requestManagedDrainedSnapshotVscodeAuthority, type LegacySnapshotVscode
 import { createManagedHostChildRegistry } from "./runtime/managed-host-child-registry";
 import { verifyNextPayload } from "./runtime/next-payload-verifier";
 import type { ManagedDrainedSnapshotHost } from "./runtime/managed-writer-session";
-import * as vscode from "vscode";
+import * as vscode from "./ui/browser-vscode";
 import * as path from "path";
 import * as os from "os";
 import * as http from "http";
@@ -57,16 +67,13 @@ import { isContentItemPrivate, isContentPathPrivate, isTopLevelPrivate, privateT
 import { knowledgeGroupAssign, knowledgeGroupCreate, knowledgeGroupDelete, knowledgeGroupFolderRenamed, knowledgeGroupRename, knowledgeGroupSetColor, knowledgeGroupSnapshot, KnowledgeGroupArea, setKnowledgeGroupStoreRoot } from "./knowledge/knowledge-groups";
 import { forkSubscriptionContent } from "./subscriptions/subscription-fork";
 import {
-  skillList, skillSearch, skillGet, skillUpsert, skillDelete, skillMoveCategory, skillMove, skillSetPinned,
+  skillList, skillSearch, skillGet, skillDetailsWithPaths, skillUpsert, skillDelete, skillMoveCategory, skillMove, skillSetPinned,
   skillMoveToTrash, skillFolderMoveToTrash, skillTrashList, skillTrashRestore, skillTrashEmpty, skillTrashDelete,
   knowledgeMoveToTrash, knowledgeTrashList, knowledgeTrashRestore, knowledgeTrashDelete, knowledgeTrashEmpty, KnowledgeTrashArea,
   noteList, noteSearch, noteGet, noteUpsert, noteDelete, slugExists, noteMove, noteMoveFolder, noteSetPinned, noteFolderPins, noteSetFolderPinned,
   noteExport, noteImport, saveNoteAsset,
   noteWorkItemsRead, noteWorkItemCommand, noteWorkItemNotes, todoBoardCreate, todoBoardGrantWorker,
-  paperList, paperSearch, paperGet, paperUpsert, paperDelete, paperMoveAllToTrash,
   migrateLegacyMyIdeasFolder,
-  paperFacets, paperGraph, savePaperFile,
-  paperGroups, paperSetGroup, paperGroupRename, paperGroupDelete, paperSetPinned, paperSetTopic,
   setStorePath as fsSetStorePath, getStorePath,
   folderCreate, folderList, folderRename, folderDeletePromote, storeEntryMove, storeSafeName, knowledgeFilePath,
   SkillPriority,
@@ -111,7 +118,7 @@ import {
 import {
   promptList, promptGetFile, promptGetAllVersionsOfFile, promptFilePath, promptSaveVersionNote,
   packageList, packageGet, packageFileGet, packageDelete,
-  scriptList, scriptSearch, scriptGet, scriptMove, scriptMoveFolder,
+  scriptList, scriptSearch, scriptGet, scriptSave, scriptMove, scriptMoveFolder,
   promptImport, scriptImport, packageImport,
   setStorePath as storageSetStorePath,
 } from "./knowledge/storage";
@@ -132,7 +139,8 @@ import { navigationItemPath } from "./ui/navigation-path";
 import { parsePkmLocator, PkmLocatorError, resolvePkmLocator, ResolvedPkmLocator } from "./knowledge/knowledge-locator";
 import { subscriptionNavigationRoot, SubscriptionNavigationNode } from "./ui/navigation-subscriptions";
 import { createRetrievalSnapshot } from "./retrieval/retrieval-snapshot";
-import { RetrievalWorkerManager, type RetrievalWorkerStatus } from "./retrieval/retrieval-worker";
+import type { RetrievalWorkerManager, RetrievalWorkerStatus } from "./retrieval/retrieval-worker";
+import { createKnowledgeApplicationRuntimes, type ResearchApplicationRuntime, type RetrievalApplicationRuntime } from "./runtime/application-runtime";
 import { cloudSynchronizedPath, extensionHostDescription, isAbsoluteForPlatform, isForeignAbsolutePath, resolveMachineStorePath } from "./knowledge/store-path";
 import { loadLocaleCatalogs, loadLocaleManifest, localizedText, normalizeUiLanguage, resolveUiLanguage, UiLanguageSetting, uiLanguageSetting } from "./ui/localization";
 import { readHelpGuide } from "./ui/help-guide";
@@ -191,8 +199,8 @@ import {
   saveGitHubSyncManualCandidate, markGitHubSyncConflictApplied, markGitHubSyncConflictApplying,
 } from "./sync/github-sync-conflicts";
 import { GitHubSyncWorkbenchRequest, GitHubSyncWorkbenchState, openGitHubSyncConflictWorkbench } from "./sync/github-sync-workbench";
-import { GitHubSyncDeferredError, GitHubSyncReason, GitHubSyncRuntimeState, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure } from "./sync/github-sync-scheduler";
-import { GitHubSyncCredentialError, readStoredGitHubSyncCredentials } from "./sync/github-sync-credentials";
+import { GitHubSyncDeferredError, GitHubSyncReason, GitHubSyncRuntimeState, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure, isGitHubSyncRemoteAuthenticationFailure } from "./sync/github-sync-scheduler";
+import { GitHubSyncCredentialCache, GitHubSyncCredentialError } from "./sync/github-sync-credentials";
 import type { GitHubSyncResult } from "./sync/github-sync";
 import { archiveSupersededGitHubSyncResult } from "./sync/github-sync-recovery";
 import { githubSyncCoordinatorDirectory, sameKnowledgeRoot } from "./sync/github-sync-coordinator";
@@ -204,6 +212,28 @@ import { PkmServiceClient, PkmServiceRecoveryPersistenceError } from "./runtime/
 import { BackgroundTaskProducer, BackgroundTaskRegistry } from "./runtime/background-task-registry";
 import { ActionBackgroundTasks } from "./runtime/action-background-tasks";
 import { StatusDashboard, dashboardSyncTargets, indexBuildPercent } from "./ui/status-dashboard";
+
+const applicationRuntimes = createKnowledgeApplicationRuntimes();
+const paperList: ResearchApplicationRuntime["paperList"] = (...args) => applicationRuntimes.research.get().paperList(...args);
+const paperSearch: ResearchApplicationRuntime["paperSearch"] = (...args) => applicationRuntimes.research.get().paperSearch(...args);
+const paperGet: ResearchApplicationRuntime["paperGet"] = (...args) => applicationRuntimes.research.get().paperGet(...args);
+const paperUpsert: ResearchApplicationRuntime["paperUpsert"] = (...args) => applicationRuntimes.research.get().paperUpsert(...args);
+const paperDelete: ResearchApplicationRuntime["paperDelete"] = (...args) => applicationRuntimes.research.get().paperDelete(...args);
+const paperMoveAllToTrash: ResearchApplicationRuntime["paperMoveAllToTrash"] = (...args) => applicationRuntimes.research.get().paperMoveAllToTrash(...args);
+const paperFacets: ResearchApplicationRuntime["paperFacets"] = (...args) => applicationRuntimes.research.get().paperFacets(...args);
+const paperGraph: ResearchApplicationRuntime["paperGraph"] = (...args) => applicationRuntimes.research.get().paperGraph(...args);
+const savePaperFile: ResearchApplicationRuntime["savePaperFile"] = (...args) => applicationRuntimes.research.get().savePaperFile(...args);
+const paperGroups: ResearchApplicationRuntime["paperGroups"] = (...args) => applicationRuntimes.research.get().paperGroups(...args);
+const paperSetGroup: ResearchApplicationRuntime["paperSetGroup"] = (...args) => applicationRuntimes.research.get().paperSetGroup(...args);
+const paperGroupRename: ResearchApplicationRuntime["paperGroupRename"] = (...args) => applicationRuntimes.research.get().paperGroupRename(...args);
+const paperGroupDelete: ResearchApplicationRuntime["paperGroupDelete"] = (...args) => applicationRuntimes.research.get().paperGroupDelete(...args);
+const paperSetPinned: ResearchApplicationRuntime["paperSetPinned"] = (...args) => applicationRuntimes.research.get().paperSetPinned(...args);
+const paperSetTopic: ResearchApplicationRuntime["paperSetTopic"] = (...args) => applicationRuntimes.research.get().paperSetTopic(...args);
+
+function retrievalApplication(): RetrievalApplicationRuntime {
+  return applicationRuntimes.retrievalScope() === "full"
+    ? applicationRuntimes.retrieval.get() : applicationRuntimes.skillRouter.get();
+}
 
 let projectStoreBinding: { root: string; store: ProjectStore } | undefined;
 
@@ -1194,6 +1224,10 @@ function deferScopedSyncRefresh(context: vscode.ExtensionContext): void {
   state.pending = true;
   state.version++;
   persistScopedSyncRefresh(context, state);
+  if (applicationRuntimes.retrievalScope() === "off") {
+    log.info("Skills-only Sync deferred indexing is retained; optional indexing is disabled in Applications.");
+    return;
+  }
   if (state.active || state.notified) return;
   state.notified = true;
   const message = state.skillsIndexed
@@ -1211,6 +1245,7 @@ function deferScopedSyncRefresh(context: vscode.ExtensionContext): void {
     }
     const version = state.version;
     try {
+      assertApplicationEnabled("retrieval");
       if (!(await mcpRuntimeStatusAsync()).healthy) throw new Error("Retrieval runtime is not healthy.");
       await refreshKnowledgeInventory(context, true);
       await refreshRetrievalIndex(context);
@@ -1253,6 +1288,11 @@ function restoreScopedSyncRefresh(context: vscode.ExtensionContext): void {
   state.pending = true;
   state.skillsIndexed = skillsIndexed;
   if (fs.existsSync(journal)) {
+    if (applicationRuntimes.retrievalScope() === "off") {
+      state.skillsIndexed = false;
+      deferScopedSyncRefresh(context);
+      return;
+    }
     state.active++;
     void refreshRetrievalSkillsIndex(context).then(() => { state.skillsIndexed = true; }, error => {
       state.skillsIndexed = false;
@@ -1314,10 +1354,12 @@ function retrievalStateDirectory(context: vscode.ExtensionContext): string {
 }
 
 function retrievalSkillRows() {
-  return skillList().flatMap(row => {
-    const detail = skillGet(row.name);
+  const rows = skillList();
+  const details = skillDetailsWithPaths(rows.map(row => row.name));
+  return rows.flatMap((row, index) => {
+    const detail = details[index]?.skill;
     if (!detail) throw new Error(`Skill disappeared during retrieval indexing: ${row.name}`);
-    const source = knowledgeFilePath("skills", row.name);
+    const source = details[index]?.path;
     if (!source) throw new Error(`Skill source is unavailable during retrieval indexing: ${row.name}`);
     const relative = path.relative(path.join(getStorePath(), "skills"), source).replace(/\\/g, "/");
     const assets = referencedMarkdownAssets(getStorePath(), "skills", relative, detail.content);
@@ -1331,10 +1373,10 @@ function retrievalSkillRows() {
 function currentRetrievalSnapshot() {
   const skills = retrievalSkillRows();
   const notes = noteList(undefined, Number.MAX_SAFE_INTEGER, true);
-  const papers = paperList().flatMap(row => {
+  const papers = applicationRuntimes.research.available() ? paperList().flatMap(row => {
     const detail = paperGet(row.slug);
     return detail ? [{ ...row, ...detail }] : [];
-  });
+  }) : [];
   const scripts = scriptList().flatMap(row => {
     const detail = scriptGet(row.path);
     return detail ? [{ ...row, ...detail, extension: path.extname(row.path) }] : [];
@@ -1541,11 +1583,11 @@ function admitRetrievalRoot<T>(root: string, work: () => Promise<T>): Promise<T>
 
 function currentRetrievalCorpusRevision(root: string): string {
   assertRetrievalRoot(root);
-  return currentRetrievalSnapshot().corpus_revision;
+  return (applicationRuntimes.retrievalScope() === "skills" ? currentSkillsRetrievalSnapshot() : currentRetrievalSnapshot()).corpus_revision;
 }
 
 async function refreshRetrievalIndex(context: vscode.ExtensionContext, automatic = false, generation = scopedSyncRefreshGeneration): Promise<void> {
-  if (retrievalSolutionDisposed) return;
+  if (retrievalSolutionDisposed || applicationRuntimes.retrievalScope() !== "full") return;
   if (automatic && (generation !== scopedSyncRefreshGeneration || scopedSyncRefreshState()?.active || scopedSyncRefreshState()?.pending)) {
     deferScopedSyncRefresh(context);
     return;
@@ -1558,6 +1600,7 @@ async function refreshRetrievalIndex(context: vscode.ExtensionContext, automatic
   }
   const root = getStorePath() && path.resolve(getStorePath());
   if (!root) return;
+  const { RetrievalWorkerManager } = retrievalApplication();
   retrievalWorker ||= new RetrievalWorkerManager(
     retrievalStateDirectory(context),
     path.join(context.extensionPath, "resources", "retrieval_worker.py"),
@@ -1579,10 +1622,12 @@ async function refreshRetrievalIndex(context: vscode.ExtensionContext, automatic
 }
 
 async function refreshRetrievalSkillsIndex(context: vscode.ExtensionContext): Promise<void> {
+  if (applicationRuntimes.retrievalScope() === "off") throw new Error("Skills indexing is disabled. Enable Skill Router or Retrieval in Applications.");
   const root = path.resolve(getStorePath());
   if (!getStorePath() || !(await mcpRuntimeStatusAsync()).healthy) throw new Error("Retrieval runtime is not healthy.");
   if (retrievalAdmissionClosed) throw new Error("Retrieval host admission is closed.");
   if (path.resolve(getStorePath()) !== root) throw new Error("Knowledge Root changed before Skills indexing started.");
+  const { RetrievalWorkerManager } = retrievalApplication();
   retrievalWorker ||= new RetrievalWorkerManager(
     retrievalStateDirectory(context),
     path.join(context.extensionPath, "resources", "retrieval_worker.py"),
@@ -1602,7 +1647,11 @@ async function refreshRetrievalSkillsIndex(context: vscode.ExtensionContext): Pr
 function runAutomaticRetrievalRefresh(context: vscode.ExtensionContext): Promise<void> {
   const previous = retrievalRefreshRunning || Promise.resolve();
   const generation = scopedSyncRefreshGeneration;
-  const running = previous.catch(() => {}).then(() => refreshRetrievalIndex(context, true, generation)).finally(() => {
+  const running = previous.catch(() => {}).then(() => {
+    const scope = applicationRuntimes.retrievalScope();
+    return scope === "full" ? refreshRetrievalIndex(context, true, generation)
+      : scope === "skills" ? refreshRetrievalSkillsIndex(context) : undefined;
+  }).finally(() => {
     if (retrievalRefreshRunning === running) retrievalRefreshRunning = undefined;
   });
   retrievalRefreshRunning = running;
@@ -1612,6 +1661,7 @@ function runAutomaticRetrievalRefresh(context: vscode.ExtensionContext): Promise
 function currentRetrievalWorker(): RetrievalWorkerManager | undefined { return retrievalWorker; }
 
 async function requireRetrievalWorker(context: vscode.ExtensionContext): Promise<RetrievalWorkerManager> {
+  assertApplicationEnabled("retrieval");
   if (!retrievalWorker) {
     try {
       if (scopedSyncRefreshState()?.active || scopedSyncRefreshState()?.pending) {
@@ -1633,7 +1683,7 @@ async function requireRetrievalWorker(context: vscode.ExtensionContext): Promise
 }
 
 function scheduleRetrievalSolutionStatus(context: vscode.ExtensionContext): void {
-  if (retrievalSolutionDisposed) return;
+  if (retrievalSolutionDisposed || applicationRuntimes.retrievalScope() !== "full") return;
   if (retrievalSolutionTimer) clearTimeout(retrievalSolutionTimer);
   retrievalSolutionTimer = setTimeout(() => {
     retrievalSolutionTimer = undefined;
@@ -1671,7 +1721,7 @@ function scheduleRetrievalSolutionStatus(context: vscode.ExtensionContext): void
 }
 
 function scheduleRetrievalRefresh(context: vscode.ExtensionContext, delay = 5_000): void {
-  if (retrievalSolutionDisposed) return;
+  if (retrievalSolutionDisposed || applicationRuntimes.retrievalScope() === "off") return;
   if (scopedSyncRefreshState()?.active || scopedSyncRefreshState()?.pending) {
     deferScopedSyncRefresh(context);
     return;
@@ -1804,7 +1854,7 @@ async function sharedContentCatalog(): Promise<Record<string, any[]>> {
   const promise = (async () => ({
     skills: (skillList() as any[]).filter(row => !isContentItemPrivate("skills", row)).map(row => ({ id: row.name, label: row.name, cat: row.category ?? "", treePath: row.category || "(uncategorized)", meta: compactTags(row.tags) })),
     notes: (noteList(undefined, 500) as any[]).filter(row => !isContentItemPrivate("notes", row)).map(row => ({ id: row.slug, label: row.title, cat: row.category ?? "", treePath: row.category || "(uncategorized)", meta: row.type })),
-    papers: (paperList() as any[]).filter(row => !isContentItemPrivate("papers", row)).map(row => ({ id: row.slug, label: row.title, cat: row.category || row.topic || "", treePath: row.category || "(uncategorized)", meta: [row.topic, row.year].filter(Boolean).join(" · ") })),
+    papers: applicationRuntimes.research.available() ? paperList().filter(row => !isContentItemPrivate("papers", row)).map(row => ({ id: row.slug, label: row.title, cat: row.category || row.topic || "", treePath: row.category || "(uncategorized)", meta: [row.topic, row.year].filter(Boolean).join(" · ") })) : [],
     prompts: promptList().filter(row => !isContentItemPrivate("prompts", row)).map(row => ({ id: `${row.project}/${row.task}`, label: row.task, cat: row.project, treePath: row.project, meta: row.latest })),
     scripts: (scriptList() as any[]).filter(row => !isContentItemPrivate("scripts", row)).map(row => ({ id: row.path, label: row.file, cat: row.category === "(root)" ? "" : row.category ?? "", treePath: row.category === "(root)" ? "" : row.category ?? "", meta: row.lang })),
     packages: packageList().filter((row: any) => !isContentItemPrivate("packages", row)).map((row: any) => ({ id: row.name, label: row.name, cat: "", treePath: "", meta: row.lang })),
@@ -2211,6 +2261,12 @@ async function acceptGitHubSyncConflict(
   if (scoped && retrievalRefreshRunning) await retrievalRefreshRunning;
   const refreshAcceptedSkills = async () => {
     if (!scoped) return;
+    if (applicationRuntimes.retrievalScope() === "off") {
+      const state = scopedSyncRefreshState();
+      if (state) state.skillsIndexed = false;
+      deferScopedSyncRefresh(context);
+      return;
+    }
     try {
       await refreshRetrievalSkillsIndex(context);
       const state = scopedSyncRefreshState();
@@ -2478,7 +2534,24 @@ function githubSyncSecretKey(targetId: string): string {
 }
 
 async function readGitHubSyncCredentials(context: vscode.ExtensionContext, target: GitHubSyncTarget): Promise<GitHubSyncCredentials | undefined> {
-  return readStoredGitHubSyncCredentials(() => context.secrets.get(githubSyncSecretKey(target.id)), target);
+  return githubSyncCredentialCache(context).read(target);
+}
+
+const githubSyncCredentialCaches = new WeakMap<vscode.ExtensionContext, GitHubSyncCredentialCache>();
+
+function githubSyncCredentialCache(context: vscode.ExtensionContext): GitHubSyncCredentialCache {
+  let cache = githubSyncCredentialCaches.get(context);
+  if (!cache) {
+    cache = new GitHubSyncCredentialCache(targetId => context.secrets.get(githubSyncSecretKey(targetId)));
+    githubSyncCredentialCaches.set(context, cache);
+    const credentials = cache;
+    context.subscriptions.push(credentials, context.secrets.onDidChange(event => {
+      if (event.key.startsWith(GITHUB_SYNC_SECRET_PREFIX)) credentials.invalidate(event.key.slice(GITHUB_SYNC_SECRET_PREFIX.length));
+    }), vscode.authentication.onDidChangeSessions(event => {
+      if (event.provider.id === "github") credentials.invalidate();
+    }));
+  }
+  return cache;
 }
 
 async function connectGitHubSyncVscodeAccount(context: vscode.ExtensionContext, target: GitHubSyncTarget, persist = true): Promise<GitHubSyncCredentials> {
@@ -2493,6 +2566,7 @@ async function connectGitHubSyncVscodeAccount(context: vscode.ExtensionContext, 
   const credentials = { accessToken: session.accessToken };
   await probeGitHubSyncVscodeAuthentication(target.repository, target.authentication.expectedLogin, credentials);
   if (persist) {
+    githubSyncCredentialCache(context).invalidate(target.id);
     await context.secrets.store(githubSyncSecretKey(target.id), JSON.stringify({
       accountId: session.account.id,
       accountLabel: session.account.label,
@@ -2510,6 +2584,7 @@ async function authorizeGitHubSyncTarget(context: vscode.ExtensionContext, targe
     await probeGitHubSyncVscodeAuthentication(target.repository, target.authentication.expectedLogin, credentials!);
   } catch (error) {
     if (error instanceof GitHubSyncCredentialError && ["CREDENTIAL_READ_TIMEOUT", "CREDENTIAL_READ_CANCELED", "CREDENTIAL_READ_FAILED"].includes(error.code)) throw error;
+    githubSyncCredentialCache(context).invalidate(target.id);
     await connectGitHubSyncVscodeAccount(context, target);
   }
 }
@@ -2605,6 +2680,11 @@ async function finalizeGitHubSyncServiceResult(
   clearGitHubSyncContentRepair(githubSyncStateDirectory(context), targetId);
   if (!Object.keys(result.entityBases || {}).length) clearGitHubSyncConflict(githubSyncStateDirectory(context), targetId);
   if (isSkillsOnlyGitHubSync(target)) {
+    if (applicationRuntimes.retrievalScope() === "off") {
+      const state = scopedSyncRefreshState();
+      if (state) state.skillsIndexed = false;
+      deferScopedSyncRefresh(context);
+    } else {
     try {
       reportRefresh?.();
       await refreshRetrievalSkillsIndex(context);
@@ -2617,11 +2697,12 @@ async function finalizeGitHubSyncServiceResult(
       deferScopedSyncRefresh(context);
       throw new Error(`GitHub Sync committed ${result.commit}, but Skills search indexing failed: ${error instanceof Error ? error.message : String(error)}. Retry Sync or explicitly refresh the full index.`);
     }
+    }
   } else if (!githubSyncResultIsNoChange(result)) {
       reportRefresh?.();
       try {
         await refreshKnowledgeInventory(context);
-        await refreshRetrievalIndex(context);
+        await runAutomaticRetrievalRefresh(context);
       } catch (error) {
         log.warn(`GitHub Sync target=${target.name} committed=${result.commit}; inventory/retrieval post-processing will retry: ${error instanceof Error ? error.message : String(error)}`);
         scheduleRetrievalRefresh(context, 0);
@@ -2876,6 +2957,9 @@ function configureGitHubSyncScheduler(context: vscode.ExtensionContext): void {
               ...githubSyncFailureDetails(error, diagnosticPhase),
               ...(error instanceof GitHubSyncConflictError || error instanceof PkmServiceRecoveryPersistenceError ? { retryable: false } : {}),
             };
+            if (isGitHubSyncRemoteAuthenticationFailure({ at: attemptedAt, error: message, reason, ...failure })) {
+              githubSyncCredentialCache(context).invalidate(targetId);
+            }
             if (error instanceof GitHubSyncContentRepairError) {
               const previous = readGitHubSyncContentRepair(githubSyncStateDirectory(context), targetId);
               storeGitHubSyncContentRepair(githubSyncStateDirectory(context), error);
@@ -3004,6 +3088,12 @@ function configureGitHubSyncScheduler(context: vscode.ExtensionContext): void {
     });
   }
   const targets = readGitHubSyncTargets(context);
+  for (const target of targets) {
+    if (target.authentication?.method !== "vscode" || !target.automation.enabled || !target.automation.initialSyncCompleted) continue;
+    void readGitHubSyncCredentials(context, target).catch(error => {
+      log.warn(`GitHub Sync credential preparation target=${target.id}: ${githubSyncFailureDetails(error, "authenticating").errorCode}`);
+    });
+  }
   const activeTargetIds = new Set(targets.map(target => target.id));
   for (const [targetId, producer] of githubSyncTasks) {
     if (activeTargetIds.has(targetId)) continue;
@@ -4009,7 +4099,8 @@ function liveMarkdownNavigation(documentPath: string, includePrivate: boolean): 
   const groups = [
     { label:"Notes", type:"notes" as const, kind:"note" as const, items:(noteList(undefined, Number.MAX_SAFE_INTEGER, true) as any[]).map(note => ({key:String(note.slug || ""), title:String(note.title || note.slug || "")})) },
     { label:"Skills", type:"skills" as const, kind:"skill" as const, items:(skillList() as any[]).map(skill => ({key:[skill.category, skill.name].filter(Boolean).join("/"), title:String(skill.name || "")})) },
-    { label:"Research", type:"papers" as const, kind:"paper" as const, items:paperList().map(paper => ({key:paper.slug, title:paper.title || paper.slug})) },
+    ...(applicationRuntimes.research.available()
+      ? [{ label:"Research", type:"papers" as const, kind:"paper" as const, items:paperList().map(paper => ({key:paper.slug, title:paper.title || paper.slug})) }] : []),
   ];
   const activeTab = documentPath.startsWith("skills/") ? "skills" : documentPath.startsWith("papers/") ? "papers" : "notes";
   const sections = groups.map(group => {
@@ -4046,7 +4137,9 @@ function liveMarkdownNavigation(documentPath: string, includePrivate: boolean): 
   }).join("");
   const tabs = [...groups].sort((a, b) => ["skills", "notes", "papers"].indexOf(a.type) - ["skills", "notes", "papers"].indexOf(b.type)).map(group =>
     `<button type="button" role="tab" id="tab-${group.type}" aria-controls="library-${group.type}" data-library-tab="${group.type}" aria-selected="${activeTab === group.type}">${group.label}</button>`).join("");
-  const graph = browserResearchGraph(paperGraph({ limit: 100000 }), key => includePrivate || !isContentPathPrivate("papers", key));
+  const graph = applicationRuntimes.research.available()
+    ? browserResearchGraph(paperGraph({ limit: 100000 }), key => includePrivate || !isContentPathPrivate("papers", key))
+    : { nodes: [], edges: [] };
   const accessLabel = includePrivate ? "Private" : "Public";
   const accessDescription = includePrivate ? "Authenticated view: Public and Private knowledge" : "Public knowledge only";
   const accessBadge = `<footer class="reader-access" data-access="${includePrivate ? "private" : "public"}" aria-label="${accessDescription}" title="${accessDescription}"><span class="reader-access-dot" aria-hidden="true"></span><span class="reader-access-label">${accessLabel}</span></footer>`;
@@ -4581,12 +4674,17 @@ async function configurePkmMcp(context: vscode.ExtensionContext): Promise<boolea
   return true;
 }
 
-async function registerCopilotMcpUserConfig(): Promise<boolean> {
+async function registerCopilotMcpUserConfig(context: vscode.ExtensionContext): Promise<boolean> {
   if (!_storeReady || !getStorePath()) throw new Error("Configure this extension host's Knowledge Root first.");
   const reviewedLaunch = async () => {
     if (process.platform !== "linux") return mcpServerDefinitionData();
     if (!compatibilityRoute) throw new Error("Native PKM admission unavailable; no cold CLI fallback.");
-    return { ...await compatibilityRoute.managedPeerDefinition(), env: { ELECTRON_RUN_AS_NODE: "1" } };
+    const admitted = await compatibilityRoute.managedPeerDefinition();
+    const { prepareStableMcpLauncher } = await import("./mcp/stable-mcp-launcher");
+    const { command, args, env } = await prepareStableMcpLauncher({
+      root: getStorePath(), extensionPath: context.extensionPath, executable: admitted.command, writable: true,
+    });
+    return { command, args, env };
   };
   const launch = await reviewedLaunch();
   if (!mcpStatus().installed) throw new Error("Generate the managed MCP server before registering Copilot CLI.");
@@ -4679,12 +4777,33 @@ function registerNativeMcpProvider(context: vscode.ExtensionContext, route?: Ret
   }).finally(() => { starting = undefined; nativeMcpStarting = false; });
   context.subscriptions.push(registerHostWriterCommand("personalKnowledge.startPkmMcp", start));
   _nativeMcpProvider = true;
+  let supervisor: NativeMcpSupervisor | undefined;
   return async () => {
-    const binding = readAccountMcpBinding();
-    if (!route || vscode.workspace.isTrusted === false || !getStorePath()
-      || binding?.registrationOwner !== "native-provider" || binding.knowledgeRoot !== fs.realpathSync(getStorePath())) return;
-    await start();
-    log.startup("PKM MCP automatic startup: ready");
+    if (!route) return;
+    const admitted = () => {
+      const binding = readAccountMcpBinding();
+      return vscode.workspace.isTrusted !== false && !!getStorePath()
+        && binding?.registrationOwner === "native-provider" && binding.knowledgeRoot === fs.realpathSync(getStorePath());
+    };
+    if (!admitted()) return;
+    if (!supervisor) {
+      supervisor = new NativeMcpSupervisor({
+        observe: () => admitted() ? route.observeConnection() : Promise.resolve(true),
+        start: async () => {
+          if (!admitted()) return;
+          await start();
+          log.startup("PKM MCP automatic startup: ready");
+        },
+        report: error => {
+          nativeMcpStartupError = error instanceof Error ? error.message : String(error);
+          log.warn(`PKM MCP supervision: ${nativeMcpStartupError}`);
+          void vscode.window.showWarningMessage(`PKM connection needs attention: ${nativeMcpStartupError}`);
+        },
+        recovered: () => { nativeMcpStartupError = ""; log.info("PKM MCP connection recovered."); },
+      });
+      context.subscriptions.push(supervisor);
+    }
+    await supervisor.check();
   };
 }
 
@@ -4831,6 +4950,7 @@ async function openStoreMarkdown(area: KnowledgeMarkdownArea, key: string): Prom
     return;
   }
   const doc = await vscode.workspace.openTextDocument(knowledgeContentUri(area, key));
+  if (await editBrowserDocument(doc)) return;
   await vscode.window.showTextDocument(doc, { preview: false });
 }
 
@@ -8194,7 +8314,7 @@ async function initStore(context: vscode.ExtensionContext, storePath: string): P
       await context.globalState.update("migratedToFiles", true);
     } catch (e: any) { log.warn(`migration skipped: ${e?.message}`); }
   }
-  try {
+  if (applicationInstalled("research")) try {
     const ideas = migrateLegacyMyIdeasFolder();
     if (ideas.moved) {
       gitCommit(`migrate(papers): move ${ideas.moved} ideas into MyIdeas`);
@@ -8485,92 +8605,20 @@ function makeWebviewOptions(context: vscode.ExtensionContext): vscode.WebviewOpt
 }
 
 function getWebviewHtml(webview: vscode.Webview, context: vscode.ExtensionContext, rootOverride?: string): string {
-  // prefer dist/webview (packaged), fall back to src/webview (dev)
   const distDir = path.join(context.extensionPath, "dist", "webview");
   const srcDir  = path.join(context.extensionPath, "src",  "webview");
   const webviewDir = fs.existsSync(path.join(distDir, "panel.html")) ? distDir : srcDir;
-  const webviewResourceDir = webviewDir === distDir
-    ? vscode.Uri.joinPath(context.extensionUri, "dist", "webview")
-    : vscode.Uri.joinPath(context.extensionUri, "src", "webview");
-  let html = fs.readFileSync(path.join(webviewDir, "panel.html"), "utf-8");
-  const disabledTabs = OPTIONAL_APPLICATIONS.filter(app => !applicationEnabled(app.id)).flatMap(app => [...app.tabs]);
-  const applications = Buffer.from(JSON.stringify({
-    disabledTabs, visualization: applicationEnabled("visualization"),
-    disabledMessage: localizedText(context.extensionPath, "applications.disabledEntry"),
-  })).toString("base64");
-  html = html.replace("<head>", `<head><meta name="pkm-applications" content="${applications}">`);
-
-  const panelJs = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "panel.js"));
-  const panelCss = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "panel.css"));
-  const codiconCss = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "codicon.css"));
-  html = html.replace(/%%PANEL_JS%%/g, panelJs.toString());
-  html = html.replace(/%%HOST_HEALTH_JS%%/g, webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "host-health.js")).toString());
-  html = html.replace(/%%HOST_HEALTH_CSS%%/g, webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "host-health.css")).toString());
-  html = html.replace(/%%PANEL_CSS%%/g, panelCss.toString());
-  html = html.replace(/%%AGENT_HARNESS_CSS%%/g, webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "agent-harness.css")).toString());
-  html = html.replace(/%%CODICON_CSS%%/g, codiconCss.toString());
-
-  // Load marked as an external file (inlining breaks HTML parsing due to <!-- --> in marked)
-  const markedFsPath = fs.existsSync(path.join(distDir, "marked.umd.js"))
-    ? path.join(distDir, "marked.umd.js")
-    : path.join(context.extensionPath, "node_modules", "marked", "lib", "marked.umd.js");
-  const markedResource = markedFsPath.startsWith(distDir)
-    ? vscode.Uri.joinPath(webviewResourceDir, "marked.umd.js")
-    : vscode.Uri.joinPath(context.extensionUri, "node_modules", "marked", "lib", "marked.umd.js");
-  const markedUri = webview.asWebviewUri(markedResource);
-  html = html.replace(/%%MARKED_SRC%%/g, markedUri.toString());
-
-  // Syntax highlighting (highlight.js bundled locally with a custom Scope grammar)
-  const hljsJs  = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "hljs.js"));
-  const hljsCss = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "hljs.css"));
-  html = html.replace(/%%HLJS_SRC%%/g, hljsJs.toString());
-  html = html.replace(/%%HLJS_CSS%%/g, hljsCss.toString());
-
-  // Math rendering (KaTeX bundled locally: JS + CSS + fonts). Fonts are loaded
-  // by katex.css via relative url(fonts/...) which resolve under webviewDir.
-  const katexJs  = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "katex.js"));
-  const katexCss = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "katex.css"));
-  html = html.replace(/%%KATEX_SRC%%/g, katexJs.toString());
-  html = html.replace(/%%KATEX_CSS%%/g, katexCss.toString());
-
-  // Graph rendering (Cytoscape.js bundled locally) for the Papers graph view.
-  const cytoscapeJs = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "cytoscape.js"));
-  html = html.replace(/%%CYTOSCAPE_SRC%%/g, cytoscapeJs.toString());
-
-  // Diagram rendering (Mermaid bundled locally) for ```mermaid fenced blocks.
-  const mermaidJs = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "mermaid.js"));
-  html = html.replace(/%%MERMAID_SRC%%/g, mermaidJs.toString());
-
-  // 3D citation graph (3d-force-graph + three.js bundled locally).
-  const fg3dJs = webview.asWebviewUri(vscode.Uri.joinPath(webviewResourceDir, "forcegraph3d.js"));
-  html = html.replace(/%%FORCEGRAPH3D_SRC%%/g, fg3dJs.toString());
-
-  // Inject the webview CSP source — required for VS Code to allow scripts to run
-  html = html.replace(/%%CSP_SOURCE%%/g, webview.cspSource);
-
-  // Base URIs for portable Markdown resources. Relative image references are
-  // resolved against the source document's directory inside the approved root.
-  const skillsBase = webview.asWebviewUri(vscode.Uri.file(path.join(rootOverride || getStorePath(), "skills")));
-  const notesBase = webview.asWebviewUri(vscode.Uri.file(path.join(rootOverride || getStorePath(), "notes")));
-  const papersBase = webview.asWebviewUri(vscode.Uri.file(path.join(rootOverride || getStorePath(), "papers")));
-  const subscriptionsBase = webview.asWebviewUri(vscode.Uri.file(path.join(context.globalStorageUri.fsPath, "subscriptions", "cache")));
-  html = html.replace(/%%SKILLS_BASE%%/g, skillsBase.toString());
-  html = html.replace(/%%NOTES_BASE%%/g, notesBase.toString());
-  html = html.replace(/%%PAPERS_BASE%%/g, papersBase.toString());
-  html = html.replace(/%%SUBSCRIPTIONS_BASE%%/g, subscriptionsBase.toString());
-
-  // Stamp the extension version so the running webview build is always visible.
-  const version = (context.extension?.packageJSON?.version as string) || "?";
-  html = html.replace(/%%PKM_VERSION%%/g, version);
-  const languageSetting = uiLanguageSetting();
-  const localizationPayload = Buffer.from(JSON.stringify({
-    setting: languageSetting,
-    resolved: resolveUiLanguage(languageSetting, vscode.env.language, context.extensionPath),
-    locales: loadLocaleManifest(context.extensionPath).locales,
-    catalogs: loadLocaleCatalogs(context.extensionPath),
-  }), "utf8").toString("base64");
-  html = html.replace(/%%I18N_PAYLOAD_B64%%/g, localizationPayload);
-  return html;
+  return renderPanelPage({
+    extensionPath: context.extensionPath, assets: webviewDir,
+    knowledgeRoot: rootOverride || getStorePath(), privateStorage: context.globalStorageUri.fsPath,
+    cspSource: webview.cspSource, version: String(context.extension?.packageJSON?.version || "?"),
+    language: vscode.env.language, languageSetting: uiLanguageSetting(),
+    applications: {
+      disabledTabs: OPTIONAL_APPLICATIONS.filter(app => !applicationEnabled(app.id)).flatMap(app => [...app.tabs]),
+      visualization: applicationEnabled("visualization"), disabledMessage: localizedText(context.extensionPath, "applications.disabledEntry"),
+    },
+    resource: filename => webview.asWebviewUri(vscode.Uri.file(filename)).toString(),
+  });
 }
 
 function getOrCreatePanel(context: vscode.ExtensionContext): vscode.WebviewPanel {
@@ -8601,6 +8649,23 @@ function createPanelInstance(context: vscode.ExtensionContext, snapshot: unknown
     }
   }
   return created;
+}
+
+async function dispatchPanelMessage(session: ReturnType<typeof panelSession>, msg: Record<string, unknown>, context: vscode.ExtensionContext): Promise<void> {
+  log.debug(`webview → ${JSON.stringify(msg).slice(0, 200)}`);
+  const traceId = String(msg.profileRequestId || ""), startedAt = performance.now();
+  if (traceId) loadProfiler.record("host.request.received", { traceId, command: String(msg.command || ""),
+    surface: String(msg.profileSurface || ""), workspace: String(msg.profileWorkspace || "") });
+  try {
+    await observeHostWriter("ui", () => panels.requests.run(session, () => handleMessage(msg, m => panels.reply(session, {
+      ...m, ...(traceId ? { profileRequestId: traceId } : {}),
+    }), context)));
+  } finally {
+    if (/^(save|delete|markDone|skillRename|skillMove|skillSet|noteSet|knowledgeTrash|createKnowledge|updateKnowledgeMetadata|recipe(?:Create|Update|Delete|Trash|Folder)|project(?:Create|Overview|Link|Lifecycle|Checkpoint)|ganttTask(?:Create|Update|Delete)|thread(?:Create|Rename|Move)|server(?:Update|Delete|Create)|envUpdate)/.test(String(msg.command || "")))
+      panels.broadcast({ command: "sharedDataChanged" }, session.panel);
+    if (traceId) loadProfiler.record("host.request.completed", { traceId, command: String(msg.command || ""),
+      surface: String(msg.profileSurface || ""), durationMs: Math.round(performance.now() - startedAt) });
+  }
 }
 
 function initializePanel(target: vscode.WebviewPanel, context: vscode.ExtensionContext, restored: boolean, snapshot: unknown = {}): void {
@@ -8648,32 +8713,8 @@ function initializePanel(target: vscode.WebviewPanel, context: vscode.ExtensionC
 
   target.webview.onDidReceiveMessage(
     msg => {
-      log.debug(`webview → ${JSON.stringify(msg).slice(0, 200)}`);
-      const traceId = String(msg.profileRequestId || "");
-      const startedAt = performance.now();
-      if (traceId) {
-        loadProfiler.record("host.request.received", {
-          traceId,
-          command: String(msg.command || ""),
-          surface: String(msg.profileSurface || ""),
-          workspace: String(msg.profileWorkspace || ""),
-        });
-      }
-      void observeHostWriter("ui", () => panels.requests.run(session, () => handleMessage(msg, m => panels.reply(session, {
-        ...m,
-        ...(traceId ? { profileRequestId: traceId } : {}),
-      }), context))).catch(error => {
+      void dispatchPanelMessage(session, msg, context).catch(error => {
         log.warn(`PKM panel request was not completed: ${error instanceof Error ? error.message : String(error)}`);
-      }).finally(() => {
-        if (/^(save|delete|markDone|skillRename|skillMove|skillSet|noteSet|knowledgeTrash|createKnowledge|updateKnowledgeMetadata|recipe(?:Create|Update|Delete|Trash|Folder)|project(?:Create|Overview|Link|Lifecycle|Checkpoint)|ganttTask(?:Create|Update|Delete)|thread(?:Create|Rename|Move)|server(?:Update|Delete|Create)|envUpdate)/.test(String(msg.command || ""))) panels.broadcast({ command: "sharedDataChanged" }, target);
-        if (traceId) {
-          loadProfiler.record("host.request.completed", {
-            traceId,
-            command: String(msg.command || ""),
-            surface: String(msg.profileSurface || ""),
-            durationMs: Math.round(performance.now() - startedAt),
-          });
-        }
       });
     },
     undefined, context.subscriptions
@@ -8803,7 +8844,7 @@ async function handleMessageObserved(
   context: vscode.ExtensionContext
 ): Promise<void> {
   if (await compatibilityRoute?.handleSettings(msg, respond)) return;
-  if (msg.command === "mcpBackendSwitchRead" || msg.command === "mcpBackendSwitchApply") {
+  if (msg.command === "mcpBackendSwitchRead" || msg.command === "mcpBackendSwitchApply" || msg.command === "mcpBackendSwitchConnect") {
     respond({ command: "mcpBackendSwitchResult", data: { requestId: msg.requestId, error: "unbound" } });
     return;
   }
@@ -8811,8 +8852,8 @@ async function handleMessageObserved(
   const session = panelSession();
   try {
   checkPanelEdit(msg);
-  if (msg.command === "openApplications") {
-    await vscode.commands.executeCommand("personalKnowledge.openApplications");
+  if (msg.command === "openApplications" || msg.command === "openSharedBrowser") {
+    await vscode.commands.executeCommand(`personalKnowledge.${msg.command}`);
     return;
   }
   const application = applicationForMessage(msg.command, msg.tab ?? msg.profileSurface);
@@ -9077,6 +9118,11 @@ async function handleMessageObserved(
       if (!fragments) throw new Error("User Profile fragment service did not return a snapshot.");
       respond({ command: "userProfile", data: { user: store.user(),
         scope: store.syncEnabled ? "Knowledge Root repository cards" : "Private Host cards", fragments } });
+      break;
+    }
+
+    case "accountBackend": {
+      await vscode.commands.executeCommand("personalKnowledge.accountBackend");
       break;
     }
 
@@ -10839,7 +10885,10 @@ async function handleMessageObserved(
       if (saveResult.automationBlocked) {
         vscode.window.showWarningMessage("Automatic synchronization remains off. Run Initial Sync successfully, resolve and push every conflict, then enable automation manually.");
       }
-      if (target.authentication?.method !== "vscode") await context.secrets.delete(githubSyncSecretKey(target.id));
+      if (target.authentication?.method !== "vscode") {
+        githubSyncCredentialCache(context).invalidate(target.id);
+        await context.secrets.delete(githubSyncSecretKey(target.id));
+      }
       configureGitHubSyncScheduler(context);
       if (saveResult.initialSetup) {
         const savedTarget = githubSyncTargetById(context, target.id);
@@ -10905,6 +10954,7 @@ async function handleMessageObserved(
         targets: currentTargets.filter(target => target.id !== targetId),
         result: undefined,
       }));
+      githubSyncCredentialCache(context).invalidate(targetId);
       await context.secrets.delete(githubSyncSecretKey(targetId));
       configureGitHubSyncScheduler(context);
       try {
@@ -11162,7 +11212,7 @@ async function handleMessageObserved(
       _treeProvider?.refresh();
       try {
         await refreshKnowledgeInventory(context);
-        await refreshRetrievalIndex(context);
+        await runAutomaticRetrievalRefresh(context);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         log.warn(`Force use Remote target=${targetId} applied=${result.commit}; inventory/retrieval refresh failed: ${detail}`);
@@ -11365,12 +11415,15 @@ async function handleMessageObserved(
       const contentType = ({ skills: "skill", notes: "note", papers: "research", scripts: "script" } as const)[msg.tab as "skills" | "notes" | "papers" | "scripts"];
       try {
         if (!contentType) throw new Error("This collection does not support indexed search.");
-        if (!retrievalWorker) await refreshRetrievalIndex(context);
-        if (!retrievalWorker) throw new Error("The unified retrieval worker is not ready. Check Settings → Router.");
-        const result = await retrievalWorker.query({ schema: "pkm.retrieval.query/v1",
-          requestId: String(msg.requestId), text: String(msg.q || ""), contentTypeFilter: [contentType],
-          scope: { capabilityId: "panel.search" }, topK: 100, route: mode,
-          generation: { mode: "latest-ready" }, diagnostics: "summary" });
+        const fullRetrieval = applicationRuntimes.retrievalScope() === "full";
+        if (!fullRetrieval && mode !== "lexical")
+          throw new Error("Enable full Retrieval in Applications for semantic or dual search. No lexical results were substituted.");
+        const result = fullRetrieval
+          ? await (await requireRetrievalWorker(context)).query({ schema: "pkm.retrieval.query/v1",
+            requestId: String(msg.requestId), text: String(msg.q || ""), contentTypeFilter: [contentType],
+            scope: { capabilityId: "panel.search" }, topK: 100, route: mode,
+            generation: { mode: "latest-ready" }, diagnostics: "summary" })
+          : lexicalPanelSearch(currentRetrievalSnapshot(), String(msg.q || ""), contentType, String(msg.requestId));
         const groups = sharedMarket?.cachedGroups(msg.tab as SharedContentType) || [];
         const inventory = knowledgeInventory?.entries() || [];
         const hits = result.hits.map(hit => {
@@ -11503,6 +11556,11 @@ async function handleMessageObserved(
       if (!firstContentRecorded && performanceStateDir && activationStartedAt) {
         firstContentRecorded = true;
         recordPerformanceMetric(performanceStateDir, "startup.first_content_ms", Date.now() - activationStartedAt, itemCount);
+      }
+      const timingSession = panelSession();
+      if (!timingSession.firstContentRecorded && performanceStateDir && timingSession.panel) {
+        timingSession.firstContentRecorded = true;
+        recordPerformanceMetric(performanceStateDir, "panel.open_to_content_ms", Date.now() - timingSession.openedAt, itemCount);
       }
       if (!msg.silent) respond({ command: "loadingProgress", data: { stage: "ready", percent: 100, current: itemCount, total: itemCount, message: "Ready", detail: `${folderCount} folders` } });
       break;
@@ -11697,6 +11755,12 @@ async function handleMessageObserved(
       } catch (error) {
         respond({ command: "noteTodoResult", data: { slug, requestId: msg.requestId, error: error instanceof Error ? error.message : String(error) } });
       }
+      break;
+    }
+
+    case "developmentTaskProject": {
+      respond({ command: "developmentTaskProjectResult", data: { projectId: msg.projectId, requestId: msg.requestId,
+        error: "Development task execution is owned by the account Backend. Open the account-owned workspace panel; no native shadow ledger was created." } });
       break;
     }
 
@@ -13243,7 +13307,8 @@ async function handleMessageObserved(
     case "getSyncContentList": {
       const skills   = (skillList() as any[]).map((r: any) => ({ id: r.name,  label: r.name,  cat: r.category ?? "", meta: "" }));
       const notes    = (noteList(undefined, 200) as any[]).map((r: any) => ({ id: r.slug,  label: r.title, cat: r.category ?? "", meta: r.type }));
-      const papers   = (paperList() as any[]).map((p: any) => ({ id: p.slug, label: p.title, cat: p.category ?? p.topic ?? "", meta: p.year ? String(p.year) : "" }));
+      const papers   = applicationRuntimes.research.available()
+        ? paperList().map(p => ({ id: p.slug, label: p.title, cat: p.category ?? p.topic ?? "", meta: p.year ? String(p.year) : "" })) : [];
       const prompts  = promptList().flatMap(t => ({ id: `${t.project}/${t.task}`, label: t.task, cat: t.project, meta: "" }));
       const scripts  = (scriptList() as any[]).map((s: any) => ({ id: s.path, label: s.file, cat: s.category ?? "", meta: s.lang }));
       const packages = packageList().map((p: any) => ({ id: p.name, label: p.name, cat: "", meta: p.lang }));
@@ -13384,7 +13449,7 @@ async function handleMessageObserved(
 
     case "registerCopilotMcp": {
       try {
-        const completed = await registerCopilotMcpUserConfig();
+        const completed = await registerCopilotMcpUserConfig(context);
         respond({ command: "mcpStatus", data: mcpPanelStatusData() });
         respond({ command: "mcpActionResult", data: { action: "registerCopilotMcp", ok: completed, cancelled: !completed, message: "Copilot CLI user configuration matches. Verify discovery and check_version in that client's new chat." } });
       } catch (error) {
@@ -13760,7 +13825,7 @@ async function handleMessageObserved(
       }
       try {
         checkPanelEdit(msg);
-        fs.writeFileSync(full, content);
+        scriptSave(relPath, content);
         // Content changed → all cached AI summaries for this script are stale
         fs.rmSync(scriptCacheDir(relPath), { recursive: true, force: true });
         advancePanelEditBaseline("script", relPath, respond);
@@ -13978,6 +14043,29 @@ async function ensureMcpRuntime(context: vscode.ExtensionContext): Promise<Await
     setupProgress(integrationMaintenanceState, message);
     throw error;
   }
+}
+
+async function initializeStoreBackground(
+  context: vscode.ExtensionContext,
+  firstConfiguration: boolean,
+  startConfiguredNativeMcp: (() => Promise<void>) | undefined,
+): Promise<void> {
+  await observeHostWriter("ui", async () => {
+    activePanel()?.webview.postMessage({ command: "loadingProgress", data: { stage: "background", percent: 82, message: "Setting the library wards…" } });
+    if (!fs.existsSync(path.join(getStorePath(), ".git"))) ensureGitRepo();
+    schedulePublishedShareRefresh(context, 10_000);
+    scheduleRetrievalRefresh(context, 10_000);
+    const integrationStartedAt = Date.now();
+    const integration = maintainPkmIntegration(context).then(async () => {
+      if (performanceStateDir) recordPerformanceMetric(performanceStateDir, "startup.integration_ms", Date.now() - integrationStartedAt);
+      await startConfiguredNativeMcp?.();
+    });
+    const tasks: Promise<unknown>[] = [integration];
+    if (firstConfiguration) tasks.push(maybeSeedExamples(context).catch(error => log.warn(`example seed failed: ${(error as Error).message}`)));
+    if (!scopedSyncRefreshState()?.pending && !scopedSyncRefreshState()?.active) tasks.push(refreshKnowledgeInventory(context));
+    const [result] = await Promise.allSettled(tasks);
+    if (result.status === "rejected") throw result.reason;
+  });
 }
 
 function maintainPkmIntegration(context: vscode.ExtensionContext): Promise<void> {
@@ -15337,6 +15425,16 @@ function registerExtensionHostRuntime(context: vscode.ExtensionContext, isBusy: 
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  activationStartedAt = Date.now();
+  firstContentRecorded = false;
+  performanceStateDir = path.join(context.globalStorageUri.fsPath, "performance");
+  configureApplicationDistribution(loadApplicationDistribution(context.extensionPath));
+  registerAccountBackendManagement(context);
+  registerAccountApplicationManagement(context, () => resolvedStorePath(context)?.path || "");
+  if (await activateAccountApplicationClient(context, () => resolvedStorePath(context)?.path || "")) {
+    recordPerformanceMetric(performanceStateDir, "startup.activation_ms", Date.now() - activationStartedAt);
+    return;
+  }
   if (activateNativeSubscriptionUi(context, () => resolvedStorePath(context)?.path || "",
     (webview, root) => getWebviewHtml(webview, context, root))) return;
   if (await activateNativeChatUiExperimental(context, () => resolvedStorePath(context)?.path || "")) return;
@@ -15346,7 +15444,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     registerProtectedSubscriptionFixture(context);
     return;
   }
-  await initializeApplicationCenter(context);
+  const featurePlugins = initializeFeaturePlugins(context, { observe: work => {
+    if (retrievalAdmissionClosed) throw new Error("PKM is draining. Reload this window before starting a plugin command.");
+    return hostWriterAdmission ? hostWriterAdmission.observe("ui", work) : work();
+  } });
+  const applicationCenter = await initializeApplicationCenter(context, featurePlugins, async id => {
+    const browser = currentBrowserHostUi();
+    if (browser?.navigate) {
+      if (id === "chat") { browser.navigate("chat"); return; }
+      const routes: Record<string, { tab: string; workspace: string }> = {
+        skills: { tab: "skills", workspace: "knowledge" }, notes: { tab: "notes", workspace: "knowledge" },
+        scripts: { tab: "scripts", workspace: "tools" }, environments: { tab: "environments", workspace: "tools" },
+        automation: { tab: "recipes", workspace: "automation" },
+      };
+      if (!routes[id]) throw new Error("Unknown bundled plugin.");
+      browser.navigate("panel", routes[id]); return;
+    }
+    if (id === "chat") { await vscode.commands.executeCommand("personalKnowledge.chatPluginStatus"); return; }
+    const tabs: Record<string, string> = { skills: "skills", notes: "notes", scripts: "scripts",
+      environments: "environments", automation: "recipes" };
+    const tab = tabs[id];
+    if (!tab) throw new Error("Unknown bundled plugin.");
+    openPanelTab(context, tab);
+  });
   const earlyRoot = resolvedStorePath(context)?.path || "";
   let earlyManagedProfile: ReturnType<typeof registerManagedProfile> | undefined;
   let earlyInstallations: ReturnType<typeof observeManagedProfileInstallations> | undefined;
@@ -15383,19 +15503,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ] : []),
   );
   retrievalSolutionDisposed = false;
-  activationStartedAt = Date.now();
-  firstContentRecorded = false;
-  performanceStateDir = path.join(context.globalStorageUri.fsPath, "performance");
+  recordPerformanceMetric(performanceStateDir, "startup.prelude_ms", Date.now() - activationStartedAt);
   configureCopilotSdk({ storageDir: context.globalStorageUri.fsPath });
   log.init(context);
   let apiChat: ReturnType<typeof registerApiChatShell> | undefined;
-  const gatewayRoute = compatibilityRoute = process.platform === "linux" && Number(context.extension.packageJSON.version.split(".")[0]) === 5
+  const gatewayRoute = compatibilityRoute = process.platform === "linux"
     && process.env.PKM_MANAGED_WRITER_SESSION === undefined && readAccountMcpBinding()?.registrationOwner !== "manual-user"
     ? createBundledCompatibilityRoute({
       extensionPath: context.extensionPath, storage: context.globalStorageUri.fsPath,
       root: getStorePath, managed: managedMcpServerDirectory, python: resolveMcpPython,
       startupStatus: () => ({ pending: nativeMcpStarting || integrationMaintenanceState === "running",
         error: nativeMcpStartupError || integrationMaintenanceError || undefined }),
+      reportRecoveryError: error => log.warn(`PKM MCP released-owner callback cleanup: ${String(error)}`),
+      async publishCommittedRuntime(runtime) {
+        const { prepareStableMcpLauncher, stableMcpLauncherDirectory } = await import("./mcp/stable-mcp-launcher");
+        const root = getStorePath();
+        if (!fs.existsSync(path.join(stableMcpLauncherDirectory(root), "launcher-review.json"))) return;
+        await prepareStableMcpLauncher({ root, extensionPath: runtime.extensionPath,
+          executable: process.execPath, writable: true });
+      },
       service: () => ({ knowledgeRoot: getStorePath(), globalStoragePath: context.globalStorageUri.fsPath,
         extensionVersion: String(context.extension.packageJSON.version),
         serviceEntryPath: path.join(context.extensionPath, "dist/runtime/pkm-service-entry.js") }),
@@ -15419,11 +15545,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           || binding.knowledgeRoot !== root || !stat.isDirectory() || stat.isSymbolicLink()
           || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0)
           throw new Error("Live switching requires this Linux or Remote-SSH profile's canonical, owner-write-only Knowledge Root configured for native pkm. Manual/external MCP routes are unsupported.");
-      }, hasActiveChatWork: () => apiChat?.isBusy ?? true, async confirm(review) {
-        const label = (mode: string) => mode === "original" ? "Original MCP" : "Bundled v5 MCP";
+      }, hasActiveChatWork: () => apiChat?.isBusy ?? true,
+      async recoverRelays(roles) {
+        if (roles.includes("workbench")) await vscode.commands.executeCommand("personalKnowledge.startPkmMcp");
+        if (roles.includes("chat")) {
+          if (!apiChat) throw new Error("PKM Chat is not registered. Enable PKM Chat and reload this window.");
+          await apiChat.observeLiveGateway();
+        }
+      }, async confirm(review) {
+        const label = (runtime: { generation: string; runtimeBuild: string }) =>
+          `PKM generation ${runtime.generation.slice(0, 8)} (${runtime.runtimeBuild.slice(0, 12)})`;
         return await vscode.window.showWarningMessage(`Switch pkm from ${label(review.from)} to ${label(review.to)}?`,
           { modal: true, detail: "Workbench and PKM Chat keep the same connections and Original library. This does not roll back storage or replay calls." },
-          "Switch backend") === "Switch backend";
+          "Switch runtime") === "Switch runtime";
       } },
       assertAllowed() {
         if (!vscode.workspace.isTrusted || !getStorePath() || process.env.PKM_MANAGED_WRITER_SESSION !== undefined
@@ -15438,6 +15572,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   if (gatewayRoute) context.subscriptions.push(vscode.commands.registerCommand(
     "_personalKnowledge.pkmCompatibilityRouteStatus", () => gatewayRoute.status()));
   setChatStartupTrace(message => log.startup(`${message} (activation+${Date.now() - activationStartedAt}ms)`));
+  const { registerCaffeinateCommand } = await import("./runtime/chat-caffeinate");
+  registerCaffeinateCommand(context, message => log.warn(message));
   try {
     const { registerChatPluginRuntime } = await import("./chat/chat-plugin-vscode");
     registerChatPluginRuntime(context, message => log.startup(message));
@@ -15456,6 +15592,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           () => chat.observeLiveGateway()));
       chat.setHostWriterObserver((work, cancellation) => cancellation
         ? observeHostChatCancellation(work) : observeHostWriter("chat", work));
+      const { registerChatCaffeinate } = await import("./runtime/chat-caffeinate");
+      registerChatCaffeinate(context, chat, message => log.warn(message));
       return chat;
     });
     portalChatContext = (chatId, label) => {
@@ -15498,6 +15636,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
   if (gatewayRoute) registerOriginalBrowserActivation(context, { root: getStorePath, select: gatewayRoute.launch,
     bindBrowserReads: gatewayRoute.bindBrowserReads, chat: apiChat });
+  registerSharedBrowserActivation(context, {
+    root: getStorePath,
+    assertAdmission: () => { if (retrievalAdmissionClosed || !_storeReady) throw new Error("PKM host is not accepting browser work."); },
+    report: error => log.error(`PKM Browser: ${error.message}`),
+    development: {
+      refreshChat: () => refreshDevelopmentChatPlugin(context),
+      prepareRestart: async () => {
+        if (managedHostBusy()) return false;
+        retrievalAdmissionClosed = true;
+        await Promise.all([
+          featurePlugins.drain(),
+          drainManagedHost(hostWriterAdmission, async () => { await apiChat?.drainManagedWriter(); }, retrievalWorker),
+        ]);
+        await gatewayRoute?.dispose();
+        return true;
+      },
+    },
+    createClient: async (surface, binding) => {
+      if (surface === "applications") {
+        const target = new BrowserPanel("personalKnowledge.applications", "Applications", binding);
+        applicationCenter.attachPanel(target);
+        return { html: target.webview.html,
+          dispatch: async message => withBrowserHostUi(binding, () => target.webview.receive(message)), dispose: () => target.dispose() };
+      }
+      if (surface === "chat") {
+        if (!apiChat) throw new Error("PKM Chat is unavailable.");
+        const view = new BrowserChatView(binding);
+        try {
+          const dispatch = await apiChat.attachBrowserView(view);
+          return { html: view.webview.html, dispatch: message => withBrowserHostUi(binding, () => dispatch(message)), dispose: () => view.dispose() };
+        } catch (error) { view.dispose(); throw error; }
+      }
+      const target = new BrowserPanel("personalKnowledge", "Personal Knowledge Manager", binding);
+      try {
+        initializePanel(target, context, false);
+        const session = panels.instances.get(target)!;
+        return { html: target.webview.html, dispatch: message => withBrowserHostUi(binding, () => dispatchPanelMessage(session, message, context)), dispose: () => target.dispose() };
+      } catch (error) { target.dispose(); throw error; }
+    },
+  });
   githubSyncDiagnostics.init(context);
   loadProfiler.init(context);
   loadProfiler.record("host.activation.started");
@@ -15529,7 +15707,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     userPortConfiguration.update(setting, stableUserPort(setting), vscode.ConfigurationTarget.Global)));
   recordActivationPhase("ports");
   chatCtx = context;
-  configurePortalRuntime({
+  if (applicationEnabled("collaboration")) configurePortalRuntime({
     state: id => getChatMgr().portalStateForChat(id),
     permission: (id, tool, resource) => getChatMgr().portalToolAllowed(id, tool, resource),
     invalidate: id => getChatMgr().invalidatePortal(id),
@@ -15750,7 +15928,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(legacyUpgradeCheck);
     legacyUpgradeCheck.schedule();
   }
-  const managedHostBusy = () => apiChat?.isBusy === true || backgroundTaskRegistry.snapshot().tasks.some(task => task.status === "running");
+  const managedHostBusy = () => featurePlugins.isBusy || apiChat?.isBusy === true || backgroundTaskRegistry.snapshot().tasks.some(task => task.status === "running");
   const managedSessionId = process.env.PKM_MANAGED_WRITER_SESSION;
   context.subscriptions.push(vscode.commands.registerCommand("personalKnowledge.checkManagedOriginalEnvironmentsExperimental", async () => {
     const reason = !vscode.workspace.isTrusted || !managedSessionId || !earlyManagedProfile || !hostWriterAdmission
@@ -15783,6 +15961,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       async () => {
         retrievalAdmissionClosed = true;
         const results = await Promise.allSettled([
+          featurePlugins.drain(),
           managedRootChildren?.close() ?? Promise.resolve(),
           drainManagedHost(hostWriterAdmission, async () => { await apiChat?.drainManagedWriter(); }, retrievalWorker),
         ]);
@@ -16129,7 +16308,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     registerHostWriterCommand("personalKnowledge.configureNativeMcpDiscovery", () => configurePkmMcp(context)),
     registerHostWriterCommand("personalKnowledge.offerPkmMcpConfiguration", (reason: string) => offerPkmMcpConfiguration(context, reason)),
-    vscode.commands.registerCommand("personalKnowledge.registerCopilotMcp", () => registerCopilotMcpUserConfig()),
+    vscode.commands.registerCommand("personalKnowledge.registerCopilotMcp", () => registerCopilotMcpUserConfig(context)),
   );
 
   // Register sidebar tree view + commands FIRST so they're always available
@@ -17299,16 +17478,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         treeProvider.refresh();
         postToPanel({ command: "saved" }); // re-fetch if panel already open
       }
-      setImmediate(() => { void observeHostWriter("ui", async () => {
-        activePanel()?.webview.postMessage({ command: "loadingProgress", data: { stage: "background", percent: 82, message: "Setting the library wards…" } });
-        if (!fs.existsSync(path.join(getStorePath(), ".git"))) ensureGitRepo();
-        schedulePublishedShareRefresh(context, 10_000);
-        scheduleRetrievalRefresh(context, 10_000);
-        const tasks: Promise<unknown>[] = [maintainPkmIntegration(context)];
-        if (firstConfiguration) tasks.push(maybeSeedExamples(context).catch(error => log.warn(`example seed failed: ${(error as Error).message}`)));
-        if (!scopedSyncRefreshState()?.pending && !scopedSyncRefreshState()?.active) tasks.push(refreshKnowledgeInventory(context));
-        await Promise.allSettled(tasks);
-      }).then(() => startConfiguredNativeMcp?.()).catch(error => {
+      setImmediate(() => { void initializeStoreBackground(context, firstConfiguration, startConfiguredNativeMcp).catch(error => {
         const message = error instanceof Error ? error.message : String(error);
         log.warn(`background initialization or native MCP startup failed: ${message}`);
         if (!integrationMaintenanceErrorShown) void vscode.window.showWarningMessage(`PKM automatic MCP startup failed: ${message}`);
@@ -17326,6 +17496,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   loadProfiler.record("host.activation.completed", { durationMs: activationDuration });
   log.info(`activation complete durationMs=${activationDuration}`);
+  context.subscriptions.push(vscode.commands.registerCommand("_personalKnowledge.confirmAccountClientDrain", async () => {
+    if (!managedDrainBinding) throw new Error("This native profile has no registered managed domain-drain adapter.");
+    return managedDrainBinding.confirm();
+  }));
   try {
     registerExtensionHostRuntime(context, managedHostBusy, () => !!reloadManagedHost, managedDrainBinding);
   } catch (error) { log.warn(`Host coordination unavailable: ${String(error)}`); }
@@ -17595,14 +17769,15 @@ function startFileWatcher(context: vscode.ExtensionContext): void {
 }
 
 export async function deactivate(): Promise<void> {
-  await closeOriginalBrowserActivation();
-  await compatibilityRoute?.dispose().catch(() => { console.error("PKM compatibility custody remains unconfirmed."); });
-  compatibilityRoute = undefined;
   retrievalSolutionDisposed = true;
   retrievalAdmissionClosed = true;
   const retrievalDrain = retrievalWorker?.closeOwned().catch(error => {
     log.warn(`Retrieval owner drain is unknown; worker state was preserved: ${String(error)}`);
   });
+  await closeSharedBrowserActivation();
+  await closeOriginalBrowserActivation();
+  await compatibilityRoute?.dispose().catch(() => { console.error("PKM compatibility custody remains unconfirmed."); });
+  compatibilityRoute = undefined;
   await closeNextManagedTrial().catch(() => { console.error("PKM Next trial did not drain; write outcomes remain unknown."); });
   void disposeCopilotSdk();
   if (retrievalSolutionTimer) clearTimeout(retrievalSolutionTimer);

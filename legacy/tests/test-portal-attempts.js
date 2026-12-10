@@ -5,6 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { randomUUID } = require("node:crypto");
 const ts = require("typescript");
+const { chatControllerRuntime } = require("./fixtures/chat-controller-runtime");
 
 function sourceModule(file) {
   const exports = {};
@@ -117,8 +118,9 @@ function viewFixture() {
   const names = new Set(["executeRemoteTask", "readPortalTaskAttempts", "send", "sendObserved", "chooseVscodeModel", "availableVscodeModels", "invalidateModels"]);
   const methods = declaration.members.filter(node => names.has(node.name?.getText(ast))).map(node => node.getText(ast)).join("\n");
   const scope = {
+    withChatPluginAttempt: require("../dist/chat/api-chat-client").withChatPluginAttempt,
     randomUUID, portalTaskAttempts, portalTaskReplyLink, portalPersonaSnapshot: value => value,
-    vscode: { workspace: { isTrusted: true, workspaceFolders: [] } }, chatPkmUrl: (_namespace, id) => `pkm://fixture/chat/${id}`,
+    vscode: { workspace: { isTrusted: true, workspaceFolders: [] }, window: {} }, chatPkmUrl: (_namespace, id) => `pkm://fixture/chat/${id}`,
     AbortController, setInterval, clearInterval, setTimeout, clearTimeout, console, Map, Set,
     assertVscodeModelCallable() {}, vscodeModelProfile: model => model,
     abortable(promise, signal) {
@@ -138,6 +140,7 @@ function viewFixture() {
   const store = { namespace: "fixture", resolveChat: id => { assert.equal(id, chat.id); return chat; } };
   const view = Object.assign(Object.create(scope.Fixture.prototype), {
     openStore() { this.store = store; return store; }, assertRunnable() {},
+    runtime: chatControllerRuntime(scope.vscode),
     observeHostWriter(work) { return work(); },
     chats: new Map(), running: new Map(), queueDrains: new Set(),
     modelDiscoveries: new Map(), discoveries: new Set(), modelEpoch: 0,
@@ -233,7 +236,7 @@ test("explicit Copilot SDK Connect is cancellable, cleans discovery and does not
   let pickerCalls = 0, cancellation, disposeCalls = 0, connectSignal;
   scope.vscode.QuickPickItemKind = { Separator: -1 };
   scope.vscode.ProgressLocation = { Notification: 15 };
-  scope.vscode.window = {
+  Object.assign(scope.vscode.window, {
     showQuickPick: async choices => { await choices; pickerCalls++; return { id: "copilot-sdk" }; },
     withProgress: async (options, task) => {
       assert.equal(options.cancellable, true);
@@ -244,7 +247,7 @@ test("explicit Copilot SDK Connect is cancellable, cleans discovery and does not
       cancellation();
       return pending;
     },
-  };
+  });
   scope.discoverCopilotSdkModels = (_host, signal, _deps, interactive) => {
     connectSignal = signal;
     assert.equal(interactive, true);
@@ -337,6 +340,11 @@ test("lazy Chat shell exposes an async request-scoped reader and coalesces backe
       commands: { registerCommand() { return { dispose() {} }; } },
     },
     registerVisualizationWindow() {}, registerApiChatHost() {},
+  };
+  scope.requireNativeChatHost = () => scope.vscode;
+  scope.require = name => {
+    assert.equal(name, "./visualization-window");
+    return { registerVisualizationWindow: scope.registerVisualizationWindow };
   };
   vm.runInNewContext(ts.transpileModule(`${declaration.getText(ast).replace(/^export /, "")}\nglobalThis.register = registerApiChatShell;`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },

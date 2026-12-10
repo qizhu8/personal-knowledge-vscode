@@ -2,8 +2,8 @@
 const assert = require("assert");
 const crypto = require("crypto");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
+const { createRequire } = require("node:module");
 const { execFileSync } = require("child_process");
 
 function canonical(value) {
@@ -12,34 +12,20 @@ function canonical(value) {
   return value;
 }
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-skill-mcp-"));
+const root = fs.mkdtempSync(path.join(__dirname, ".pkm-skill-mcp-"));
+const runtimeRequire = createRequire(path.join(__dirname, "../dist/mcp/mcp.js"));
 try {
-  const source = fs.readFileSync(path.join(__dirname, "..", "src", "mcp/mcp.ts"), "utf8");
+  const source = fs.readFileSync(path.join(__dirname, "..", "src", "mcp/mcp-generation-files.ts"), "utf8");
   assert(source.includes("fastmcp>=2.0.0,<4.0.0"), "generated MCP requirements must exclude incompatible FastMCP major versions");
   const generatedDirectory = path.join(root, "generated");
   const compiledDirectory = path.join(root, "compiled");
   fs.mkdirSync(compiledDirectory, { recursive: true });
   fs.writeFileSync(path.join(compiledDirectory, "mcp.js"), 'module.exports = require("./mcp/mcp");');
-  const generationScript = require("typescript").transpileModule(source.slice(source.indexOf("export async function generateMcpServer(")), {
-    compilerOptions: { target: require("typescript").ScriptTarget.ES2020, module: require("typescript").ModuleKind.CommonJS },
-  }).outputText;
-  const generation = {
-    exports: {}, fs, path, require, process, __dirname: path.join(compiledDirectory, "mcp"),
-    createHash: crypto.createHash,
-    ensureRecipeCompiler: require("../dist/mcp/recipe-compiler").ensureRecipeCompiler,
-    getStorePath: () => path.join(root, "generation-store"),
-    managedMcpServerDirectory: () => generatedDirectory,
-    mcpStatus: () => ({ newerThanExpected: false }),
-    configuredMcpFeatureDomains: () => ["knowledge", "automation", "skillRouter"],
-    writeMcpFeatureDomainConfig() {}, writeActionWorkspaceConfig() {},
-    resolveMcpPython: () => "python",
-    mcpStdioCommand: (command, args) => ({ command, args }),
-    UNIFIED_MCP_VERSION: "test", KNOWLEDGE_MCP_VERSION: "test", CHAT_MCP_VERSION: "test",
-    RECIPE_MCP_VERSION: "test", AGENT_SESSION_MCP_VERSION: "test",
-  };
-  require("vm").runInNewContext(generationScript, generation);
-  const generated = generation.generateMcpServerFiles({
-    extensionPath: path.join(__dirname, ".."), globalStorageUri: { fsPath: path.join(root, "global-storage") },
+  const generated = require("../dist/mcp/mcp-generation-files").generateManagedMcpFiles({
+    extensionPath: path.join(__dirname, ".."), knowledgeRoot: path.join(root, "generation-store"),
+    storageDirectory: path.join(root, "global-storage"), python: "python",
+    features: { enabledFeatureDomains: ["knowledge", "automation", "skillRouter"],
+      enabledApplications: ["research", "retrieval", "skill-router"], installedApplications: ["research", "retrieval", "skill-router"] },
   }, generatedDirectory);
   assert.strictEqual(generated.serverPath, path.join(generatedDirectory, "server.py"));
   const generatedPython = fs.readFileSync(generated.serverPath, "utf8");
@@ -105,8 +91,8 @@ Build deterministic training datasets and validate every exported split.`);
   }
   const retrievalState = path.join(root, "retrieval-state");
   const environmentsRegistry = path.join(root, "environments", "registry.json");
-  const render = new Function("UNIFIED_MCP_VERSION", "KNOWLEDGE_MCP_VERSION", "CHAT_MCP_VERSION", "RECIPE_MCP_VERSION", "AGENT_SESSION_MCP_VERSION", "storeFwd", "subscriptionCacheFwd", "retrievalStateFwd", "environmentsRegistryFwd", "context", `return \`${match[1]}\`;`);
-  const server = render("test", "test", "test", "test", "test", store.replaceAll('\\', '/'), subscriptionCache.replaceAll('\\', '/'), retrievalState.replaceAll('\\', '/'), environmentsRegistry.replaceAll('\\', '/'), { extensionPath: path.resolve(__dirname, "..") });
+  const render = new Function("require", "UNIFIED_MCP_VERSION", "KNOWLEDGE_MCP_VERSION", "CHAT_MCP_VERSION", "RECIPE_MCP_VERSION", "AGENT_SESSION_MCP_VERSION", "storeFwd", "subscriptionCacheFwd", "retrievalStateFwd", "environmentsRegistryFwd", "options", `return \`${match[1]}\`;`);
+  const server = render(runtimeRequire, "test", "test", "test", "test", "test", store.replaceAll('\\', '/'), subscriptionCache.replaceAll('\\', '/'), retrievalState.replaceAll('\\', '/'), environmentsRegistry.replaceAll('\\', '/'), { extensionPath: path.resolve(__dirname, ".."), features: { enabledApplications: ["research", "retrieval", "skill-router"] } });
   const moduleDir = path.join(root, "module");
   fs.mkdirSync(moduleDir, { recursive: true });
   fs.writeFileSync(path.join(moduleDir, "server.py"), server);
@@ -116,7 +102,7 @@ Build deterministic training datasets and validate every exported split.`);
   fs.copyFileSync(path.join(__dirname, "..", "resources", "mcp_call_guard.py"), path.join(moduleDir, "mcp_call_guard.py"));
   fs.copyFileSync(path.join(__dirname, "..", "resources", "diagnostic_log.py"), path.join(moduleDir, "diagnostic_log.py"));
   fs.copyFileSync(path.join(__dirname, "..", "resources", "api_chat_control.py"), path.join(moduleDir, "api_chat_control.py"));
-  for (const resource of ["knowledge_recovery.py", "knowledge_mutations.py", "knowledge_mutations.js", "note_inventory.py", "todo_api.py", "capability_api.py", "knowledge_snapshots.py", "asset_classification.py", "asset_classification.js"]) {
+  for (const resource of ["node_runtime.py", "root_writer_fence.py", "knowledge_recovery.py", "knowledge_mutations.py", "knowledge_mutations.js", "note_inventory.py", "todo_api.py", "capability_api.py", "knowledge_snapshots.py", "asset_classification.py", "asset_classification.js"]) {
     fs.copyFileSync(path.join(__dirname, "..", "resources", resource), path.join(moduleDir, resource));
   }
   for (const resource of ["action_runtime.py", "action_modules.py", "action_authoring.py", "action_monitoring.py", "action_azuredevops.py", "action_run_store.py", "action_recovery.py", "action_components.py"]) {
@@ -215,10 +201,11 @@ async def assert_structured_board_transport():
         assert done['items'][0]['state'] == 'Done' and 'acceptanceDecision' not in done['items'][0]
         # Trusted local user establishes the Story contract and a separately scoped external worker.
         import subprocess
+        from node_runtime import resolve_node
         setup = "const s=require(process.argv[1]+'/dist/knowledge/filestore');s.setStorePath(process.argv[2]);let r=s.noteWorkItemsRead(process.argv[3]);for(const item of JSON.parse(process.argv[4]))r=s.noteWorkItemCommand(process.argv[3],r.digest,{action:'create',item},{id:'user:local',role:'user'});console.log(s.todoBoardGrantWorker(process.argv[3],r.digest,'external:claude:transport'));"
         story = dict(record,id='transport-story',kind='UserStory',storyStatus='draft')
         child = dict(record,id='transport-child',parentId='transport-story',ownerId='external:claude:transport',owner='Claude transport worker')
-        worker_token = subprocess.run([server._KNOWLEDGE_NODE,'-e',setup,server._KNOWLEDGE_EXTENSION,str(server.STORE),slug,json.dumps([story,child])],capture_output=True,text=True,check=True).stdout.strip()
+        worker_token = subprocess.run([resolve_node(server._KNOWLEDGE_NODE),'-e',setup,server._KNOWLEDGE_EXTENSION,str(server.STORE),slug,json.dumps([story,child])],capture_output=True,text=True,check=True).stdout.strip()
         observed = (await client.call_tool('note_work_items', {'slug':slug})).structured_content
         assert any(item.get('kind') == 'UserStory' for item in observed['items'])
         external = (await client.call_tool('note_work_item_command', {'slug':slug,'expected_digest':observed['digest'],'worker_token':worker_token,'command':{'action':'claim','id':'transport-child'}})).structured_content
@@ -515,7 +502,7 @@ async def assert_note_inventory_transport():
 asyncio.run(assert_note_inventory_transport())
 print('Note inventory MCP: default 50, unlimited limit=0, recursive paging and stable identities passed')
 `);
-  execFileSync("python", [path.join(moduleDir, "exercise.py")], { cwd: moduleDir, stdio: "inherit", env: { ...process.env, PKM_CAPABILITY_PROFILE:"legacy" } });
+  execFileSync("python", [path.join(moduleDir, "exercise.py")], { cwd: moduleDir, stdio: "inherit", env: { ...process.env, PKM_NODE_EXECUTABLE: process.execPath, PKM_CAPABILITY_PROFILE:"legacy" } });
   fs.writeFileSync(path.join(moduleDir, "feature-domains.json"), JSON.stringify({ schema: 1, enabled: ["skillRouter"] }));
   fs.writeFileSync(path.join(moduleDir, "feature-domains.py"), "import asyncio, json, server\nfrom fastmcp import Client\nasync def main():\n  async with Client(server.mcp) as client:\n    names = {tool.name for tool in await client.list_tools()}\n    assert {'check_version','skill_context','search_knowledge','search_skills','get_skill','retrieval_status'} <= names, names\n    assert not ({'list_notes','add_skill','recipe_capabilities','agent_session_capabilities'} & names), names\n    response = await client.call_tool('check_version', {})\n    assert not response.is_error\nasyncio.run(main())\nversion = server.check_version()\nassert version['enabled_feature_domains'] == ['skillRouter'] and version['capabilities'] == ['pkm-skills'], version\nassert 'recipe_discovery_tool' not in version and version['skill_discovery_tool'] == 'skill_capabilities', version\nevents = list((server.STORE / '.pkm' / 'state' / 'mcp-usage' / 'events').glob('*.json'))\nassert events, events\nusages = [json.loads(event.read_text(encoding='utf-8')) for event in events]\nusage = next(item for item in reversed(sorted(usages, key=lambda item: item['occurredAt'])) if item['toolName'] == 'check_version')\nassert usage['inputBytes'] >= 0 and usage['outputBytes'] > 0, usage\nassert usage['estimatedTokenEquivalent'] > 0 and usage['reportedTokens'] == {'input': 0, 'output': 0}, usage\nprint('MCP feature domains: discovery filtering and call-boundary evidence OK')\n");
   fs.appendFileSync(path.join(moduleDir, "feature-domains.py"), `
@@ -532,7 +519,7 @@ async def assert_work_items_require_knowledge_domain():
             raise AssertionError('disabled Work Item tool must not be callable')
 asyncio.run(assert_work_items_require_knowledge_domain())
 `);
-  execFileSync("python", [path.join(moduleDir, "feature-domains.py")], { cwd: moduleDir, stdio: "inherit", env: { ...process.env, PKM_CAPABILITY_PROFILE:"legacy" } });
+  execFileSync("python", [path.join(moduleDir, "feature-domains.py")], { cwd: moduleDir, stdio: "inherit", env: { ...process.env, PKM_NODE_EXECUTABLE: process.execPath, PKM_CAPABILITY_PROFILE:"legacy" } });
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

@@ -1,9 +1,10 @@
-import { constants } from "node:fs";
-import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { CoreError } from "./contracts.js";
+import { readLinuxProcessRootAccess } from "./linux-process-root-access.js";
+import { assertLinuxPrivilegedInspectionScope, readPrivilegedLinuxProcessRootAccess } from "./linux-privileged-process-inspection.js";
 import {
   assertActiveVscodeMigrationGrant, assertActiveVscodeSnapshotAdmission, assertActiveVscodeMigrationWriterBoundary,
   type ActiveVscodeMigrationHost, type ActiveVscodeMigrationGrant,
@@ -11,8 +12,6 @@ import {
 
 const procRoot = "/proc";
 const maximumProcesses = 16_384;
-const maximumDescriptorsPerProcess = 4_096;
-const openAccessModeMask = 3;
 
 export interface LinuxManagedSnapshotHostPermit { readonly kind: "pkm.linux-managed-snapshot-host/v1"; }
 const permits = new WeakMap<LinuxManagedSnapshotHostPermit, {
@@ -205,38 +204,6 @@ function subscriptionGatewayUsesRoot(root: string, command: readonly string[]): 
     && command.some(token => isWithinRoot(root, token) && /(?:^|[/\\])gateway-state\.json$/.test(token));
 }
 
-async function hasWritableRootDescriptor(pid: number, root: string): Promise<boolean> {
-  const directory = join(procRoot, String(pid), "fd");
-  let descriptors: string[];
-  try { descriptors = await readdir(directory); }
-  catch (error) {
-    if (processGone(error)) return false;
-    throw error;
-  }
-  if (descriptors.length > maximumDescriptorsPerProcess)
-    throw new CoreError("LEGACY_WRITER_INVENTORY_UNAVAILABLE", `Cannot bound file-descriptor inventory for process ${pid}.`);
-  for (const descriptor of descriptors) {
-    const file = join(directory, descriptor);
-    let target: string;
-    try { target = await readlink(file); }
-    catch (error) { if (processGone(error)) continue; throw error; }
-    if (!isWithinRoot(root, target)) continue;
-    let info: string;
-    try { info = await readFile(join(procRoot, String(pid), "fdinfo", descriptor), "utf8"); }
-    catch (error) { if (processGone(error)) return false; throw error; }
-    const flags = /^flags:\s+([0-7]+)/m.exec(info);
-    if (!flags) throw new CoreError("LEGACY_WRITER_INVENTORY_UNAVAILABLE", `Cannot verify a writable descriptor for process ${pid}.`);
-    const access = Number.parseInt(flags[1]!, 8) & openAccessModeMask;
-    if (access !== constants.O_RDONLY) return true;
-  }
-  return false;
-}
-
-async function workingDirectoryIsRooted(pid: number, root: string): Promise<boolean> {
-  try { return isWithinRoot(root, await readlink(join(procRoot, String(pid), "cwd"))); }
-  catch (error) { if (processGone(error)) return false; throw error; }
-}
-
 export function isLinuxVscodeUtilityPotentialExtensionHost(command: readonly string[]): boolean {
   const commandText = command.join(" ");
   return commandText.includes("--type=utility")
@@ -261,6 +228,7 @@ export async function inspectLinuxLegacyWriterQuiescence(root: string, managedHo
   const canonicalRoot = await realpath(root);
   if (canonicalRoot !== resolve(root) || !(await stat(canonicalRoot)).isDirectory())
     throw new CoreError("INVALID_WORKSPACE", "Legacy writer inventory requires a canonical real Knowledge Root.");
+  await assertLinuxPrivilegedInspectionScope(canonicalRoot);
   const currentUser = process.getuid();
   const binding = managedHost && permits.get(managedHost);
   if (managedHost && (!binding || binding.root !== canonicalRoot))
@@ -304,18 +272,18 @@ export async function inspectLinuxLegacyWriterQuiescence(root: string, managedHo
       continue;
     }
     if (processRecord.pid === process.pid) continue;
+    const pin = { pid: processRecord.pid, uid: currentUser, startTimeTicks: processRecord.startTimeTicks };
     try {
-      if (await workingDirectoryIsRooted(processRecord.pid, canonicalRoot)) {
-        blockers.push({ ...base, kind: "root-working-directory" });
-        continue;
-      }
-      if (await hasWritableRootDescriptor(processRecord.pid, canonicalRoot))
-        blockers.push({ ...base, kind: "writable-root-handle" });
-    } catch {
-      blockers.push({ ...base, kind: "uninspectable" });
+      const result = await readLinuxProcessRootAccess(canonicalRoot, pin);
+      if (result !== "clear" && result !== "gone") blockers.push({ ...base, kind: result });
+    } catch (error) {
+      const result = await readPrivilegedLinuxProcessRootAccess(canonicalRoot, pin, error);
+      if (!result) blockers.push({ ...base, kind: "uninspectable" });
+      else if (result !== "clear" && result !== "gone") blockers.push({ ...base, kind: result });
     }
   }
   binding?.check();
+  await assertLinuxPrivilegedInspectionScope(canonicalRoot);
   if (binding && !allowedExtensionHostPids.includes(process.pid))
     throw new CoreError("LEGACY_WRITER_INVENTORY_UNAVAILABLE", "The admitted VS Code extension host is not inspectable.");
   return {

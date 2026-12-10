@@ -48,6 +48,8 @@ const rawGraph = {
   edges:[{from:"Public/Root",to:"Public/Child"},{from:"Public/Root",to:"Secret/Paper",note:"PRIVATE_EDGE"}],
 };
 const context = {
+  applicationRuntimes: require("../dist/runtime/application-runtime").createKnowledgeApplicationRuntimes(
+    undefined, id => id === "research"),
   navigationItemPath,
   vscode:{workspace:{isTrusted:false}},
   require:name => {

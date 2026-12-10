@@ -25,6 +25,7 @@ function fixture(t) {
   });
   const outside = store.create(), messages = [];
   const provider = Object.assign(Object.create(ApiChatView.prototype), {
+    runtime: require("./fixtures/chat-controller-runtime").chatControllerRuntime(host),
     store, chats: new Map(), running: new Map(), vscodeModels: [], chat: chats[0],
     defaultModel: () => undefined, persist: chat => store.save(chat),
     initialize() {}, publish() {}, view: { webview: { postMessage: message => messages.push(message) } },
@@ -46,7 +47,7 @@ test("four-Chat credit settings persist exact IDs, preserve paused state and lea
     }
     assert.equal(f.provider.settings(chat).activityCreditLimit, 1000);
     assert.equal(f.provider.settings(chat).activityCreditLimitDefault, 0);
-    assert.equal(f.provider.settings(chat).activityReviewMs, 1200000);
+    assert.equal(f.provider.settings(chat).activityReviewMs, 0);
     assert.equal(reopened.list().find(item => item.id === id).activityCreditLimit, 1000);
   }
   assert.deepEqual(reopened.load(f.outside.id, false), outside);
@@ -62,8 +63,27 @@ test("single-Chat zero and legacy Unlimited settings remain compatible with posi
     assert.equal(chat.activityCreditLimit, limit === null ? undefined : limit);
     const settings = f.provider.settings(chat);
     assert.equal(settings.activityCreditLimit, limit === null ? 0 : limit);
-    assert.equal(settings.activityReviewMs, 1200000);
+    assert.equal(settings.activityReviewMs, 0);
     assert.equal(chat.activityBudgetBypass, undefined);
+  }
+});
+
+test("timed reviews are opt-in and do not replace a configured credit cap", t => {
+  const f = fixture(t);
+  f.provider.setActivityCreditLimits([f.ids[0]], 1000);
+  const chat = f.store.load(f.ids[0], false);
+  let minutes = 0;
+  t.mock.method(host.workspace, "getConfiguration", () => ({
+    get: (key, fallback) => key === "apiChatActivityReviewMinutes" ? minutes : fallback,
+  }));
+  for (minutes of [0, 20, 1440]) {
+    const settings = f.provider.settings(chat);
+    assert.equal(settings.activityReviewMs, minutes * 60_000);
+    assert.equal(settings.activityCreditLimit, 1000);
+    assert.equal(chat.activityBudgetBypass, undefined);
+  }
+  for (minutes of [-1, 0.5, 1441, NaN, "20"]) {
+    assert.throws(() => f.provider.settings(chat), /activity review interval/);
   }
 });
 

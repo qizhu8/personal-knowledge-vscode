@@ -5,6 +5,12 @@ export const workItemIcons = ["tasklist", "bug", "beaker", "eye", "checklist", "
 export interface NoteWorkItem {
   id: string;
   kind?: "Task" | "UserStory";
+  /**
+   * Opt-in development tree role; never rewrites the legacy board kind or state.
+   * Requires explicit projectId. Parent/dependency edges stay in this Note and
+   * project, between enrolled items only. Completion and review remain explicit.
+   */
+  developmentKind?: "direction" | "feature" | "idea" | "task";
   parentId?: string;
   storyStatus?: "draft" | "confirmed";
   title: string;
@@ -75,7 +81,7 @@ export function validateNoteWorkItem(value: unknown): NoteWorkItem {
   const item = value as Record<string, unknown>;
   const allowed = ["id", "title", "goal", "scope", "acceptance", "state", "outcome", "evidence", "blockedReason", "owner",
     "ownerId", "projectId", "reviewerIds", "dependsOn", "plannedStart", "plannedEnd", "links", "verification", "history", "acceptanceDecision",
-    "kind", "parentId", "storyStatus", "deletedAt", "deletedBy", "comments", "description", "icon", "collaboratorIds", "monitoring"];
+    "kind", "developmentKind", "parentId", "storyStatus", "deletedAt", "deletedBy", "comments", "description", "icon", "collaboratorIds", "monitoring"];
   if (Object.keys(item).some(key => !allowed.includes(key))) throw new Error("Unknown Work Item field.");
   for (const field of ["id", "title", "goal", "scope"]) {
     if (typeof item[field] !== "string" || !item[field].trim()) throw new Error(`Work Item ${field} is required.`);
@@ -103,8 +109,14 @@ export function validateNoteWorkItem(value: unknown): NoteWorkItem {
     }
   }
   if (item.kind !== undefined && item.kind !== "Task" && item.kind !== "UserStory") throw new Error("Invalid Work Item kind.");
+  if (item.developmentKind !== undefined) {
+    if (typeof item.developmentKind !== "string" || !["direction", "feature", "idea", "task"].includes(item.developmentKind))
+      throw new Error("Invalid Work Item developmentKind.");
+    if (typeof item.projectId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(item.projectId))
+      throw new Error("Development hierarchy requires an explicit stable projectId.");
+  }
   if (item.parentId !== undefined && (typeof item.parentId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(item.parentId))) throw new Error("Invalid User Story parentId.");
-  if (item.kind === "UserStory" && item.parentId !== undefined) throw new Error("User Stories cannot have a parent User Story.");
+  if (item.kind === "UserStory" && item.parentId !== undefined && item.developmentKind === undefined) throw new Error("User Stories cannot have a parent User Story.");
   if (item.storyStatus !== undefined && (item.kind !== "UserStory" || !["draft", "confirmed"].includes(String(item.storyStatus)))) throw new Error("Only User Stories have draft/confirmed storyStatus.");
   for (const field of ["acceptance", "evidence"]) {
     if (!Array.isArray(item[field]) || item[field].some(value => typeof value !== "string" || !value.trim())) {
@@ -190,12 +202,82 @@ export function validateNoteWorkItem(value: unknown): NoteWorkItem {
   return JSON.parse(JSON.stringify(item)) as NoteWorkItem;
 }
 
+/** Only explicitly enrolled edges gain arbitrary depth; legacy contracts stay one-level. */
+export function validateDevelopmentHierarchy(items: NoteWorkItem[]): void {
+  const byId = new Map(items.map(item => [item.id, item]));
+  const enrolled = items.filter(item => item.developmentKind !== undefined);
+  if (!enrolled.length) return;
+  for (const item of items) {
+    for (const id of [...(item.parentId ? [item.parentId] : []), ...(item.dependsOn ?? [])]) {
+      const target = byId.get(id);
+      if (item.developmentKind === undefined && target?.developmentKind === undefined) continue;
+      if (!target) throw new Error("Development hierarchy references a missing Work Item in the same Note.");
+      if (item.developmentKind === undefined || target.developmentKind === undefined)
+        throw new Error("Development hierarchy cannot mix enrolled and legacy references.");
+      if (!item.projectId || item.projectId !== target.projectId)
+        throw new Error("Development hierarchy references a different Project.");
+      if (!item.deletedAt && target.deletedAt) throw new Error("Active development hierarchy cannot reference deleted Work Items.");
+    }
+    if (!item.deletedAt && item.parentId && item.developmentKind !== undefined) {
+      const parent = byId.get(item.parentId)!;
+      if (parent.state === "Done" && (item.state !== "Done" || !item.acceptanceDecision))
+        throw new Error("Accept all descendant Work Items before reporting the development parent Done.");
+    }
+  }
+  const visiting = new Set<string>(), visited = new Set<string>();
+  for (const root of enrolled) {
+    const pending = [{ item: root, exit: false }];
+    while (pending.length) {
+      const { item, exit } = pending.pop()!;
+      if (exit) { visiting.delete(item.id); visited.add(item.id); continue; }
+      if (visited.has(item.id)) continue;
+      if (visiting.has(item.id)) throw new Error("Development hierarchy cycle or self-reference.");
+      visiting.add(item.id);
+      pending.push({ item, exit: true });
+      for (const id of [...(item.parentId ? [item.parentId] : []), ...(item.dependsOn ?? [])])
+        pending.push({ item: byId.get(id)!, exit: false });
+    }
+  }
+}
+
+export function workItemAncestors(items: NoteWorkItem[], id: string): NoteWorkItem[] {
+  const byId = new Map(items.map(item => [item.id, item])), result: NoteWorkItem[] = [], seen = new Set([id]);
+  let parentId = byId.get(id)?.parentId;
+  while (parentId) {
+    if (seen.has(parentId)) throw new Error("Work Item parent cycle.");
+    seen.add(parentId);
+    const parent = byId.get(parentId);
+    if (!parent) throw new Error("Missing Work Item parent in the same Note.");
+    result.push(parent);
+    parentId = parent.parentId;
+  }
+  return result;
+}
+
+export function workItemDescendants(items: NoteWorkItem[], id: string): NoteWorkItem[] {
+  const children = new Map<string, NoteWorkItem[]>(), result: NoteWorkItem[] = [], seen = new Set([id]);
+  for (const item of items) if (item.parentId) {
+    if (!children.has(item.parentId)) children.set(item.parentId, []);
+    children.get(item.parentId)!.push(item);
+  }
+  const pending = [...(children.get(id) ?? [])];
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index];
+    if (seen.has(item.id)) throw new Error("Work Item parent cycle.");
+    seen.add(item.id);
+    result.push(item);
+    pending.push(...(children.get(item.id) ?? []));
+  }
+  return result;
+}
+
 export function validateDependencies(items: NoteWorkItem[]): void {
+  validateDevelopmentHierarchy(items);
   const byId = new Map(items.map(item => [item.id, item]));
   for (const item of items) {
     if (item.parentId !== undefined) {
       const parent = byId.get(item.parentId);
-      if (!parent || parent.kind !== "UserStory") throw new Error("Work Item parentId must reference a User Story in the same Note.");
+      if (!parent || item.developmentKind === undefined && parent.kind !== "UserStory") throw new Error("Work Item parentId must reference a User Story in the same Note.");
       if (!item.deletedAt && parent.deletedAt) throw new Error("Restore the parent User Story before linking or restoring a Work Item.");
       if (item.projectId && parent.projectId && item.projectId !== parent.projectId) throw new Error("Work Item and parent User Story belong to different Projects.");
     }
@@ -262,7 +344,9 @@ export function commandNoteWorkItem(markdown: string, expectedDigest: string, in
     if (next.state !== "Planning") throw new Error("Create Work Items in Planning.");
     if (actor.role === "worker" && (next.ownerId !== undefined || next.owner !== undefined)) throw new Error("Workers create unowned Planning Work Items, then claim them.");
     if (actor.role === "worker" && (next.projectId !== undefined || next.reviewerIds !== undefined || next.parentId !== undefined
-      || next.kind === "UserStory" || next.storyStatus !== undefined || next.collaboratorIds?.length)) throw new Error("Only users assign projectId, reviewerIds, collaborators and User Story contracts.");
+      || next.developmentKind !== undefined || next.kind === "UserStory" || next.storyStatus !== undefined || next.collaboratorIds?.length)) throw new Error("Only users assign projectId, reviewerIds, collaborators and hierarchy contracts.");
+    if (actor.role === "worker" && (next.dependsOn !== undefined || next.plannedStart !== undefined || next.plannedEnd !== undefined || next.monitoring !== undefined))
+      throw new Error("Workers cannot create protected planning contracts.");
   } else if (action === "edit") {
     for (const field of ["deletedAt", "deletedBy", "comments"] as const) {
       if (actor.role === "user") {
@@ -280,7 +364,7 @@ export function commandNoteWorkItem(markdown: string, expectedDigest: string, in
     if (previous!.state === "Done") throw new Error("Done Work Items must be reopened by a user.");
     if (actor.role === "worker") {
       own();
-      for (const field of ["state", "outcome", "title", "goal", "scope", "acceptance", "owner", "ownerId", "projectId", "reviewerIds", "dependsOn", "plannedStart", "plannedEnd", "kind", "parentId", "storyStatus", "description", "icon", "collaboratorIds", "monitoring"] as const) {
+      for (const field of ["state", "outcome", "title", "goal", "scope", "acceptance", "owner", "ownerId", "projectId", "reviewerIds", "dependsOn", "plannedStart", "plannedEnd", "kind", "developmentKind", "parentId", "storyStatus", "description", "icon", "collaboratorIds", "monitoring"] as const) {
         if (JSON.stringify(next[field]) !== JSON.stringify(previous![field])) throw new Error(`Worker cannot edit protected field: ${field}`);
       }
     }
@@ -300,6 +384,7 @@ export function commandNoteWorkItem(markdown: string, expectedDigest: string, in
     delete next.blockedReason;
     next.state = "Planning";
   } else if (action === "accept") {
+    if (previous!.developmentKind !== undefined && actor.role === "worker") throw new Error("Workers cannot review enrolled development Work Items.");
     if (actor.role !== "user" && !previous!.reviewerIds?.includes(actor.id as string)) throw new Error("Only a user or explicitly delegated reviewer can accept Work Items.");
     if (previous!.state !== "Done" || !previous!.evidence.length) throw new Error("Acceptance requires Done and evidence.");
     if (previous!.acceptanceDecision) throw new Error("Work Item is already accepted.");
@@ -366,6 +451,16 @@ export function commandNoteWorkItem(markdown: string, expectedDigest: string, in
     ...(changes.length ? { changes } : {}),
     ...(action === "transition" && command.blockedReason ? { reason:command.blockedReason as string } : {}) }];
   next = validateNoteWorkItem(next);
+  if (next.developmentKind !== undefined || previous?.developmentKind !== undefined) {
+    const changedHierarchy = action === "edit" && (["parentId", "projectId", "developmentKind", "kind"] as const)
+      .some(field => JSON.stringify(previous?.[field]) !== JSON.stringify(next[field]));
+    if (action === "create" || action === "restore" || action === "reopen" || action === "delete" || changedHierarchy) {
+      const candidate = [...current.items.filter(item => item.id !== id), next];
+      const ancestors = [...workItemAncestors(current.items, id), ...workItemAncestors(candidate, id)];
+      if (ancestors.some(parent => parent.state === "Done"))
+        throw new Error("Reopen all development ancestors before changing a child hierarchy or reopening a child.");
+    }
+  }
   if (next.parentId && (next.parentId !== previous?.parentId || action === "restore") && current.items.find(item => item.id === next.parentId)?.state === "Done") {
     throw new Error("Reopen the parent User Story before adding or moving a child.");
   }
@@ -413,7 +508,9 @@ function blocks(markdown: string): WorkItemBlock[] {
 }
 
 export function readNoteWorkItems(markdown: string): { digest: string; items: NoteWorkItem[] } {
-  return { digest:noteWorkItemDigest(markdown), items:blocks(markdown).map(block => block.item) };
+  const items = blocks(markdown).map(block => block.item);
+  validateDevelopmentHierarchy(items);
+  return { digest:noteWorkItemDigest(markdown), items };
 }
 
 export function upsertNoteWorkItem(markdown: string, expectedDigest: string, input: unknown): string {
@@ -421,7 +518,9 @@ export function upsertNoteWorkItem(markdown: string, expectedDigest: string, inp
     throw new Error("Note changed since it was read. Reload before updating a Work Item.");
   }
   const item = validateNoteWorkItem(input);
-  const existing = blocks(markdown).find(block => block.item.id === item.id);
+  const current = blocks(markdown);
+  validateDevelopmentHierarchy([...current.filter(block => block.item.id !== item.id).map(block => block.item), item]);
+  const existing = current.find(block => block.item.id === item.id);
   const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
   // Tilde fences allow backtick code examples in JSON strings without closing the block.
   const body = JSON.stringify(item, null, 2).replace(/\n/g, newline);

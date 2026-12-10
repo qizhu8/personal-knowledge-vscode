@@ -1,5 +1,117 @@
 (() => {
-  const api = acquireVsCodeApi();
+  const api = globalThis.PkmWebviewApi || acquireVsCodeApi();
+  const presentationMode = document.querySelector?.('meta[name="pkm-presentation-only"]')?.content;
+  if (presentationMode || api.presentationOnly) {
+    const protocol = "pkm.presentation.render-only/v1", port = api.presentationOnly;
+    if (presentationMode !== protocol || port?.protocol !== protocol
+      || document.querySelectorAll('meta[name="pkm-presentation-only-producer"]').length !== 1
+      || document.querySelector('meta[name="pkm-presentation-only-producer"]')?.content !== protocol + ":plain-text"
+      || typeof port.initialize !== "function" || typeof port.reportError !== "function"
+      || typeof api.negotiatePresentation !== "function" || typeof api.presentationApplication !== "function")
+      throw new Error("Presentation-only rendering requires reviewed owner metadata and explicit presentation ports.");
+    const refuse = (capability, operation) => {
+      const error = new Error(`Presentation-only capability unavailable: ${capability}${operation ? ` (${operation})` : ""}`);
+      error.name = "PresentationOnlyCapabilityError";
+      error.code = "PKM_PRESENTATION_ONLY";
+      error.capability = capability;
+      throw error;
+    };
+    const initialState = port.initialState === undefined ? { screen: "chat" } : port.initialState;
+    if (!initialState || typeof initialState !== "object" || Array.isArray(initialState)
+      || initialState.screen !== "chat" || Object.keys(initialState).some(key => !["screen", "selectedChatId"].includes(key))
+      || initialState.selectedChatId !== undefined && (typeof initialState.selectedChatId !== "string" || initialState.selectedChatId.length > 200))
+      throw new Error("Presentation-only initial navigation is invalid.");
+    const saved = JSON.stringify(initialState);
+    const guarded = {
+      presentationOnly: Object.freeze({ protocol, mode: "presentation-only", refuse, initialize: () => port.initialize(),
+        ...(typeof port.bindUiCustody === "function" ? { bindUiCustody: receiver => {
+          if (document.querySelectorAll('meta[name="pkm-candidate-ui-custody-producer"]').length !== 1
+            || document.querySelector('meta[name="pkm-candidate-ui-custody-producer"]')?.content !== "pkm.presentation.candidate-ui-custody/v1:plain-text")
+            throw new Error("Candidate receive-only UI custody requires its reviewed producer.");
+          port.bindUiCustody(receiver);
+        } } : {}) }),
+      getState: () => JSON.parse(saved),
+      setState: () => refuse("persistence"),
+      postMessage: message => refuse("business", message?.type || message?.command),
+      request: () => refuse("business"),
+      reload: () => refuse("navigation"),
+      navigate: () => refuse("navigation"),
+    };
+    for (const key of ["negotiatePresentation", "presentationApplication", "presentationReplacement", "presentationProjectionSettled"])
+      if (typeof api[key] === "function") guarded[key] = api[key].bind(api);
+    Object.defineProperty(globalThis, "PkmWebviewApi", { value: Object.freeze(guarded), writable: false, configurable: false });
+    const banner = document.createElement("aside");
+    banner.id = "pkm-host-warning"; banner.className = "pkm-host-warning";
+    banner.setAttribute("role", "status");
+    banner.textContent = "Read-only presentation. Input, business actions and persistence are disabled.";
+    document.body.append(banner);
+    let failed = false, applied = false;
+    const restrictControls = () => {
+      for (const control of document.querySelectorAll("button,input,select")) control.disabled = true;
+      for (const control of document.querySelectorAll("textarea")) control.readOnly = true;
+    };
+    const report = message => {
+      failed = true; banner.setAttribute("role", "alert");
+      banner.textContent = "Read-only presentation failed. No business actions were enabled.";
+      port.reportError(String(message).slice(0, 600));
+    };
+    window.addEventListener("error", event => report(event.message || "Presentation script failed"), true);
+    window.addEventListener("unhandledrejection", event => report(event.reason?.message || "Presentation promise failed"));
+    globalThis.PkmHostHealth = Object.freeze({
+      restrictControls,
+      presentationRendered() {
+        applied = false;
+        const loading = document.getElementById("pkm-chat-loading");
+        if (loading) loading.hidden = true;
+        document.documentElement.removeAttribute("data-pkm-loading");
+      },
+      presentationApplied() {
+        if (failed) throw new Error("Failed presentation cannot become ready.");
+        if (globalThis.PkmChatStyleFailure) throw new Error("Presentation stylesheet failed.");
+        applied = true;
+      },
+      get unavailable() { return failed || !applied; },
+    });
+    restrictControls();
+    return;
+  }
+  if (api.productionBoot) {
+    const port = api.productionBoot;
+    if (port.protocol !== "pkm.presentation.production-adoption/v1" || port.mode !== "held-production"
+      || document.querySelector('meta[name="pkm-production-adoption-producer"]')?.content !== port.protocol + ":plain-text")
+      throw new Error("Production boot requires the exact reviewed adoption capability.");
+    let failed = false, applied = false, releasing = false;
+    const controls = new Map();
+    globalThis.PkmHostHealth = Object.freeze({
+      restrictControls() {
+        if (releasing) return;
+        for (const control of document.querySelectorAll("button,input,select,textarea")) {
+          const key = control.tagName === "TEXTAREA" ? "readOnly" : "disabled";
+          if (!controls.has(control)) controls.set(control, { key, value: control[key] });
+          control[key] = true;
+        }
+      },
+      releaseControls() {
+        releasing = true;
+        for (const [control, saved] of controls) if (control.isConnected) control[saved.key] = saved.value;
+      },
+      presentationRendered() {
+        const loading = document.getElementById("pkm-chat-loading");
+        if (loading) loading.hidden = true;
+        document.documentElement.removeAttribute("data-pkm-loading");
+      },
+      presentationApplied() { applied = true; },
+      get unavailable() { return failed || !applied; },
+    });
+    const failure = () => { if (!port.held) return; failed = true; port.reportError(); };
+    window.addEventListener("error", failure, true);
+    window.addEventListener("unhandledrejection", failure);
+    port.bindLiveHealth(() => { startLiveHealth(); globalThis.PkmHostHealth.ready(); });
+    globalThis.PkmHostHealth.restrictControls();
+    return;
+  }
+  startLiveHealth();
+  function startLiveHealth() {
   const STARTUP_LIMIT_MS = 180_000;
   let startedAt = Date.now();
   let hiddenAt;
@@ -91,17 +203,82 @@
     document.body.classList.remove('pkm-host-unavailable');
   }
   function ping() {
+    const control = api.presentationLocalWork?.().uiControl;
+    if (control && (!control.ready || control.pending)) return;
     const id = 'host-health-' + ++sequence;
     pending.add(id);
     if (pending.size > 8) pending.delete(pending.values().next().value);
-    api.postMessage({ command: 'hostHealth', type: 'hostHealth', id });
+    (globalThis.PkmPresentationApi || api).postMessage({ command: 'hostHealth', type: 'hostHealth', id });
   }
   globalThis.PkmHostHealth = { ready, get unavailable() { return failed || !loaded; } };
+  const receiptOnly = message => {
+    if (!message || Object.keys(message).sort().join() !== "receipt,type" || message.type !== "__pkmPresentationReceipt") return false;
+    const receipt = message.receipt;
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
+      || receipt.protocol !== "pkm.presentation.receipts/v1"
+      || !["hello", "barrier", "applied", "unsupported", "delivery-uncertain", "replaced", "projection-settled", "ui-state-result", "ui-input-recovered", "ui-recovery-retired"].includes(receipt.operation)) return false;
+    const keys = ["protocol", "owner", "generation", "revision", "frame", "nonce", "operation"];
+    if (["ui-input-recovered", "ui-recovery-retired"].includes(receipt.operation)) {
+      if (!Number.isSafeInteger(receipt.sequence) || receipt.sequence < 1 || typeof receipt.hash !== "string"
+        || !/^[a-f0-9]{64}$/.test(receipt.hash) || typeof receipt.challenge !== "string"
+        || !/^[a-f0-9]{64}$/.test(receipt.challenge) || typeof receipt.outcome !== "string") return false;
+      keys.push("sequence", "hash", "challenge", "outcome");
+      if (receipt.operation === "ui-input-recovered") {
+        if (receipt.outcome !== "input-gate-released-with-current-policy" || typeof receipt.trigger !== "string"
+          || !["owner-rejected", "transport-uncertain", "cleanup-deadline", "document-identity-lost"].includes(receipt.trigger)) return false;
+        keys.push("trigger");
+      } else {
+        if (receipt.outcome !== "resume-acknowledged" || !Number.isSafeInteger(receipt.resumeSequence)
+          || typeof receipt.resumeHash !== "string" || !/^[a-f0-9]{64}$/.test(receipt.resumeHash)) return false;
+        keys.push("resumeSequence", "resumeHash");
+      }
+    }
+    if (receipt.operation === "ui-state-result") {
+      if (!Number.isSafeInteger(receipt.sequence) || receipt.sequence < 1 || !/^[a-f0-9]{64}$/.test(receipt.hash)
+        || !/^[a-f0-9]{64}$/.test(receipt.challenge) || typeof receipt.outcome !== "string" || !["completed", "refused"].includes(receipt.outcome)) return false;
+      keys.push("sequence", "hash", "challenge", "outcome");
+      if (receipt.snapshot !== undefined) keys.push("snapshot");
+    }
+    if (receipt.operation === "hello" && receipt.uiStateProtocol !== undefined) {
+      if (receipt.uiStateProtocol !== "pkm.presentation.ui-state/v1") return false;
+      keys.push("uiStateProtocol");
+    }
+    if (receipt.operation === "hello" && receipt.uiRecoveryProtocol !== undefined) {
+      if (receipt.uiRecoveryProtocol !== "pkm.presentation.ui-input-recovery/v1") return false;
+      keys.push("uiRecoveryProtocol");
+    }
+    if (receipt.operation === "hello" && receipt.uiTransferProtocol !== undefined) {
+      if (receipt.uiTransferProtocol !== "pkm.presentation.ui-transfer/v1") return false;
+      keys.push("uiTransferProtocol");
+    }
+    if (receipt.operation === "hello" && receipt.hostDialogProtocol !== undefined) {
+      if (receipt.hostDialogProtocol !== "pkm.presentation.host-dialog/v1") return false;
+      keys.push("hostDialogProtocol");
+    }
+    if (receipt.operation === "hello" && receipt.replacementProtocol !== undefined) {
+      if (receipt.replacementProtocol !== "pkm.presentation.state-replacement/v1") return false;
+      keys.push("replacementProtocol");
+      if (receipt.textProtocol !== undefined) {
+        if (receipt.textProtocol !== "pkm.presentation.text-coverage/v1") return false;
+        keys.push("textProtocol");
+      }
+      if (receipt.terminalProtocol !== undefined) {
+        if (receipt.terminalProtocol !== "pkm.presentation.terminal-text/v1") return false;
+        keys.push("terminalProtocol");
+      }
+    } else if (receipt.operation === "replaced") {
+      if (typeof receipt.relation !== "string" || !/^[a-f0-9]{64}$/.test(receipt.relation)) return false;
+      keys.push("relation");
+    } else if (!["hello", "barrier", "ui-state-result", "ui-input-recovered", "ui-recovery-retired"].includes(receipt.operation)) keys.push("sequence", "hash");
+    return Object.keys(receipt).sort().join() === keys.sort().join();
+  };
   globalThis.PkmWebviewApi = {
+    ...api,
     getState: () => api.getState(),
     setState: value => api.setState(value),
     postMessage: message => {
-      if (failed && !['ready', 'hostHealth', 'openHelp', 'showLogs'].includes(message.command || message.type)) return;
+      if (failed && !receiptOnly(message)
+        && !['ready', 'hostHealth', 'openHelp', 'showLogs'].includes(message.command || message.type)) return;
       return api.postMessage(message);
     },
   };
@@ -114,7 +291,7 @@
     }
     text.textContent = 'Retrying connection to PKM backend...';
     ping();
-    api.postMessage({ command: 'ready', type: 'ready' });
+    (globalThis.PkmPresentationApi || api).postMessage({ command: 'ready', type: 'ready' });
   };
   window.addEventListener('message', event => {
     const message = event.data;
@@ -154,4 +331,5 @@
     ping();
   }, 5000);
   ping();
+  }
 })();

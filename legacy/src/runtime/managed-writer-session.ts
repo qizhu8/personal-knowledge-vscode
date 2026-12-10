@@ -189,13 +189,13 @@ function write(file: string, record: object): void {
   try { fs.writeFileSync(fd, JSON.stringify(record)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   syncDirectory(path.dirname(file));
 }
-function read(file: string): any {
+function read(file: string, durable = true): any {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > 4096) throw new Error("Invalid managed writer record.");
     const result = JSON.parse(fs.readFileSync(fd, "utf8"));
-    fs.fsyncSync(fd);
+    if (durable) fs.fsyncSync(fd);
     return result;
   } finally { fs.closeSync(fd); }
 }
@@ -335,16 +335,20 @@ function assertNoPendingBootstrap(root: string): void {
   if (fs.readdirSync(path.dirname(base(root))).some(name => /^managed-writer-session-init\.[a-f0-9-]{36}$/.test(name)))
     throw new Error("Managed writer session initialization is incomplete; recovery is required.");
 }
-function session(root: string): { dir: string; id: string } {
+function readSession(root: string, durable = true): { dir: string; id: string } {
   assertNoPendingBootstrap(root);
   const dir = base(root), stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Managed writer session is invalid.");
-  const value = read(path.join(dir, "session.json"));
+  const value = read(path.join(dir, "session.json"), durable);
   if (value?.schema !== schema || !uuid.test(value.id)) throw new Error("Managed writer session is invalid.");
   const operations = fs.lstatSync(path.join(dir, "operations"));
   if (!operations.isDirectory() || operations.isSymbolicLink()) throw new Error("Managed writer operations are invalid.");
-  syncDirectory(dir);
   return { dir, id: value.id };
+}
+function session(root: string): { dir: string; id: string } {
+  const value = readSession(root);
+  syncDirectory(value.dir);
+  return value;
 }
 function ready(root: string, expected: string): { dir: string; id: string } {
   const value = session(root);
@@ -646,6 +650,34 @@ export function bindManagedProfileHostAdmission(root: string, registration: Mana
     throw new Error("An unbound issued managed host registration is required.");
   admission.assertCurrentRoot(root);
   profileHostAdmissions.set(registration, admission);
+}
+
+export function assertManagedProfileHostAdmission(root: string, registration: ManagedProfileRegistration,
+  admission: HostWriterAdmission): void {
+  assertIssuedProfile(root, registration);
+  if (profileHostAdmissions.get(registration) !== admission)
+    throw new Error("The original issued managed profile and its bound Host admission are required.");
+  admission.assertCurrentRoot(root);
+  withLegacyLinuxRootWriter(root, () => held(root, () => {
+    ready(root, registration.sessionId);
+    assertManagedProfileHostObservation(root, registration, admission);
+  }));
+}
+
+/** Deny-only observation; business dispatch still requires locked Host admission. */
+export function assertManagedProfileHostObservation(root: string, registration: ManagedProfileRegistration,
+  admission: HostWriterAdmission): void {
+  assertIssuedProfile(root, registration);
+  if (profileHostAdmissions.get(registration) !== admission)
+    throw new Error("The original issued managed profile and its bound Host admission are required.");
+  admission.assertCurrentRoot(root);
+  const { dir, id } = readSession(root, false), operations = path.join(dir, "operations");
+  if (id !== registration.sessionId) throw new Error("Managed writer session binding changed.");
+  if (present(path.join(dir, "fenced"))
+    || present(path.join(operations, `${registration.operationId}.complete`))
+    || JSON.stringify(read(path.join(operations, `${registration.operationId}.pending`), false))
+      !== JSON.stringify({ schema, ...registration, kind: "profile-host", phase: "pending" }))
+    throw new Error("The managed profile is no longer accepting business admission.");
 }
 
 /**
@@ -1101,9 +1133,10 @@ export function assertManagedMcpLaunchRegistered(root: string, expected: string,
 }
 
 export function managedWriterAdmissionState(root: string, expected: string): "accepting" | "fenced" {
-  const { dir, id } = ready(root, expected), marker = path.join(dir, "fenced");
+  const { dir, id } = readSession(root, false), marker = path.join(dir, "fenced");
+  if (id !== expected) throw new Error("Managed writer session binding changed.");
   if (!present(marker)) return "accepting";
-  const value = read(marker);
+  const value = read(marker, false);
   if (value?.schema !== schema || value.sessionId !== id) throw new Error("Managed writer fence is invalid.");
   return "fenced";
 }

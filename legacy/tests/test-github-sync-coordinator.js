@@ -185,11 +185,12 @@ function waitFor(messages, predicate, label, timeoutMs = 5000) {
   assert.equal(authRuns, 1);
   assert.equal(authDisk.targets.primary.enabled, true);
   assert.equal(authDisk.targets.primary.lastFailure.errorCode, "CREDENTIAL_READ_CANCELED");
-  assert.equal(Date.parse(auth.snapshot().primary.nextSyncAt) - Date.parse(authDisk.targets.primary.lastFailure.at), 15 * 60_000);
+  assert.equal(Date.parse(auth.snapshot().primary.nextSyncAt) - Date.parse(authDisk.targets.primary.lastFailure.at), 2 * 60_000,
+    "local credential channel recovery follows the configured Sync cadence, not remote authentication backoff");
   auth.dispose();
   // Model time elapsed while the previous coordinator was offline.
   const restoredAuthTarget = {...authDisk.targets.primary, lastFailure:{
-    ...authDisk.targets.primary.lastFailure, attempts:3, at:new Date(Date.now() - 15 * 60_000 + 800).toISOString(),
+    ...authDisk.targets.primary.lastFailure, attempts:3, at:new Date(Date.now() - 2 * 60_000 + 800).toISOString(),
   }};
   const authRecovery = new GitHubSyncCoordinator({
     stateDirectory:authState, knowledgeRoot, extensionVersion:"4.0.0", pollMs:20, leaseMs:200,

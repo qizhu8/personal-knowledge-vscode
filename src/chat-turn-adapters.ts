@@ -8,6 +8,7 @@ import { ChatTurnError } from "./chat-turn-store.js";
 import { chatTurnMessageInput, type ChatTurnMessage } from "./chat-turn-contracts.js";
 import type { MemoryContextResult } from "./memory-context-contracts.js";
 import { estimateChatPromptTokens } from "./domain/chat-prompt-budget.js";
+import type { PortalExecutionSelection } from "./portal-execution.js";
 
 /** Assemble memory natively before start; this guard rechecks its exact initial prompt on every inference. */
 export function createChatTurnMemoryAdmission(
@@ -97,7 +98,21 @@ export function createChatTurnToolPort(options: {
   reviewer?: ApprovalBridgeOptions["reviewer"];
   gateway: (actor: string, turnId: string, verifier: ToolApprovalVerifier) => ToolGateway;
   timeoutMs?: number;
+  /** Native per-turn selection; a disconnected selected Portal must never use the local gateway. */
+  selectedExecution?: PortalExecutionSelection;
 }) {
+  const targetFences = new Map<string, () => void>();
+  const checkTarget = (actor: string, turnId: string) => {
+    if (!options.selectedExecution) return;
+    const key = JSON.stringify([actor, turnId]);
+    let fence = targetFences.get(key);
+    if (!fence) {
+      if (targetFences.size >= 10000) throw new ChatTurnToolError("not-committed", "PORTAL_TARGET_LIMIT");
+      fence = options.selectedExecution.fence();
+      targetFences.set(key, fence);
+    }
+    fence();
+  };
   const pending = new Map<string, { gateway: ToolGateway; name: string; readOnly: boolean }>();
   const gateways = new Set<ToolGateway>();
   const bridge = createApprovalBridge({
@@ -144,8 +159,11 @@ export function createChatTurnToolPort(options: {
   const tools: ChatTurnToolPort = {
     available: true,
     activity: () => Math.max(bridge.native.activity(),
+      options.selectedExecution?.activity() ?? 0,
       [...gateways].reduce((count, gateway) => count + gateway.activity(), 0)),
     async execute(request) {
+      checkTarget(request.actor, request.turnId);
+      if (options.selectedExecution?.remote) return options.selectedExecution.execute(request);
       let dispatched = false;
       try {
       if (request.signal.aborted) throw new ChatTurnToolError("not-committed", "CANCELLED");
@@ -232,6 +250,8 @@ export function createChatTurnToolPort(options: {
   return {
     tools,
     async modelTools(actor: string, turnId: string): Promise<ModelProviderTool[]> {
+      checkTarget(actor, turnId);
+      if (options.selectedExecution?.remote) return options.selectedExecution.modelTools(actor, turnId);
       const items = await catalog(gateway(actor, turnId));
       if (items.length > 16) throw new ChatTurnToolError("not-committed", "TOOL_CATALOG_LIMIT");
       return items.map(item => ({

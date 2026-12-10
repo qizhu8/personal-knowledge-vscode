@@ -8,7 +8,7 @@ import { publicName, backendVersion } from "./public-identity.js";
 
 /** Stable front door: existing MCP sessions survive a manager-owned compatible backend handoff. */
 export async function startSharedManagedRelay(binding: SharedManagedBinding, serverName = publicName,
-  reconnect?: { filename: string; scope: RelayScope }) {
+  reconnect?: { filename: string; scope: RelayScope }, afterRelayClose?: () => Promise<void>) {
   const connection = new SharedRelayConnection(binding, reconnect);
   let enrollment;
   try { enrollment = await connection.start(); }
@@ -64,7 +64,11 @@ export async function startSharedManagedRelay(binding: SharedManagedBinding, ser
   const end = () => { void server.close().catch(error => console.error("PKM MCP stdio close failed:", error)); };
   server.onclose = () => {
     process.stdin.removeListener("end", end);
-    void connection.close().catch(error => console.error("PKM MCP relay close failed:", error));
+    // The participant authority must outlive its relay's departure request.
+    void connection.close().then(afterRelayClose).catch(error => {
+      console.error("PKM MCP relay close failed:", error);
+      process.exitCode = 1;
+    });
   };
   try { await server.connect(new StdioServerTransport()); }
   catch (error) {
@@ -72,7 +76,7 @@ export async function startSharedManagedRelay(binding: SharedManagedBinding, ser
     throw error;
   }
   process.stdin.once("end", end);
-  return server;
+  return Object.assign(server, { connectionStatus: () => connection.snapshot() });
 }
 
 if (process.argv[1]?.replaceAll("\\", "/").endsWith("/shared-managed-relay.js")) {

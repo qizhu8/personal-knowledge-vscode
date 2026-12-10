@@ -54,7 +54,8 @@ export function validChatRetrievalInvocation(value: unknown): value is ChatRetri
 
 export interface ChatKnowledgeResult {
   candidates: ChatRetrievalCandidate[];
-  invocation: ChatRetrievalInvocation;
+  invocation?: ChatRetrievalInvocation;
+  warning?: string;
 }
 
 export type ChatKnowledgeRetriever = ((query: string, signal: AbortSignal) => Promise<ChatRetrievalCandidate[] | ChatKnowledgeResult>) & {
@@ -67,6 +68,7 @@ export type ChatKnowledgeRetriever = ((query: string, signal: AbortSignal) => Pr
 export interface ChatRetrievalActivity {
   schema: "pkm.chat.retrieval-activity/v1";
   id: string;
+  proactive?: { status: "running" | "found" | "empty" | "unavailable" | "blocked" | "cancelled"; reason?: string };
   attempts: Array<{ id: string; kind: "memory" | "knowledge"; at: number; durationMs: number; receipt: ChatRetrievalReceipt }>;
   rounds: Array<{ index: number; at: number; inputTokens: number; inputBudget: number; countingMethod: "utf8-byte-estimate"; receipt: ChatRetrievalReceipt }>;
   droppedRounds: number;
@@ -77,6 +79,9 @@ export function validChatRetrievalActivity(value: unknown, chatId: string): valu
   const activity = value as ChatRetrievalActivity;
   const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0;
   return activity.schema === "pkm.chat.retrieval-activity/v1" && typeof activity.id === "string" && /^[a-f0-9-]{36}$/.test(activity.id)
+    && (activity.proactive === undefined || !!activity.proactive
+      && ["running", "found", "empty", "unavailable", "blocked", "cancelled"].includes(activity.proactive.status)
+      && (activity.proactive.reason === undefined || typeof activity.proactive.reason === "string" && activity.proactive.reason.length <= 1024))
     && count(activity.droppedRounds) && Array.isArray(activity.attempts) && activity.attempts.length <= 32
     && activity.attempts.every(attempt => attempt && typeof attempt.id === "string" && attempt.id.length <= 80 && ["memory", "knowledge"].includes(attempt.kind)
       && Number.isFinite(attempt.at) && Number.isFinite(attempt.durationMs) && attempt.durationMs >= 0 && validChatRetrievalReceipt(attempt.receipt, chatId))

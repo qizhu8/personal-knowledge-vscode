@@ -3,6 +3,13 @@ import * as path from "path";
 import { createHash, randomUUID } from "crypto";
 import { spawn, execFile } from "child_process";
 import { withCrossProcessLockSync } from "../runtime/cross-process-lock";
+import { assertChatProcessAttribution, assertChatProcessOutput, currentChatProcessAttribution, enrollChatProcessEffect,
+  prepareChatProcessSpawn, type ChatProcessAttribution } from "./chat-process-tools";
+import type { DevelopmentTaskSettlement } from "./development-task-harness";
+
+const rawProcesses = new Map<string, { settled: Promise<DevelopmentTaskSettlement>; developmentTask: ChatProcessAttribution; payloadDigest: string }>();
+const processPayloadDigest = (spec: ChatProcessSpec, developmentTask: ChatProcessAttribution | undefined) =>
+  createHash("sha256").update(JSON.stringify({ spec, developmentTask })).digest("hex");
 
 export const processOutputLimit = 64 * 1024 * 1024;
 export interface ChatProcessSpec { program: string; arguments: string[]; cwd: string; timeoutSeconds: number; }
@@ -22,6 +29,7 @@ export interface ChatProcessRecord {
   stdoutBytes: number;
   stderrBytes: number;
   detail?: string;
+  developmentTask?: ChatProcessAttribution;
 }
 
 export function isChatProcessRecord(value: unknown): value is ChatProcessRecord {
@@ -91,10 +99,31 @@ function loadRecord(directory: string): ChatProcessRecord {
 
 export function getChatProcess(root: string, handle: string): ChatProcessRecord {
   const record = loadRecord(processDirectory(root, handle));
+  const raw = rawProcesses.get(path.resolve(root, "processes", handle));
+  if (currentChatProcessAttribution() && raw) {
+    assertChatProcessAttribution(raw.developmentTask);
+    if (raw.payloadDigest !== processPayloadDigest(record.spec, record.developmentTask))
+      throw new Error("Persisted process inputs/attribution changed from their private producer identity.");
+  }
+  if (record.developmentTask && !rawProcesses.has(path.resolve(root, "processes", handle)) && process.argv[2] !== "--pkm-process-worker")
+    return { ...record, state: "unknown", detail: "The private raw process witness is unavailable after host restart. Preserve the exact Work Item attempt; PID/record JSON is not termination evidence." };
   if (["launching", "running", "paused"].includes(record.state) && Date.now() - record.updatedAt > 10000) {
     return { ...record, state: "unknown", detail: "The process supervisor heartbeat is stale. Execution may still have effects; do not relaunch or signal a historical PID." };
   }
+
   return record;
+}
+
+export function observeChatProcessCustody(root: string, record: ChatProcessRecord): void {
+  const finish = enrollChatProcessEffect();
+  if (!finish) return;
+  assertChatProcessAttribution(record.developmentTask);
+  const raw = rawProcesses.get(path.resolve(root, "processes", record.handle));
+  if (!raw || JSON.stringify(raw.developmentTask) !== JSON.stringify(record.developmentTask)) {
+    finish({ outcome: "unknown", evidence: [], reason: "Original private process witness is unavailable; never replay." });
+    return;
+  }
+  void raw.settled.then(finish);
 }
 
 function writeProcessControl(directory: string, action: "pause" | "resume"): void {
@@ -144,7 +173,18 @@ export function resumeChatProcess(root: string, handle: string): ChatProcessReco
   return { ...record, detail:"Resume requested; query this handle until the supervisor confirms the process tree is running." };
 }
 
+export function recoverChatProcess(root: string, key: string, spec: ChatProcessSpec): ChatProcessRecord | undefined {
+  if (typeof key !== "string" || !key.trim() || key.length > 200) throw new Error("Invalid background process idempotency key.");
+  const handle = "process_" + createHash("sha256").update(key).digest("hex");
+  const directory = processDirectory(root, handle);
+  if (!fs.existsSync(path.join(directory, "record.json"))) return undefined;
+  const record = getChatProcess(root, handle);
+  if (JSON.stringify(record.spec) !== JSON.stringify(spec)) throw new Error("This idempotency key already belongs to different process inputs. No process was launched.");
+  return record;
+}
+
 export async function launchChatProcess(root: string, key: string, spec: ChatProcessSpec): Promise<ChatProcessRecord> {
+  const developmentTask = currentChatProcessAttribution();
   if (typeof key !== "string" || !key.trim() || key.length > 200) throw new Error("Background execution requires an explicit idempotency_key of 1-200 characters; reuse it only for the same invocation.");
   if (!spec.program || spec.program.includes("\0") || spec.program.length > 1024 || !Array.isArray(spec.arguments)
     || spec.arguments.length > 32 || spec.arguments.some(item => typeof item !== "string" || item.includes("\0"))
@@ -162,19 +202,46 @@ export async function launchChatProcess(root: string, key: string, spec: ChatPro
       return false;
     }
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    writeChatProcessRecord(directory, { schema: "pkm.chat.process/v1", handle, spec, state: "launching",
+    writeChatProcessRecord(directory, { schema: "pkm.chat.process/v1", handle, spec, state: "launching", ...(developmentTask ? { developmentTask } : {}),
       createdAt: Date.now(), updatedAt: Date.now(), stdoutBytes: 0, stderrBytes: 0 });
     return true;
   });
   if (created) {
-    const worker = spawn(process.execPath, [path.join(__dirname, "chat-process-runtime.js"), "--pkm-process-worker", directory], {
-      detached: true, windowsHide: true, stdio: "ignore", env: { ...chatProcessEnvironment(), ELECTRON_RUN_AS_NODE: "1" },
-    });
+    const finish = enrollChatProcessEffect();
+    const nonce = randomUUID();
+    const payloadDigest = processPayloadDigest(spec, developmentTask);
+    let receipt: DevelopmentTaskSettlement | undefined;
+    let rawResolve!: (value: DevelopmentTaskSettlement) => void;
+    if (developmentTask) {
+      const settled = new Promise<DevelopmentTaskSettlement>(resolve => { rawResolve = resolve; });
+      rawProcesses.set(path.resolve(directory), { settled, developmentTask, payloadDigest });
+      void settled.then(value => finish?.(value));
+    }
+    let worker: ReturnType<typeof spawn>;
+    try {
+      worker = spawn(process.execPath, [path.join(__dirname, "chat-process-runtime.js"), "--pkm-process-worker", directory, nonce, payloadDigest], {
+        detached: true, windowsHide: true, stdio: developmentTask ? ["ignore", "ignore", "ignore", "ipc"] : "ignore", env: { ...chatProcessEnvironment(), ELECTRON_RUN_AS_NODE: "1" },
+      });
+    } catch (error) {
+      if (developmentTask) rawResolve({ outcome: "unknown", evidence: [], reason: `Supervisor launch failed: ${String(error)}` });
+      throw error;
+    }
+    if (developmentTask) {
+      worker.on("message", (value: unknown) => {
+        const message = value as { nonce?: string; settlement?: DevelopmentTaskSettlement };
+        if (message?.nonce === nonce && message.settlement && ["complete", "failed", "cancelled", "unknown"].includes(message.settlement.outcome)
+          && Array.isArray(message.settlement.evidence)) receipt = message.settlement;
+      });
+      worker.once("close", (code, signal) => rawResolve(code === 0 && !signal && receipt ? receipt
+        : { outcome: "unknown", evidence: [], reason: "Original supervisor closed without a verified private raw settlement." }));
+    }
     await new Promise<void>((resolve, reject) => {
       worker.once("spawn", resolve);
       worker.once("error", error => reject(new Error(`Cannot start the background supervisor: ${error.message}. The original handle remains; do not blindly relaunch.`)));
     });
-    worker.unref();
+    if (!developmentTask) worker.unref();
+  } else if (developmentTask) {
+    observeChatProcessCustody(root, getChatProcess(root, handle));
   }
   return getChatProcess(root, handle);
 }
@@ -182,6 +249,7 @@ export async function launchChatProcess(root: string, key: string, spec: ChatPro
 export function cancelChatProcess(root: string, handle: string): ChatProcessRecord {
   const directory = processDirectory(root, handle);
   const record = getChatProcess(root, handle);
+  assertChatProcessAttribution(record.developmentTask);
   if (!["launching", "running", "paused"].includes(record.state)) {
     if (record.state === "unknown") throw new Error(record.detail);
     return record;
@@ -220,6 +288,8 @@ export function readChatProcessOutput(root: string, handle: string, stream: "std
   }
   const directory = foreground ? root : processDirectory(root, handle);
   const record = foreground ? { state:"foreground-log" } : getChatProcess(root, handle);
+  if (!foreground) assertChatProcessAttribution((record as ChatProcessRecord).developmentTask);
+  else assertChatProcessOutput(path.resolve(root, handle));
   const filename = path.join(directory, foreground ? `${foreground[1]}.${stream}.log` : `${stream}.log`);
   let fd: number;
   try {
@@ -246,6 +316,8 @@ export function readChatProcessOutput(root: string, handle: string, stream: "std
 async function supervise(directory: string): Promise<void> {
   let record = withCrossProcessLockSync(path.join(directory, "claim.lock"), "background supervisor claim", () => {
     const current = loadRecord(directory);
+    if (current.developmentTask && processPayloadDigest(current.spec, current.developmentTask) !== process.argv[5])
+      throw new Error("Approved background process payload changed before producer launch.");
     if (current.state !== "launching" || current.runnerPid !== undefined) throw new Error("The original supervisor already claimed this process. Refusing duplicate launch.");
     const claimed = { ...current, runnerPid: process.pid, updatedAt: Date.now() };
     writeChatProcessRecord(directory, claimed);
@@ -253,6 +325,8 @@ async function supervise(directory: string): Promise<void> {
   });
   if (fs.existsSync(path.join(directory, "cancel"))) {
     writeChatProcessRecord(directory, { ...record, state: "cancelled", updatedAt: Date.now(), detail: "Cancelled before program launch; no program was started." });
+    if (record.developmentTask) process.send?.({ nonce: process.argv[4], settlement: {
+      outcome: "cancelled", evidence: ["supervisor-observed:cancelled-before-program-launch"] } });
     return;
   }
   const stdout = fs.openSync(path.join(directory, "stdout.log"), "wx", 0o600);
@@ -261,8 +335,12 @@ async function supervise(directory: string): Promise<void> {
   catch (error) { fs.closeSync(stdout); throw error; }
   try {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(record.spec.program, record.spec.arguments, { cwd: record.spec.cwd, env: chatProcessEnvironment(),
-        shell: false, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let rawSettlement: DevelopmentTaskSettlement | undefined;
+      const prepared = prepareChatProcessSpawn(record.spec.program, record.spec.arguments, { cwd: record.spec.cwd, env: chatProcessEnvironment(),
+        shell: false, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      record.developmentTask ? value => { rawSettlement = value; } : undefined);
+      const child = spawn(prepared.program, prepared.args, prepared.options);
+      prepared.observe(child);
       let stopping: ChatProcessRecord["state"] | undefined;
       let termination: Promise<void> | undefined;
       let completed = false;
@@ -275,6 +353,7 @@ async function supervise(directory: string): Promise<void> {
         stopping = state;
         record.detail = detail;
         if (!child.pid) return;
+        if (prepared.terminate(child)) return;
         if (process.platform === "win32") {
           termination = new Promise(resolve => execFile(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
             ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 3000 }, error => {
@@ -349,8 +428,8 @@ async function supervise(directory: string): Promise<void> {
           if (chunk.length > bytes.length) stop("output-limit", "Combined stdout/stderr reached the separate 64 MiB storage limit; model-visible output size did not cause termination.");
         } catch (error) { stop("unknown", `Output persistence failed: ${error instanceof Error ? error.message : String(error)}`); }
       };
-      child.stdout.on("data", chunk => append(chunk, false));
-      child.stderr.on("data", chunk => append(chunk, true));
+      child.stdout!.on("data", chunk => append(chunk, false));
+      child.stderr!.on("data", chunk => append(chunk, true));
       child.once("spawn", () => {
         record.state = "running"; record.childPid = child.pid;
         try { persist(); } catch (error) { stop("unknown", `Launch receipt persistence failed: ${error instanceof Error ? error.message : String(error)}`); }
@@ -361,8 +440,19 @@ async function supervise(directory: string): Promise<void> {
         try {
           await termination;
           record.state = stopping || (code === 0 ? "complete" : "failed");
-          record.exitCode = code; record.exitSignal = signal;
-          fs.fsyncSync(stdout); fs.fsyncSync(stderr); persist(); resolve();
+          const status = prepared.status(code, signal);
+          if (record.developmentTask && !stopping && rawSettlement?.outcome === "failed") record.state = "failed";
+          if (record.developmentTask && !stopping && rawSettlement?.outcome === "cancelled") record.state = "cancelled";
+          if (record.developmentTask && (!rawSettlement || rawSettlement.outcome === "unknown")) {
+            record.state = "unknown";
+            record.detail = rawSettlement?.reason || "No actual descendant domain receipt.";
+          }
+          record.exitCode = status.code; record.exitSignal = status.signal;
+          if (status.launchFailed) record.detail = "Program launch failed; the managed domain confirms no program was started.";
+          fs.fsyncSync(stdout); fs.fsyncSync(stderr); persist();
+          if (record.developmentTask) process.send?.({ nonce: process.argv[4], settlement: rawSettlement
+            ?? { outcome: "unknown", evidence: [], reason: record.detail } });
+          resolve();
         } catch (error) { reject(error); }
       });
     });
@@ -377,5 +467,5 @@ if (require.main === module && process.argv[2] === "--pkm-process-worker") {
       if (record.runnerPid === process.pid) writeChatProcessRecord(directory, { ...record, state: "unknown", updatedAt: Date.now(),
         detail: `Supervisor failed; execution may have effects. ${error instanceof Error ? error.message : String(error)}` });
     } finally { process.exitCode = 1; }
-  });
+  }).finally(() => { if (process.connected) process.disconnect?.(); });
 }

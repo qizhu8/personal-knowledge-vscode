@@ -37,6 +37,23 @@ function target() {
   panels.broadcast({command:'sharedDataChanged'});assert.equal(a.received.length,2);assert.equal(b.received.length,2);
   panels.remove(a);panels.reply(sa,{late:true});assert.equal(a.received.length,2);assert.equal(panels.current(),sb);
   assert.equal(panels.instances.size,1);assert.equal(sb.ready,false);
+  const focusRegistry = new PanelRegistry(), browser = { ...target(), allowNativeFocus: false }, native = target();
+  const browserSession = focusRegistry.add(browser);
+  assert.equal(focusRegistry.active, undefined, 'opening Browser first must not capture the native panel slot');
+  focusRegistry.add(native); focusRegistry.focus(browser);
+  assert.equal(focusRegistry.active, native);
+  focusRegistry.remove(native);
+  assert.equal(focusRegistry.active, undefined, 'closing the last native panel must not promote a Browser target');
+  focusRegistry.requests.run(browserSession, () => assert.equal(focusRegistry.current(), browserSession));
+  const utilityCommands = [];
+  const utilitySandbox = { compatibilityRoute:undefined, activePanel:()=>undefined, panelSession:()=>({}), checkPanelEdit(){},
+    vscode:{ commands:{ executeCommand:async command=>utilityCommands.push(command) } } };
+  vm.runInNewContext(ts.transpileModule(extract('handleMessageObserved'), {
+    compilerOptions:{target:ts.ScriptTarget.ES2022},
+  }).outputText, utilitySandbox);
+  for (const command of ['openApplications','openSharedBrowser']) await utilitySandbox.handleMessageObserved({command},()=>{},{});
+  assert.deepEqual(utilityCommands,['personalKnowledge.openApplications','personalKnowledge.openSharedBrowser'],
+    'rail utilities must invoke the existing native entrypoints without changing workspace');
 
   // Execute the production lifecycle, including recovery/serializer initialization, with only VS Code mocked.
   const instances = new PanelRegistry();let handlerContext;let serviceDisposals=0;
@@ -52,12 +69,13 @@ function target() {
     vscode:{window:{createWebviewPanel(){return target();}},ViewColumn:{One:1},Uri:{joinPath:(...p)=>p.join('/')},workspace:{getConfiguration:()=>({get:()=> 'info'})}},
     makeWebviewOptions:()=>({enableScripts:true}),getWebviewHtml:()=>'<html><head></head></html>',
     performanceStateDir:undefined,activationStartedAt:0,loadProfiler:{record(){}},log:{info(){},warn(){},debug(){}},
+    observeHostWriter: (_lane, work) => work(),
     scheduleRestoredWebviewRecovery:options=>{sandbox.recovery=options;},
     handleMessage:async(msg,respond)=>{ const session=instances.current();await Promise.resolve();if(msg.command==='ready')session.ready=true;respond({id:msg.id}); },
     sharedService:{dispose(){serviceDisposals++;}},
   };
   vm.createContext(sandbox);
-  const functions=['panelSession','activePanel','injectPanelSnapshot','getOrCreatePanel','createPanelInstance','initializePanel'].map(extract).join('\n');
+  const functions=['panelSession','activePanel','injectPanelSnapshot','getOrCreatePanel','createPanelInstance','dispatchPanelMessage','initializePanel'].map(extract).join('\n');
   vm.runInContext(ts.transpileModule(functions,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,sandbox);
   // The mocked webview tracks the actual production receive callback.
   const original = sandbox.vscode.window.createWebviewPanel;

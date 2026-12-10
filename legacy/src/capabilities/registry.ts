@@ -123,12 +123,17 @@ export class CapabilityRegistry {
     const path = String(input.path || ""), query = String(input.query || "").toLowerCase().trim();
     if (path && !/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){0,2}$/.test(path)) throw new CapabilityError("INVALID_ARGUMENT", "Use a bounded capability path.");
     const tokens = query.split(/\s+/).filter(Boolean);
-    const matches = this.operations.filter(item => (!path || item.id === path || item.id.startsWith(`${path}.`))
-      && (!tokens.length || tokens.every(token => `${item.id} ${item.transportName} ${item.description}`.toLowerCase().includes(token))));
+    const scoped = this.operations.filter(item => !path || item.id === path || item.id.startsWith(`${path}.`));
+    const matches = scoped.filter(item => !tokens.length || tokens.every(token =>
+      `${item.id} ${item.transportName} ${item.description}`.toLowerCase().includes(token)));
+    const suggestedQueries = search && !matches.length && tokens.length > 1
+      ? [...new Set(tokens.filter(token => scoped.some(item =>
+        item.id.toLowerCase() === token || item.transportName.toLowerCase() === token)))].slice(0, 10) : [];
     const offset = Number(input.offset ?? 0), limit = Number(input.limit ?? (search ? 3 : 10));
     const entries = matches.slice(offset, offset + limit);
     return { schema: "pkm.capabilities/v1", revision: this.revision, total: matches.length, offset,
       nextOffset: offset + limit < matches.length ? offset + limit : null,
+      ...(suggestedQueries.length ? { suggestedQueries } : {}),
       children: [...new Set(matches.map(item => item.id.split(".").slice(0, path ? path.split(".").length + 1 : 1).join(".")))],
       operations: search ? entries : entries.map(({ id, version, readOnly, transportName, description }) => ({ id, version, readOnly, transportName, description })),
     };

@@ -16,6 +16,26 @@ function temporary(t) {
   return directory;
 }
 
+test("native authorized snapshot retains exact queue ownership and separates current tasks from terminal history", () => {
+  const { nativeChatHarnessSnapshot } = require("../dist/chat/native-chat-harness-ui");
+  const agent = { rootId:"f".repeat(64), agentId:"owning-chat" };
+  const current = { taskId:"current", agent, priority:2, sequence:1, status:"queued", workerVersion:3, dependencies:["previous"] };
+  const previous = { taskId:"previous", agent, priority:2, sequence:0, status:"complete", workerVersion:1,
+    attemptId:"finished-attempt", dependencies:[], terminal:{ status:"complete", receiptId:"terminal-proof", eventId:"terminal", at:"2026-01-01T00:00:00Z" } };
+  const value = { record:{ schema:"pkm.agent.session/v1", sessionId, runtimeOwner:"pkm", hostKind:"pkm", origin:"pkm-native", task:"Queue scope",
+    nativeChat:{ id:"owning-chat", queuedInputs:[{ id:"current", text:"Next task", mode:"task", task:current }], taskHistory:[previous] } },
+    history:{ metadata:{ id:"owning-chat", createdAt:"2026-01-01T00:00:00Z" }, messages:[] } };
+  const before = JSON.stringify(value);
+  const projected = nativeChatHarnessSnapshot(value, sessionId);
+  assert.equal(projected.harness.queue.tasks[0].state, "ready");
+  assert.deepEqual(projected.harness.queue.agent, agent);
+  assert.equal(projected.harness.queue.tasks[0].task.workerVersion, 3);
+  assert.equal(projected.harness.queue.history[0].current, false);
+  assert.equal(projected.harness.queue.history[0].terminal.receiptId, "terminal-proof");
+  assert.equal(projected.queueControl, undefined, "a read projection does not grant live queue controls");
+  assert.equal(JSON.stringify(value), before);
+});
+
 test("logical Memory tiers are independent of abstraction level, age and preparation, using only the last sent manifest", () => {
   assert.deepEqual(memoryTiers.map(tier => [tier.id,tier.horizon]),[
     ["cache","Short-term"],["memory","Mid-term"],["disk","Long-term"],
@@ -349,6 +369,8 @@ test("browser transport is authenticated, Session-scoped, read-only and rechecks
   assert.equal((await (await api("snapshot")).json()).data.sessionId, sessionId);
   assert.equal((await (await api("snapshot", { sessionId:"another" })).json()).ok, false);
   assert.equal((await (await api("execute")).json()).ok, false);
+  assert.equal((await (await api("snapshot")).json()).data.queueControl.available, false);
+  assert.match((await (await api("queueAction", { command:{ operation:"resume", expectedRevision:0 } })).json()).error, /authority is not attached/);
   assert.equal((await (await api("memoryOverview")).json()).data.sessionId,sessionId);
   assert.equal((await (await api("memoryPiece",{piece:"topic:one",after:0})).json()).data.method,"memoryPiece");
   assert.equal((await (await api("profiles")).json()).data.method,"profiles");

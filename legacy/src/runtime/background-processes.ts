@@ -115,7 +115,7 @@ export function describeBackgroundProcesses(
     const executable = tokens[0]?.split(/[/\\]/).pop() || "";
     if (!/^(?:python(?:[\d.]+)?|node|code(?:-insiders)?)(?:\.exe)?$/i.test(executable)
       || tokens.some(token => ["-c", "-e", "--eval", "-Command"].includes(token))) continue;
-    const entry = tokens.find(token => /(?:^|[/\\])(?:retrieval_worker\.py|pkm-service-entry\.js)$/.test(token)
+    const entry = tokens.find(token => /(?:^|[/\\])(?:retrieval_worker\.py|pkm-service-entry\.js|account-backend\.js)$/.test(token)
       || /(?:^|[/\\])mcp-server[/\\]server\.py$/.test(token));
     if (!entry || !/^(?:\/|[A-Za-z]:[/\\])/.test(entry)) continue;
     let entryExists: boolean | undefined;
@@ -128,7 +128,7 @@ export function describeBackgroundProcesses(
     const process: BackgroundProcess = {
       pid: row.pid, parentPid: row.parentPid, elapsedSeconds: row.elapsedSeconds, rssBytes: row.rssBytes,
       entryPath: entry, entryExists,
-      kind: /retrieval_worker\.py$/.test(entry) ? "retrieval" : /pkm-service-entry\.js$/.test(entry) ? "service" : "mcp",
+      kind: /retrieval_worker\.py$/.test(entry) ? "retrieval" : /(?:pkm-service-entry|account-backend)\.js$/.test(entry) ? "service" : "mcp",
       pathVersion: entry.match(/uone\.personal-knowledge-([\d.]+)(?:[/\\]|$)/)?.[1],
       fixture: /(?:^|[/\\])pkm-(?:startup|ctx-host)-[^/\\]+[/\\]/.test(entry),
       parentObserved: !!parent,
@@ -178,7 +178,7 @@ $ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $items = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe' OR Name = 'node.exe' OR Name = 'code.exe' OR Name = 'code-insiders.exe'" | Where-Object {
   $_.Name -match '^(python[\\d.]*|node|code(?:-insiders)?)\\.exe$' -and
-  $_.CommandLine -match '(mcp-server[\\\\/]server\\.py|retrieval_worker\\.py|pkm-service-entry\\.js)'
+  $_.CommandLine -match '(mcp-server[\\\\/]server\\.py|retrieval_worker\\.py|pkm-service-entry\\.js|account-backend\\.js)'
 } | ForEach-Object {
   $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
   if ($owner.ReturnValue -ne 0) { throw "Cannot determine owner of PKM process $($_.ProcessId) (GetOwnerSid returned $($owner.ReturnValue))" }

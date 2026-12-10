@@ -5,6 +5,7 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import type { ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { ApiChatTool } from "./api-chat-client";
+import type { NativeToolHost } from "./chat-native-ports";
 import { abortable } from "./api-chat-tools";
 import { ToolSafetyHints } from "./permissions";
 import { CapabilityError } from "../capabilities/registry";
@@ -514,22 +515,17 @@ export function pkmToolSets(tools: readonly { name: string }[]) {
   ]));
 }
 
-type VscodeToolHost = typeof import("vscode") & {
-  LanguageModelTextPart?: new (value: string) => { value: string };
-  lm: { tools?: readonly { name: string; description: string; inputSchema?: object }[];
-    invokeTool?: (name: string, options: { input: Record<string, unknown>; toolInvocationToken: undefined }, token: import("vscode").CancellationToken) => Thenable<{ content: readonly unknown[] }> };
-};
+type VscodeToolHost = NativeToolHost;
 
 const PKM_TOOL_NAME = /^(?:mcp_)?pkm[_/.]/i;
 const NATIVE_START_TIMEOUT_MS = 15_000;
 
-function nativeTools(host: typeof import("vscode")): { name: string; description: string; inputSchema?: object }[] | undefined {
-  const native = host as VscodeToolHost;
+function nativeTools(native: NativeToolHost): { name: string; description: string; inputSchema?: object }[] | undefined {
   if (!native.lm?.tools || !native.lm.invokeTool || !native.LanguageModelTextPart) return undefined;
   return [...native.lm.tools];
 }
 
-export function vscodeToolCatalog(host: typeof import("vscode")) {
+export function vscodeToolCatalog(host: NativeToolHost) {
   const native = nativeTools(host);
   if (!native) throw new Error("This host does not expose registered VS Code/MCP tools.");
   return native;
@@ -562,14 +558,14 @@ export async function ensurePkmMcpTools(host: typeof import("vscode")): Promise<
   await host.commands.executeCommand("personalKnowledge.offerPkmMcpConfiguration", nativeError || "VS Code did not publish pkm tools");
 }
 
-export function createVscodeTools(names: string[], host: typeof import("vscode"),
+export function createVscodeTools(names: string[], host: NativeToolHost | undefined,
   approve: (name: string, arguments_: Record<string, unknown>, signal: AbortSignal, hints?: ToolSafetyHints) => Promise<void>,
   prepare?: (name: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>,
   managed?: ManagedChatMcp): ApiChatTool[] {
   if (!names.length) return [];
-  const native = host as VscodeToolHost;
+  const native = host;
   const catalog = [
-    ...(managed ? (nativeTools(host) || []).filter(tool => !/^mcp_pkm_/.test(tool.name)) : vscodeToolCatalog(host)),
+    ...(host ? managed ? (nativeTools(host) || []).filter(tool => !/^mcp_pkm_/.test(tool.name)) : vscodeToolCatalog(host) : []),
     ...(managed?.catalog || []),
   ].filter(tool => names.includes(tool.name));
   if (names.some(name => !catalog.some(tool => tool.name === name))) throw new Error("A selected VS Code/MCP tool is unavailable. Review Tools; no substitute was used.");
@@ -619,7 +615,7 @@ export function createVscodeTools(names: string[], host: typeof import("vscode")
     parameters: { type: "object", properties: { name: { type: "string", maxLength: 200 }, input: { type: "object", additionalProperties: true } }, required: ["name", "input"], additionalProperties: false },
     execute: async (args, signal) => {
       if (signal.aborted) throw new Error("Request cancelled.");
-      if (host.workspace.isTrusted === false) throw new Error("VS Code/MCP tools require a trusted workspace.");
+      if (host?.workspace.isTrusted === false) throw new Error("VS Code/MCP tools require a trusted workspace.");
       if (typeof args.name !== "string" || !catalog.some(tool => tool.name === args.name) || !discovered.has(args.name)) throw new Error("Find an enabled tool and its schema before invoking it.");
       if (!args.input || typeof args.input !== "object" || Array.isArray(args.input) || JSON.stringify(args.input).length > 32_000) throw new Error("Provide bounded object input matching the discovered schema.");
       let input = args.input as Record<string, unknown>;
@@ -636,11 +632,13 @@ export function createVscodeTools(names: string[], host: typeof import("vscode")
         while (JSON.stringify(output).length > 16_000) { output.content = output.content.slice(0, Math.floor(output.content.length * 0.8)); output.truncated = true; }
         return JSON.stringify(output);
       }
+      if (!host || !native) throw new Error("A reviewed native tool client is not attached; no operation was sent.");
       const cancellation = new host.CancellationTokenSource();
       const cancel = () => cancellation.cancel();
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        const pending = Promise.resolve(native.lm.invokeTool!(args.name, { input, toolInvocationToken: undefined }, cancellation.token));
+        if (!native.lm?.invokeTool) throw new Error("Native tool invocation is not available.");
+        const pending = Promise.resolve(native.lm.invokeTool(args.name, { input, toolInvocationToken: undefined }, cancellation.token));
         const result = await abortable(webCatalog.some(tool => tool.name === args.name)
           ? withAsyncDeadline(pending, 60_000, "Web provider response deadline exceeded (60000 ms); inspect the provider before an explicit new call. Do not retry automatically.", signal)
           : pending, signal);

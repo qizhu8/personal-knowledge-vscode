@@ -5,6 +5,8 @@ import { ChatBudgetExceededError, ChatTokenUsage, ThinkingBudget, checkReportedO
 import { ChatInferenceClock, ChatInferenceTiming } from "./chat-inference-timing";
 import { executeChatToolBatch } from "./chat-tool-execution";
 import { isReplaceTextNoop } from "./chat-effectiveness";
+import { wireMessage } from "./chat-plugin-context-wire";
+import { hasStoppedCheckpointCustody, stoppedCheckpointOperation, stoppedCheckpointRawStream, stoppedCheckpointBoundary, stoppedCheckpointLoopClosed } from "./chat-stopped-checkpoint";
 
 export interface ChatImage { label: string; mimeType: "image/png" | "image/jpeg"; dataBase64: string; }
 
@@ -73,14 +75,36 @@ export interface ChatTransportReceipt {
   /** Optional local SDK setup boundaries; not provider dispatch or model timing. */
   sdkSetupTiming?: ChatSdkSetupTiming;
   automaticKnowledge?: { inputBudget: number; inputTokens: number; countingMethod: "utf8-byte-upper-bound" | "vscode-countTokens-plus-overhead" };
+  payloadBytes?: { messages: number; tools: number; total: number; byMessage: number[] };
+  prefix?: { messages: number; bytes: number; toolsUnchanged: boolean };
 }
 
 export function chatTransportReceipt(provider: ChatTransportReceipt["provider"], messages: unknown[], tools: unknown[],
   countedInput?: number, countedBy: ChatTransportReceipt["countingMethod"] = "vscode-countTokens-plus-overhead"): ChatTransportReceipt {
-  const hash = (value:unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  return { schema:"pkm.chat.transport/v1", provider, messageHashes:messages.map(hash), toolSchemaHash:hash(tools),
+  const serialize = (value: unknown) => {
+    const text = JSON.stringify(value);
+    if (text === undefined) throw new Error("Transport payload contains an unserializable value.");
+    return text;
+  };
+  const serialized = messages.map(serialize), schema = serialize(tools);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const byMessage = serialized.map(text => Buffer.byteLength(text, "utf8"));
+  const messageBytes = 2 + Math.max(0, messages.length - 1) + byMessage.reduce((sum, size) => sum + size, 0);
+  const toolBytes = Buffer.byteLength(schema, "utf8"), total = messageBytes + toolBytes + 3;
+  return { schema:"pkm.chat.transport/v1", provider, messageHashes:serialized.map(hash), toolSchemaHash:hash(schema),
     countingMethod:countedInput === undefined ? "utf8-byte-estimate" : countedBy,
-    inputTokens:countedInput ?? 32 + Buffer.byteLength(JSON.stringify([messages, tools]), "utf8") };
+    inputTokens:countedInput ?? 32 + total,
+    payloadBytes: { messages: messageBytes, tools: toolBytes, total, byMessage } };
+}
+
+export function chatTransportPrefix(current: ChatTransportReceipt, previous?: ChatTransportReceipt): ChatTransportReceipt["prefix"] {
+  if (!previous || previous.provider !== current.provider || !current.payloadBytes
+    || current.payloadScope === "sdk-managed-context" || previous.payloadScope === "sdk-managed-context") return undefined;
+  let messages = 0;
+  while (messages < Math.min(current.messageHashes.length, previous.messageHashes.length)
+    && current.messageHashes[messages] === previous.messageHashes[messages]) messages++;
+  return { messages, bytes: current.payloadBytes.byMessage.slice(0, messages).reduce((sum, size) => sum + size, 0),
+    toolsUnchanged: current.toolSchemaHash === previous.toolSchemaHash };
 }
 
 export interface ChatModelActivity {
@@ -146,6 +170,14 @@ export interface ApiChatRequest {
   onTransportSent?: (receipt: ChatTransportReceipt) => void;
   afterTools?: () => boolean;
   beforeFinish?: () => string | undefined | Promise<string | undefined>;
+  httpContinuation?: ChatHttpContinuation;
+  nativeContinuation?: import("./chat-native-continuation").ChatNativeContinuation;
+  /** Optional process-local public request-end evidence; not provider stop, permissions or task quiescence. */
+  nativeCompletionScope?: import("./chat-native-continuation").NativePublicRequestCompletionScope;
+  /** Public native context only, not provider runtime state or durable effect/authority settlement. */
+  onNativeContinuationBoundary?: (state: import("./chat-native-continuation").ChatNativeContinuation, signal: AbortSignal) => Promise<"continue" | "suspend">;
+  /** Transport boundary only. The owner must independently reconcile tools/effects and persist before suspending. */
+  onContinuationBoundary?: (state: ChatHttpContinuation, signal: AbortSignal) => Promise<"continue" | "suspend">;
   summaryEvidenceOwner?: import("./chat-engine-projection").SummaryEvidenceOwner;
   /** Local caller label (never sent to the provider); "memory" marks Memory Engine model steps. */
   purpose?: "memory";
@@ -185,19 +217,171 @@ export interface ChatToolLoop {
   remember: ChatToolLoopGuard["remember"];
   record: ChatToolLoopGuard["record"];
   beforeRound: ChatToolLoopGuard["beforeRound"];
+  checkpoint?(): ChatToolLoopCheckpoint | Promise<ChatToolLoopCheckpoint>;
+  restoreCheckpoint?(value: unknown): void | Promise<void>;
   close?(): Promise<void>;
 }
 export class ChatPluginExecutionError extends Error {
   constructor(message: string, readonly kind?: string) { super(message); }
 }
-export type ChatLoopRequest = Pick<ApiChatRequest, "maxToolRounds" | "hardToolRoundLimit" | "onHardToolRoundLimit" | "loopExemptTools" | "onToolLoopNotice" | "loopReviewAfterMs" | "loopReviewClock">;
+export type ChatLoopRequest = Pick<ApiChatRequest, "maxToolRounds" | "hardToolRoundLimit" | "onHardToolRoundLimit" | "loopExemptTools" | "onToolLoopNotice" | "loopReviewAfterMs" | "loopReviewClock">
+  & { continuation?: ChatToolLoopCheckpoint };
+export interface ChatToolLoopCheckpoint {
+  schema: "pkm.chat.loop-checkpoint/v1";
+  config: { limit: number; hardToolRoundLimit?: number; loopReviewAfterMs?: number; loopExemptTools: string[] };
+  boundary: number; currentRound: number; staleRounds: number; roundObserved: boolean;
+  summarizing: boolean; reviewElapsedMs: number;
+  observed: Array<[string, { signature: string; repeats: number }]>;
+  recent: Array<{ key: string; name: string }>;
+  stalled?: { tool: string; repeats: number };
+  reads: Array<[string, { callId: string; result: string; version?: string }]>;
+  failure?: { key: string; tool: string; repeats: number };
+  failures: Array<[string, { key: string; tool: string; repeats: number }]>;
+  roundResults: string[]; seenResults: string[];
+}
+export interface ChatHttpContinuation {
+  schema: "pkm.chat.http-continuation/v1";
+  configurationSha256: string; nextRound: number;
+  messages: ApiChatMessage[]; callIds: string[]; loop: ChatToolLoopCheckpoint;
+}
+export class ChatContinuationSuspendedError extends Error {
+  constructor(readonly continuation: ChatHttpContinuation) {
+    super("HTTP Chat execution suspended at a continuation boundary; this is not completion or proof of external effect quiescence.");
+    this.name = "ChatContinuationSuspendedError";
+  }
+}
+function httpContinuationConfiguration(request: ApiChatRequest): string {
+  return createHash("sha256").update(stableToolValue({
+    provider: request.provider, endpoint: request.endpoint, model: request.model, apiVersion: request.apiVersion,
+    initialMessages: request.messages,
+    tools: request.tools?.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })) || [],
+    maxOutputTokens: request.maxOutputTokens, thinkingBudget: request.thinkingBudget,
+    outputTokenParameter: request.outputTokenParameter, includeUsage: request.includeUsage,
+  })).digest("hex");
+}
+export function parseChatHttpContinuation(value: unknown, request: ApiChatRequest): ChatHttpContinuation {
+  const state = checkpointObject(value);
+  if (Object.keys(state).sort().join() !== "callIds,configurationSha256,loop,messages,nextRound,schema"
+    || state.schema !== "pkm.chat.http-continuation/v1" || state.configurationSha256 !== httpContinuationConfiguration(request)
+    || !Array.isArray(state.messages) || state.messages.length > 16_384
+    || Buffer.byteLength(JSON.stringify(state), "utf8") > 16 * 1024 * 1024)
+    throw new Error("Invalid HTTP continuation or changed request configuration.");
+  const loop = parseChatToolLoopCheckpoint(state.loop, request);
+  const nextRound = checkpointInteger(state.nextRound);
+  if (nextRound !== loop.currentRound + 1) throw new Error("HTTP continuation inference round does not match retained loop state.");
+  const { messages, callIds } = parseChatCompletedContinuationContext(state.messages, state.callIds, "HTTP");
+  if (messages.some(message => message.images?.length)) throw new Error("HTTP continuation cannot contain vision messages.");
+  return { schema: "pkm.chat.http-continuation/v1", configurationSha256: state.configurationSha256,
+    nextRound, messages, callIds, loop };
+}
+export function parseChatCompletedContinuationContext(values: unknown, identities: unknown, transport: "HTTP" | "Native"): { messages: ApiChatMessage[]; callIds: string[] } {
+  if (!Array.isArray(values) || values.length > 16_384) throw new Error(`Invalid ${transport} continuation messages.`);
+  const messages = values.map(message => structuredClone(wireMessage(message)));
+  const callIds = checkpointStrings(identities, 65_536);
+  if (messages.some(message => message.tool_calls?.some(call => !call.id || !callIds.includes(call.id))))
+    throw new Error(`${transport} continuation lost a consumed tool call identity.`);
+  const pending = new Set<string>(), retained = new Set<string>();
+  for (const message of messages) {
+    for (const call of message.tool_calls || []) {
+      if (retained.has(call.id)) throw new Error(`${transport} continuation contains duplicate tool call identities.`);
+      retained.add(call.id); pending.add(call.id);
+    }
+    if (message.role === "tool" && (!message.tool_call_id || !pending.delete(message.tool_call_id)))
+      throw new Error(`${transport} continuation contains an unmatched tool result.`);
+  }
+  if (pending.size) throw new Error(`${transport} continuation contains an unfinished tool batch.`);
+  return { messages, callIds };
+}
+function checkpointObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid loop checkpoint object.");
+  return value as Record<string, unknown>;
+}
+function checkpointInteger(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max)
+    throw new Error("Invalid loop checkpoint counter.");
+  return value;
+}
+function checkpointString(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Invalid loop checkpoint string.");
+  return value;
+}
+function checkpointStrings(value: unknown, max: number): string[] {
+  if (!Array.isArray(value) || value.length > max) throw new Error("Invalid loop checkpoint collection.");
+  const strings = value.map(checkpointString);
+  if (new Set(strings).size !== strings.length) throw new Error("Duplicate loop checkpoint collection entry.");
+  return strings;
+}
+function checkpointEntries<T>(value: unknown, max: number, decode: (item: unknown) => T): Array<[string, T]> {
+  if (!Array.isArray(value) || value.length > max) throw new Error("Invalid loop checkpoint entries.");
+  const seen = new Set<string>();
+  return value.map(item => {
+    if (!Array.isArray(item) || item.length !== 2) throw new Error("Invalid loop checkpoint entry.");
+    const key = checkpointString(item[0]);
+    if (seen.has(key)) throw new Error("Duplicate loop checkpoint key.");
+    seen.add(key);
+    return [key, decode(item[1])];
+  });
+}
+/** Validates local/remote loop state only; callers must separately prove durable effects and ownership. */
+export function parseChatToolLoopCheckpoint(value: unknown, request: ChatLoopRequest): ChatToolLoopCheckpoint {
+  const state = checkpointObject(value);
+  const required = ["schema", "config", "boundary", "currentRound", "staleRounds", "roundObserved", "summarizing",
+    "reviewElapsedMs", "observed", "recent", "reads", "failures", "roundResults", "seenResults"];
+  if (state.schema !== "pkm.chat.loop-checkpoint/v1" || required.some(key => !(key in state))
+    || Object.keys(state).some(key => !required.includes(key) && !["stalled", "failure"].includes(key))
+    || Buffer.byteLength(JSON.stringify(state), "utf8") > 8 * 1024 * 1024) throw new Error("Invalid or oversized loop checkpoint.");
+  const config = checkpointObject(state.config);
+  const expected = {
+    limit: chatToolRoundLimit(request.maxToolRounds),
+    ...(request.hardToolRoundLimit === undefined ? {} : { hardToolRoundLimit: chatToolRoundLimit(request.hardToolRoundLimit) }),
+    ...(request.loopReviewAfterMs === undefined ? {} : { loopReviewAfterMs: request.loopReviewAfterMs }),
+    loopExemptTools: [...(request.loopExemptTools ?? defaultLoopExemptTools)],
+  };
+  if (stableToolValue(config) !== stableToolValue(expected)) throw new Error("Loop checkpoint configuration does not match the current request.");
+  if (typeof state.roundObserved !== "boolean" || typeof state.summarizing !== "boolean"
+    || typeof state.reviewElapsedMs !== "number" || !Number.isFinite(state.reviewElapsedMs) || state.reviewElapsedMs < 0)
+    throw new Error("Invalid loop checkpoint progress.");
+  const failure = (item: unknown) => {
+    const entry = checkpointObject(item);
+    return { key: checkpointString(entry.key), tool: checkpointString(entry.tool), repeats: checkpointInteger(entry.repeats, 1) };
+  };
+  if (!Array.isArray(state.recent) || state.recent.length > 24) throw new Error("Invalid loop checkpoint recent observations.");
+  const stalled = state.stalled === undefined ? undefined : checkpointObject(state.stalled);
+  return {
+    schema: "pkm.chat.loop-checkpoint/v1", config: expected,
+    boundary: checkpointInteger(state.boundary, expected.limit), currentRound: checkpointInteger(state.currentRound, -1),
+    staleRounds: checkpointInteger(state.staleRounds), roundObserved: state.roundObserved,
+    summarizing: state.summarizing, reviewElapsedMs: state.reviewElapsedMs,
+    observed: checkpointEntries(state.observed, 24, item => {
+      const entry = checkpointObject(item), signature = checkpointString(entry.signature);
+      if (!/^[a-f0-9]{64}$/.test(signature)) throw new Error("Invalid loop checkpoint result signature.");
+      return { signature, repeats: checkpointInteger(entry.repeats, 1, 24) };
+    }),
+    recent: state.recent.map(item => {
+      const entry = checkpointObject(item);
+      return { key: checkpointString(entry.key), name: checkpointString(entry.name) };
+    }),
+    ...(stalled ? { stalled: { tool: checkpointString(stalled.tool), repeats: checkpointInteger(stalled.repeats, 3, 24) } } : {}),
+    reads: checkpointEntries(state.reads, 4096, item => {
+      const entry = checkpointObject(item);
+      return { callId: checkpointString(entry.callId), result: checkpointString(entry.result),
+        ...(entry.version === undefined ? {} : { version: checkpointString(entry.version) }) };
+    }),
+    ...(state.failure === undefined ? {} : { failure: failure(state.failure) }),
+    failures: checkpointEntries(state.failures, 24, failure),
+    roundResults: checkpointStrings(state.roundResults, 2048), seenResults: checkpointStrings(state.seenResults, 2048),
+  };
+}
 let loopFactory: ((request: ChatLoopRequest) => ChatToolLoop) | undefined;
-let attemptScope: (<T>(work: () => Promise<T>) => Promise<T>) | undefined;
+let attemptScope: (<T>(work: () => Promise<T>, owner?: string) => Promise<T>) | undefined;
 export function configureChatToolLoopFactory(factory: typeof loopFactory): void { loopFactory = factory; }
 export function configureChatPluginAttemptScope(scope: typeof attemptScope): void { attemptScope = scope; }
-export function withChatPluginAttempt<T>(work: () => Promise<T>): Promise<T> { return attemptScope ? attemptScope(work) : work(); }
+export function withChatPluginAttempt<T>(work: () => Promise<T>, owner?: string): Promise<T> { return attemptScope ? attemptScope(work, owner) : work(); }
 export function createChatToolLoop(request: ChatLoopRequest): ChatToolLoop {
-  return loopFactory ? loopFactory(request) : new ChatToolLoopGuard(request);
+  if (loopFactory) return loopFactory(request);
+  const loop = new ChatToolLoopGuard(request);
+  if (request.continuation) loop.restoreCheckpoint(request.continuation);
+  return loop;
 }
 
 function stableToolValue(value: unknown): string {
@@ -230,6 +414,37 @@ export class ChatToolLoopGuard {
     this.boundary = this.limit;
     if (request.loopReviewAfterMs !== undefined && (!Number.isFinite(request.loopReviewAfterMs) || request.loopReviewAfterMs < 0)) throw new Error("Choose a non-negative loop review interval.");
     this.reviewStartedAt = now();
+  }
+
+  checkpoint(): ChatToolLoopCheckpoint {
+    if (this.review) throw new Error("Cannot checkpoint an outstanding tool-loop review.");
+    return parseChatToolLoopCheckpoint({
+      schema: "pkm.chat.loop-checkpoint/v1",
+      config: { limit: this.limit,
+        ...(this.request.hardToolRoundLimit === undefined ? {} : { hardToolRoundLimit: this.request.hardToolRoundLimit }),
+        ...(this.request.loopReviewAfterMs === undefined ? {} : { loopReviewAfterMs: this.request.loopReviewAfterMs }),
+        loopExemptTools: [...(this.request.loopExemptTools ?? defaultLoopExemptTools)] },
+      boundary: this.boundary, currentRound: this.currentRound, staleRounds: this.staleRounds, roundObserved: this.roundObserved,
+      summarizing: this.summarizing, reviewElapsedMs: Math.max(0, this.now() - this.reviewStartedAt),
+      observed: [...this.observed], recent: this.recent, stalled: this.stalled, reads: [...this.reads],
+      failure: this.failure, failures: [...this.failures], roundResults: [...this.roundResults], seenResults: [...this.seenResults],
+    }, this.request);
+  }
+
+  restoreCheckpoint(value: unknown): void {
+    if (this.review || this.currentRound !== -1 || this.observed.size || this.reads.size || this.failures.size
+      || this.roundObserved || this.summarizing) throw new Error("Loop checkpoint restore requires a fresh guard.");
+    const state = parseChatToolLoopCheckpoint(value, this.request);
+    this.boundary = state.boundary; this.currentRound = state.currentRound; this.staleRounds = state.staleRounds;
+    this.roundObserved = state.roundObserved; this.summarizing = state.summarizing;
+    this.reviewStartedAt = this.now() - state.reviewElapsedMs;
+    for (const [key, item] of state.observed) this.observed.set(key, item);
+    this.recent.push(...state.recent); this.stalled = state.stalled;
+    for (const [key, item] of state.reads) this.reads.set(key, item);
+    this.failure = state.failure;
+    for (const [key, item] of state.failures) this.failures.set(key, item);
+    for (const item of state.roundResults) this.roundResults.add(item);
+    for (const item of state.seenResults) this.seenResults.add(item);
   }
 
   private readKey(name: string, arguments_: string): string | undefined {
@@ -303,6 +518,8 @@ export class ChatToolLoopGuard {
   }
 
   async beforeRound(rounds: number, signal: AbortSignal): Promise<void> {
+    if (!Number.isSafeInteger(rounds) || rounds < 0) throw new Error("Invalid inference round.");
+    if (rounds < this.currentRound) throw new Error("Inference round cannot move backwards after checkpoint restore.");
     if (signal.aborted) throw new Error("Request cancelled.");
     if (this.review) return this.review;
     if (this.summarizing) return;
@@ -348,6 +565,8 @@ export class ChatToolLoopGuard {
 }
 
 export async function streamApiChat(request: ApiChatRequest, onText: (text: string) => void): Promise<void> {
+  if (request.nativeContinuation !== undefined || request.onNativeContinuationBoundary !== undefined || request.nativeCompletionScope !== undefined)
+    throw new Error("Native continuation is not supported by the HTTP adapter; no model was invoked.");
   if (request.messages.some(message => message.images?.length)) throw new Error("Image messages require a vision-capable VS Code model. Direct HTTP image transport is not supported yet.");
   const endpoint = new URL(request.endpoint);
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
@@ -359,7 +578,9 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
   }
   if (!request.model.trim()) throw new Error("Choose a model or Azure deployment.");
   if (!request.apiKey && !local) throw new Error("Set an API key before sending.");
-  const loop = createChatToolLoop(request);
+  const continuation = request.httpContinuation === undefined ? undefined : parseChatHttpContinuation(request.httpContinuation, request);
+  const configurationSha256 = httpContinuationConfiguration(request);
+  const loop = createChatToolLoop({ ...request, continuation: continuation?.loop });
   const controller = new AbortController();
   const cancel = () => controller.abort();
   request.signal.addEventListener("abort", cancel, { once: true });
@@ -384,10 +605,40 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
     maxRetries: 0,
     timeout: idleMs,
     fetch: async (input, init) => {
-      const response = await (request.fetch || fetch)(input, init);
+      const response = await stoppedCheckpointOperation(request, () => (request.fetch || fetch)(input, init));
       activity();
       if (!response.body) return response;
-      const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      let raw: ReadableStream<Uint8Array> = response.body;
+      if (hasStoppedCheckpointCustody(request)) {
+        const reader = raw.getReader();
+        const terminal = stoppedCheckpointRawStream(request);
+        let finished = false, cancelling = false;
+        raw = new ReadableStream<Uint8Array>({
+          async pull(stream) {
+            try {
+              const value = await stoppedCheckpointOperation(request, () => reader.read());
+              if (value.done) {
+                if (!cancelling) { stream.close(); finished = true; reader.releaseLock(); terminal(); }
+              }
+              else if (!cancelling) stream.enqueue(value.value);
+            } catch (error) { terminal(error); throw error; }
+          },
+          async cancel(reason) {
+            if (finished) return;
+            cancelling = true;
+            try {
+              await stoppedCheckpointOperation(request, async () => {
+                await reader.cancel(reason);
+                await reader.closed;
+                finished = true;
+                reader.releaseLock();
+              });
+              terminal();
+            } catch (error) { terminal(error); throw error; }
+          },
+        });
+      }
+      const body = raw.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, stream) {
           if (chunk.byteLength) activity();
           stream.enqueue(chunk);
@@ -398,17 +649,38 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
   });
   try {
     if (controller.signal.aborted) throw new Error("Cancelled");
-    const messages = [...request.messages];
-    const budgetNotice = request.hardToolRoundLimit === undefined ? undefined : { role:"system" as const, content:"" };
-    if (budgetNotice) messages.push(budgetNotice);
-    const callIds = new Set(messages.flatMap(message => message.tool_calls?.map(call => call.id) || []));
+    if (continuation) {
+      if (!loop.checkpoint) throw new Error("Selected Chat loop cannot verify exact continuation restore.");
+      const restored = parseChatToolLoopCheckpoint(await loop.checkpoint(), request);
+      if (restored.reviewElapsedMs < continuation.loop.reviewElapsedMs
+        || stableToolValue({ ...restored, reviewElapsedMs: 0 }) !== stableToolValue({ ...continuation.loop, reviewElapsedMs: 0 }))
+        throw new Error("Selected Chat loop did not restore the exact continuation; no inference was sent.");
+    }
+    const messages = continuation ? continuation.messages : [...request.messages];
+    const callIds = new Set(continuation?.callIds ?? messages.flatMap(message => message.tool_calls?.map(call => call.id) || []));
     const checkLoop = async (round: number) => {
       clearTimeout(timer);
       await loop.beforeRound(round, controller.signal);
     };
-    for (let round = 0; ; round++) {
+    for (let round = continuation?.nextRound ?? 0; ; round++) {
+    if (request.onContinuationBoundary) {
+      if (!loop.checkpoint) throw new Error("Selected Chat loop does not support exact HTTP continuation.");
+      const checkpoint = parseChatHttpContinuation({
+        schema: "pkm.chat.http-continuation/v1", configurationSha256,
+        nextRound: round, messages, callIds: [...callIds], loop: await loop.checkpoint(),
+      }, request);
+      const decision = await request.onContinuationBoundary(structuredClone(checkpoint), controller.signal);
+      if (controller.signal.aborted) throw new Error("Request cancelled.");
+      if (decision === "suspend") {
+        const error = new ChatContinuationSuspendedError(checkpoint);
+        stoppedCheckpointBoundary(request, "http", checkpoint, error);
+        throw error;
+      }
+      if (decision !== "continue") throw new Error("Invalid continuation boundary decision; no inference was sent.");
+    }
     await checkLoop(round);
-    if (budgetNotice) budgetNotice.content = loop.summarizing ? "Tool execution stopped. Only the final summary is allowed; do not invoke more tools." : chatToolRoundBudgetNotice(round, request.hardToolRoundLimit)!;
+    const notice = chatToolRoundBudgetNotice(round, request.hardToolRoundLimit);
+    if (notice && !loop.summarizing) messages.push({ role: "system", content: notice });
     if (loop.summarizing) messages.push({ role: "system", content: toolBudgetSummary });
     if (controller.signal.aborted) throw new Error("Request cancelled.");
     const outputTokens = request.maxOutputTokens;
@@ -520,5 +792,6 @@ export async function streamApiChat(request: ApiChatRequest, onText: (text: stri
     request.signal.removeEventListener("abort", cancel);
     inferenceClock.finish("interrupted");
     await loop.close?.();
+    stoppedCheckpointLoopClosed(request);
   }
 }

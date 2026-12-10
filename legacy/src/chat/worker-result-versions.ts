@@ -35,10 +35,13 @@ export function workerHandoff(manager: ApiConversation, record: ChatDelegation, 
   const ready = record.status === "complete" && version?.status === "complete"
     && reply?.status === "complete" && (!goal || goal.status === "resolved");
   if (requireReady && !ready) throw new Error("Worker handoff is not ready for final validation. Preserve the receipt and wait for its completion event; do not poll or rerun the worker.");
-  if (expectedSha256 !== undefined && (!ready || version?.sha256 !== expectedSha256)) throw new Error("Worker handoff version changed. Read the new ready handoff and validate that exact version.");
-  return { ready, workerVersion: version,
+  if (expectedSha256 !== undefined && version?.sha256 !== expectedSha256) throw new Error("Worker handoff version changed. Read the current handoff and validate that exact version.");
+  return { ready, workerVersion: version, resultAvailable: !!reply,
     scope: goal?.contract?.scope, nonGoals: goal?.contract?.nonGoals,
-    note: "Readiness pins the saved worker result, not semantic acceptance or current workspace bytes. Final artifact validation is still required." };
+    ...(!reply && record.unavailableAttemptId === record.attemptId ? { effects: "unknown" as const } : {}),
+    note: !reply && record.unavailableAttemptId === record.attemptId
+      ? "No assistant result was saved for this terminal failed attempt. Read the dispatch receipt error; tool effects remain unknown. Review before resolving; never substitute another attempt's answer."
+      : "Readiness pins the saved worker result, not semantic acceptance or current workspace bytes. Final artifact validation is still required." };
 }
 
 export function citedWorkerEvidence(chat: ApiConversation, message: ChatMessage): NonNullable<ChatMessage["toolCalls"]> {
@@ -61,9 +64,17 @@ export function delegationReply(record: ChatDelegation, target: ApiConversation,
   if (record.attemptId) {
     const matches = target.messages.filter(message => message.role === "assistant" && message.progress?.attemptId === record.attemptId);
     if (matches.length > 1) throw new Error("Worker result attempt is ambiguous.");
+    if (!matches.length && ["failed", "cancelled"].includes(record.status)
+      && (activity?.receiptId === record.id && activity.id === record.activityId
+        && ["failed", "interrupted", "cancelled"].includes(activity.state)
+        || activity?.receiptId !== record.id && record.unavailableAttemptId === record.attemptId)) {
+      record.unavailableAttemptId = record.attemptId;
+      return undefined;
+    }
     if (!matches.length && (archived || target.progress?.attemptId !== record.attemptId || target.progress.status === "complete")) {
       throw new Error("Worker result attempt is unavailable.");
     }
+    if (matches.length) delete record.unavailableAttemptId;
     return matches[0];
   }
   if (archived) return [...target.messages].reverse().find(message => message.role === "assistant");
@@ -75,6 +86,9 @@ export function delegationReply(record: ChatDelegation, target: ApiConversation,
 
 export function workerResultVersion(manager: ApiConversation, record: ChatDelegation, target: ApiConversation,
   archived = false): WorkerResultVersion | undefined {
+  if (target.workerActivity?.receiptId === record.id && target.workerActivity.managerChatId !== manager.id) {
+    throw new Error("Worker result belongs to a different manager.");
+  }
   const reply = delegationReply(record, target, archived);
   if (!reply || !record.activityId || !record.attemptId || !manager.workspaceNamespace || !target.workspaceNamespace) return undefined;
   const activity = target.workerActivity;

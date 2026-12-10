@@ -1,6 +1,21 @@
 <!doctype html>
 <html lang="en" data-pkm-loading>
 <head>
+  <meta name="pkm-application-producers" content="pkm.presentation.application-sources/v1:state,delta">
+  <meta name="pkm-state-projection-producer" content="pkm.presentation.state-replacement/v1">
+  <meta name="pkm-text-append-producer" content="pkm.presentation.text-coverage/v1">
+  <meta name="pkm-terminal-text-producer" content="pkm.presentation.terminal-text/v1">
+  <meta name="pkm-host-dialog-producer" content="pkm.presentation.host-dialog/v1">
+  <meta name="pkm-ui-state-producer" content="pkm.presentation.ui-state/v1">
+  <meta name="pkm-ui-input-recovery-producer" content="pkm.presentation.ui-input-recovery/v1">
+  <meta name="pkm-ui-transfer-producer" content="pkm.presentation.ui-transfer/v1">
+  <meta name="pkm-ui-staging-producer" content="pkm.presentation.ui-staging/v1">
+  <meta name="pkm-ui-retirement-producer" content="pkm.presentation.ui-retirement/v1">
+  <meta name="pkm-production-adoption-producer" content="pkm.presentation.production-adoption/v1:plain-text">
+  <meta name="pkm-candidate-readonly-producer" content="pkm.presentation.candidate-readonly/v1:plain-text">
+  <meta name="pkm-presentation-only-producer" content="pkm.presentation.render-only/v1:plain-text">
+  <meta name="pkm-candidate-dom-producer" content="pkm.presentation.candidate-dom/v1:plain-text">
+  <meta name="pkm-candidate-ui-custody-producer" content="pkm.presentation.candidate-ui-custody/v1:plain-text">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src {{cspSource}} 'unsafe-inline'; font-src {{cspSource}}; script-src 'nonce-{{nonce}}';">
@@ -22,12 +37,16 @@
         const warning = document.createElement('aside');
         warning.id = 'pkm-host-warning';
         warning.setAttribute('role', 'alert');
-        warning.textContent = 'PKM Chat could not load its startup component. Reload the interface or check Output > Personal Knowledge Manager. ';
+        const presentationOnly = document.querySelector('meta[name="pkm-presentation-only"]') || globalThis.PkmWebviewApi?.presentationOnly;
+        warning.textContent = presentationOnly ? 'PKM read-only presentation could not start. No business actions are enabled.'
+          : 'PKM Chat could not load its startup component. Reload the interface or check Output > Personal Knowledge Manager. ';
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.textContent = 'Reload interface';
-        retry.addEventListener('click', () => window.location.reload());
-        warning.append(retry);
+        if (!presentationOnly) {
+          retry.addEventListener('click', () => window.location.reload());
+          warning.append(retry);
+        }
         document.body.append(warning);
       }
     }, true);
@@ -55,7 +74,7 @@
     <div id="chat-header-actions">
       <button id="chat-actions-toggle" type="button" title="Chat actions" aria-label="Chat actions" aria-expanded="false" aria-controls="chat-actions-panel"><span class="codicon codicon-chevron-left" aria-hidden="true"></span></button>
       <div id="chat-actions-panel" role="group" aria-label="Chat actions" hidden>
-        <button id="persona-profiles" type="button" title="Inspect or edit User / Agent Profiles (current and historical)" aria-label="User / Agent Profiles">Profiles</button>
+        <button id="persona-profiles" type="button" title="Inspect or edit User / Agent Profiles (current and historical)" aria-label="User / Agent Profiles"><span class="codicon codicon-account" aria-hidden="true"></span></button>
         <button id="copy-chat-id" title="Copy PKM URL" aria-label="Copy PKM URL" disabled><span class="codicon codicon-copy"></span></button>
         <button id="promote-project" title="Promote Chat to Project (optional)" aria-label="Promote Chat to Project"><span class="codicon codicon-project"></span></button>
         <button id="rename" title="Rename chat" aria-label="Rename chat"><span class="codicon codicon-edit"></span></button>
@@ -98,15 +117,25 @@
       <div id="workers-tree" role="list"></div>
     </section>
   </section>
+  <section id="approval-notice" role="status" aria-live="polite" hidden>
+    <span id="approval-notice-text"></span>
+    <button id="approval-jump" type="button">Jump to approval</button>
+  </section>
   <main id="messages" aria-label="Messages" aria-busy="false" tabindex="0"></main>
   <p id="chat-navigation-status" role="status" hidden></p>
   <section id="applied-edits" aria-label="Applied edits" hidden></section>
   <form id="composer">
     <div id="workflow-controls">
-      <label for="workflow-mode">Workflow</label>
+      <span id="manager-role" role="status">Normal</span>
+      <select id="manager-project" aria-label="Manager project" hidden></select>
       <select id="workflow-mode" aria-label="Workflow"><option value="chat">Chat</option><option value="plan">Plan</option></select>
       <button id="planning-advice" type="button" class="composer-help" aria-label="Complex tasks benefit from planning first." aria-describedby="composer-help-tooltip"><span class="codicon codicon-info" aria-hidden="true"></span></button>
       <button id="composer-budget-warning" type="button" class="composer-help composer-warning" aria-describedby="composer-help-tooltip" hidden><span class="codicon codicon-warning" aria-hidden="true"></span></button>
+    </div>
+    <p id="manager-readiness" role="status" hidden></p>
+    <div id="role-commands" role="listbox" aria-label="Chat role commands" hidden>
+      <button type="button" role="option" data-role-command="/manager">/manager - Coordinate a bound Project Tree</button>
+      <button type="button" role="option" data-role-command="/normal">/normal - Exit Manager role, keep existing safeguards</button>
     </div>
     <details id="plan-review" hidden>
       <summary><span id="plan-label"></span><span id="plan-status" role="status"></span></summary>

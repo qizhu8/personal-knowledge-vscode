@@ -9,6 +9,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -1393,18 +1394,17 @@ def _script_command_spec(config, inputs, registry_path, script_path):
     }
 
 
-def _start_command(store, run, node, environments_registry=None):
+def _prepare_command(store, run, node, environments_registry=None):
+    """Resolve the existing command launch plan without materializing or starting it."""
     record = run["nodes"][node["nodeId"]]
-    if record.get("background"):
-        return False
     config = node["config"]
     attempt = int(record.get("attempt", 1))
     spec_path, result_path = _command_task_paths(store, run["runId"], node["nodeId"], attempt)
+    script_path, script = None, None
     if _execution_kind(node) == SCRIPT_NODE_KIND:
         extension = {"bash": ".sh", "powershell": ".ps1", "python": ".py"}[config["runtime"]]
         script_path = spec_path.with_name(spec_path.name + extension)
-        script_path.parent.mkdir(parents=True, exist_ok=True)
-        script_path.write_text(_render_template(config["script"], run["inputs"]), encoding="utf-8")
+        script = _render_template(config["script"], run["inputs"])
         spec = _script_command_spec(config, run["inputs"], environments_registry, script_path)
     else:
         spec = {
@@ -1440,6 +1440,19 @@ def _start_command(store, run, node, environments_registry=None):
         "nodeId": node["nodeId"], "attempt": attempt, "autonomous": bool(automation),
         "environmentsRegistry": str(environments_registry) if environments_registry else None,
     }
+    return spec_path, result_path, spec, script_path, script
+
+
+def _start_command(store, run, node, environments_registry=None):
+    record = run["nodes"][node["nodeId"]]
+    if record.get("background"):
+        return False
+    spec_path, result_path, spec, script_path, script = _prepare_command(
+        store, run, node, environments_registry)
+    attempt = int(record.get("attempt", 1))
+    if script_path is not None:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(script, encoding="utf-8")
     _atomic_write(spec_path, spec)
     record.update({"attempt": attempt, "background": {
         "state": "running", "launcherPid": None, "resultPath": str(result_path),

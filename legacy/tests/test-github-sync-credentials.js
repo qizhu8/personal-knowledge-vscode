@@ -4,9 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const ts = require("typescript");
-const { readStoredGitHubSyncCredentials, GitHubSyncCredentialError } = require("../dist/sync/github-sync-credentials");
+const { readStoredGitHubSyncCredentials, GitHubSyncCredentialError, GitHubSyncCredentialCache } = require("../dist/sync/github-sync-credentials");
 const { GitHubSyncScheduler, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure,
-  isGitHubSyncCredentialRetryFailure } = require("../dist/sync/github-sync-scheduler");
+  isGitHubSyncCredentialRetryFailure, isGitHubSyncRemoteAuthenticationFailure } = require("../dist/sync/github-sync-scheduler");
 const { normalizeGitHubSyncTarget } = require("../dist/sync/github-sync");
 
 const target = normalizeGitHubSyncTarget({ id:"share", name:"CreativeGen Share",
@@ -20,6 +20,109 @@ test("credential reads accept matching accounts and bypass secret storage for no
   assert.equal(await readStoredGitHubSyncCredentials(() => assert.fail("must not read storage"), {
     ...target, authentication:undefined,
   }), undefined);
+});
+
+test("periodic sync reuses only a successfully validated in-memory credential when the renderer becomes unavailable", async () => {
+  let reads = 0, available = true;
+  const cache = new GitHubSyncCredentialCache(async () => {
+    reads++;
+    if (!available) return new Promise(() => {});
+    return valid;
+  }, 5);
+  try {
+    const first = await cache.read(target);
+    available = false;
+    for (let index = 0; index < 4; index++) assert.deepEqual(await cache.read(target), first);
+    assert.equal(reads, 1, "scheduled attempts must not require a live SecretStorage channel after successful preparation");
+    cache.invalidate(target.id);
+    await assert.rejects(cache.read(target), {code:"CREDENTIAL_READ_TIMEOUT"});
+    assert.equal(reads, 2, "invalidated credentials cannot be used as a fallback");
+    available = true;
+    assert.deepEqual(await cache.read(target), {accessToken:"fixture-secret"});
+    assert.equal(reads, 3, "a channel failure does not poison later attempts");
+  } finally { cache.dispose(); }
+});
+
+test("concurrent credential reads share a request and revoked in-flight or late reads never populate the cache", async () => {
+  let reads = 0, complete;
+  const cache = new GitHubSyncCredentialCache(() => {
+    reads++;
+    return new Promise(resolve => { complete = resolve; });
+  }, 10);
+  try {
+    const first = cache.read(target), concurrent = cache.read(target);
+    assert.equal(first, concurrent);
+    await settle();
+    assert.equal(reads, 1);
+    cache.invalidate(target.id);
+    complete(valid);
+    await assert.rejects(first, {code:"CREDENTIAL_READ_CANCELED"});
+    const timedOut = cache.read(target);
+    await assert.rejects(timedOut, {code:"CREDENTIAL_READ_TIMEOUT"});
+    complete(valid);
+    await settle();
+    const fresh = cache.read(target);
+    await settle();
+    assert.equal(reads, 3, "a late result never becomes an authorized cached credential");
+    complete(valid);
+    assert.deepEqual(await fresh, {accessToken:"fixture-secret"});
+    cache.dispose();
+    await assert.rejects(cache.read(target), {code:"CREDENTIAL_READ_CANCELED"});
+  } finally { cache.dispose(); }
+});
+
+test("cache isolates target/account changes and does not retain missing or invalid credentials", async () => {
+  let raw = valid, reads = 0;
+  const cache = new GitHubSyncCredentialCache(async () => { reads++; return raw; });
+  try {
+    await cache.read(target);
+    await cache.read({...target, id:"another-target"});
+    assert.equal(reads, 2);
+    const otherAccount = {...target, authentication:{...target.authentication, expectedLogin:"another"}};
+    await assert.rejects(cache.read(otherAccount), {code:"CREDENTIAL_ACCOUNT_MISMATCH"});
+    raw = undefined;
+    await assert.rejects(cache.read(target), {code:"CREDENTIAL_MISSING"});
+    raw = "{}";
+    await assert.rejects(cache.read(target), {code:"CREDENTIAL_INVALID"});
+    raw = valid;
+    assert.deepEqual(await cache.read(target), {accessToken:"fixture-secret"});
+    cache.invalidate("another-target");
+    assert.deepEqual(await cache.read(target), {accessToken:"fixture-secret"});
+    assert.equal(reads, 6, "invalidating another target does not evict this target");
+    await cache.read({...target, authentication:{method:"git"}});
+    await cache.read(target);
+    assert.equal(reads, 7, "changing away from VS Code authentication forgets the old cached credential");
+  } finally { cache.dispose(); }
+});
+
+test("Host cache is invalidated on SecretStorage changes, GitHub session changes and extension disposal", async () => {
+  const start = extension.indexOf("async function readGitHubSyncCredentials(");
+  const end = extension.indexOf("\nasync function connectGitHubSyncVscodeAccount", start);
+  let onSecret, onSession, reads = 0;
+  const subscriptions = [];
+  const context = { subscriptions, secrets:{ get:async () => { reads++; return valid; },
+    onDidChange:listener => { onSecret = listener; return {dispose() {}}; } } };
+  const sandbox = { GitHubSyncCredentialCache, GITHUB_SYNC_SECRET_PREFIX:"fixture.",
+    githubSyncSecretKey:id => `fixture.${id}`,
+    vscode:{authentication:{onDidChangeSessions:listener => { onSession = listener; return {dispose() {}}; }}} };
+  vm.createContext(sandbox);
+  vm.runInContext(ts.transpileModule(extension.slice(start, end), {
+    compilerOptions:{target:ts.ScriptTarget.ES2020},
+  }).outputText, sandbox);
+  await sandbox.readGitHubSyncCredentials(context, target);
+  await sandbox.readGitHubSyncCredentials(context, target);
+  assert.equal(reads, 1);
+  onSecret({key:"unrelated"}); onSession({provider:{id:"other"}});
+  await sandbox.readGitHubSyncCredentials(context, target);
+  assert.equal(reads, 1);
+  onSecret({key:"fixture.share"});
+  await sandbox.readGitHubSyncCredentials(context, target);
+  assert.equal(reads, 2);
+  onSession({provider:{id:"github"}});
+  await sandbox.readGitHubSyncCredentials(context, target);
+  assert.equal(reads, 3);
+  for (const subscription of subscriptions) subscription.dispose();
+  await assert.rejects(sandbox.readGitHubSyncCredentials(context, target), {code:"CREDENTIAL_READ_CANCELED"});
 });
 
 test("default credential deadline is exactly 10 seconds and releases the waiting operation", async t => {
@@ -151,14 +254,17 @@ test("saving a target does not launch reauthentication when VS Code credential s
   assert.equal(reconnects, 0);
 });
 
-test("actual Host execution persists and logs an authentication timeout without entering Fetch or Push", async () => {
+function hostExecutionFixture(readCredentials) {
   const start = extension.indexOf("      execute: (targetId, reason) => {");
   const end = extension.indexOf("\n      onState:", start);
   assert(start > 0 && end > start);
-  const phases = [], events = [], errors = [], saved = { ...target };
+  const phases = [], events = [], errors = [], invalidations = [], saved = { ...target };
   class UnrelatedError extends Error {}
   const sandbox = {
     Error, context:{}, randomUUID:() => "fixture-trace",
+    observeHostWriter: (_kind, work) => work(),
+    beginScopedSyncRefresh: () => () => {},
+    isSkillsOnlyGitHubSync: () => false,
     withGitHubSyncTargetLock:async (_context, _id, run) => run(),
     withGitHubSyncApplyLock:async (_context, run) => run(),
     githubSyncTargetById:() => saved,
@@ -166,8 +272,9 @@ test("actual Host execution persists and logs an authentication timeout without 
     githubSyncScheduler:{ report:(_id, phase) => phases.push(phase), snapshot:() => ({}),
       acknowledgeExecutionErrors:async () => {} },
     githubSyncDiagnostics:{ record:(event, fields) => events.push({ event, ...fields }) },
-    readGitHubSyncCredentials:() => readStoredGitHubSyncCredentials(() => new Promise(() => {}), target, 5),
-    githubSyncFailureDetails, isGitHubSyncAuthenticationFailure, isGitHubSyncCredentialRetryFailure,
+    readGitHubSyncCredentials:readCredentials,
+    githubSyncCredentialCache:() => ({invalidate:targetId => invalidations.push(targetId)}),
+    githubSyncFailureDetails, isGitHubSyncAuthenticationFailure, isGitHubSyncCredentialRetryFailure, isGitHubSyncRemoteAuthenticationFailure,
     mutateGitHubSyncTargets:async (_context, _owner, mutation) => mutation([saved]),
     GitHubSyncContentRepairError:UnrelatedError, GitHubSyncExtensionCompatibilityError:UnrelatedError,
     GitHubSyncConflictError:UnrelatedError, PkmServiceRecoveryPersistenceError:UnrelatedError,
@@ -179,6 +286,12 @@ test("actual Host execution persists and logs an authentication timeout without 
     globalThis.execute = options.execute;`, {
     compilerOptions:{ target:ts.ScriptTarget.ES2020 },
   }).outputText, sandbox);
+  return {sandbox, phases, events, errors, invalidations, saved};
+}
+
+test("actual Host execution persists and logs an authentication timeout without entering Fetch or Push", async () => {
+  const {sandbox, phases, events, errors, invalidations, saved} = hostExecutionFixture(
+    () => readStoredGitHubSyncCredentials(() => new Promise(() => {}), target, 5));
   await assert.rejects(sandbox.execute("share", "manual"), { code:"CREDENTIAL_READ_TIMEOUT" });
   assert.deepEqual(phases, ["waiting-for-lock", "authenticating"]);
   assert.equal(saved.lastFailure.errorCode, "CREDENTIAL_READ_TIMEOUT");
@@ -188,4 +301,29 @@ test("actual Host execution persists and logs an authentication timeout without 
   assert.equal(failure.phase, "authenticating");
   assert.match(failure.error, /executing VS Code host.*GitHub was not contacted/);
   assert.equal(errors.length, 1);
+  assert.deepEqual(invalidations, []);
+});
+
+test("actual Host forgets cached credentials on remote authentication rejection, not on unrelated network failures", async () => {
+  for (const [message, invalidated] of [["fatal: Authentication failed for fixture repository", true], ["Could not resolve host: github.com", false]]) {
+    const {sandbox, invalidations, phases} = hostExecutionFixture(async () => ({accessToken:"fixture-secret"}));
+    Object.assign(sandbox, {
+      invalidateSharedContentCatalog() {},
+      buildGitHubSyncCatalog:async () => ({}),
+      githubSyncFingerprintInWorker:async () => ({localChangeFingerprint:"fixture"}),
+      GITHUB_SYNC_CONTENT_TYPES:[],
+      getStorePath:() => "unused",
+      githubSyncStateDirectory:() => "unused",
+      path,
+    });
+    sandbox.githubSyncScheduler.sync = async () => { throw new Error(message); };
+    await assert.rejects(sandbox.execute("share", "interval"), {message});
+    assert.deepEqual(invalidations, invalidated ? ["share"] : []);
+    assert.deepEqual(phases, ["waiting-for-lock", "authenticating", "fetch"]);
+  }
+  const {sandbox, invalidations} = hostExecutionFixture(async () => {
+    throw Object.assign(new Error("Connection reset during credential access"), {code:"ECONNRESET", phase:"authenticating"});
+  });
+  await assert.rejects(sandbox.execute("share", "interval"), {code:"ECONNRESET"});
+  assert.deepEqual(invalidations, [], "the phase alone must not evict cached credentials after a network change");
 });

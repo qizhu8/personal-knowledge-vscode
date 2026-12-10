@@ -9,6 +9,43 @@ export class GitHubSyncCredentialError extends Error {
   }
 }
 
+export class GitHubSyncCredentialCache {
+  private readonly entries = new Map<string, { account: string; credentials: Promise<GitHubSyncCredentials | undefined> }>();
+  private disposed = false;
+
+  constructor(private readonly readSecret: (targetId: string) => PromiseLike<string | undefined>, private readonly timeoutMs = 10_000) {}
+
+  read(target: GitHubSyncTarget): Promise<GitHubSyncCredentials | undefined> {
+    if (this.disposed) return Promise.reject(new GitHubSyncCredentialError("CREDENTIAL_READ_CANCELED", "Credential access stopped with the extension host. GitHub was not contacted."));
+    if (target.authentication?.method !== "vscode") {
+      this.invalidate(target.id);
+      return Promise.resolve(undefined);
+    }
+    const account = JSON.stringify([target.authentication.expectedLogin.toLowerCase(), target.authentication.accountId || ""]);
+    const cached = this.entries.get(target.id);
+    if (cached?.account === account) return cached.credentials;
+    const entry = { account, credentials: Promise.resolve<GitHubSyncCredentials | undefined>(undefined) };
+    entry.credentials = readStoredGitHubSyncCredentials(() => this.readSecret(target.id), target, this.timeoutMs)
+      .then(credentials => {
+        if (this.entries.get(target.id) !== entry) throw new GitHubSyncCredentialError("CREDENTIAL_READ_CANCELED",
+          "GitHub credentials changed during access. Retry Sync with the current account. GitHub was not contacted.");
+        return credentials;
+      }).catch(error => {
+        if (this.entries.get(target.id) === entry) this.entries.delete(target.id);
+        throw error;
+      });
+    this.entries.set(target.id, entry);
+    return entry.credentials;
+  }
+
+  invalidate(targetId?: string): void {
+    if (targetId === undefined) this.entries.clear();
+    else this.entries.delete(targetId);
+  }
+
+  dispose(): void { this.disposed = true; this.invalidate(); }
+}
+
 export async function readStoredGitHubSyncCredentials(
   readSecret: () => PromiseLike<string | undefined>,
   target: GitHubSyncTarget,

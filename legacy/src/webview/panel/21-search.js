@@ -1,5 +1,4 @@
 // BR-13 search begin
-// L1 search uses the same worker contract as Chat/MCP, not a second model provider.
 let knowledgeSearchSequence = 0;
 let knowledgeSearchActive = false;
 let knowledgeSearchText = '';
@@ -8,7 +7,7 @@ const knowledgeSearchTypes = { skills: 'skill', notes: 'note', papers: 'research
 const knowledgeSearchMode = document.createElement('select');
 knowledgeSearchMode.id = 'knowledge-search-mode';
 knowledgeSearchMode.setAttribute('aria-label', 'Search mode');
-knowledgeSearchMode.title = 'Filter files: literal text, case and regex in the file tree. Keyword retrieval: ranked BM25 candidates. Semantic: configured model. Dual: rank fusion.';
+knowledgeSearchMode.title = 'Filter files: literal text, case and regex in the file tree. Keyword retrieval: ranked lexical sources. Semantic: optional Retrieval model. Dual: optional rank fusion.';
 knowledgeSearchMode.innerHTML = '<option value="filter">Filter files</option><option value="lexical">Keyword retrieval</option><option value="semantic">Semantic</option><option value="dual">Dual</option>';
 document.getElementById('content-find-control').after(knowledgeSearchMode);
 const knowledgeSearchResults = document.createElement('section');

@@ -47,9 +47,9 @@ export function capabilityTools(leaves: ApiChatTool[], definitions: readonly Cap
     arguments: { type: "object" },
   }, required: ["operation", "version", "arguments"], additionalProperties: false };
   const tools: ApiChatTool[] = [
-    { name: "capabilities_list", description: "List authorized domain.object.operation capability paths. Discovery is not authorization. Paginate with revision/nextOffset; legacy aliases remain valid.",
+    { name: "capabilities_list", description: "List authorized capability paths. Native Chat tools use native.tool, not mcp.tool. Follow revision/nextOffset before claiming an operation is absent; the first page is not the whole catalog. Discovery is not authorization; legacy aliases remain valid.",
       parameters: discovery, execute: async args => JSON.stringify(registry.discover(args)) },
-    { name: "capabilities_search", description: "Find enabled capability operations by keywords. Returns up to 3 complete input schemas by default, maximum 10; do not rediscover unchanged versions.",
+    { name: "capabilities_search", description: "Find enabled operations; whitespace means AND, not alternative tool names. Search one exact name at a time, e.g. query:'assign_workers' without a path. Native Chat tools use native.tool, not mcp.tool. An empty combined search is not proof of missing tools; retry suggestedQueries separately. Returns up to 3 complete schemas, maximum 10; do not rediscover unchanged versions.",
       parameters: discovery, execute: async args => JSON.stringify(registry.discover(args, true)) },
     { name: "capabilities_describe", description: "Read the exact enabled operation contract, permissions, version and legacy alias. No operation is executed.",
       parameters: { type: "object", properties: { operation: { type: "string", maxLength: 100 } }, required: ["operation"], additionalProperties: false },
@@ -64,7 +64,8 @@ export function capabilityTools(leaves: ApiChatTool[], definitions: readonly Cap
       execute: async (args: Record<string, unknown>, signal: AbortSignal) => {
         validateCapabilityInput(args, invocation);
         const definition = registry.describe(String(args.operation));
-        if (definition.readOnly !== readOnly) throw new CapabilityError("ACCESS_DENIED", "Choose the matching read or mutation entry point.");
+        if (definition.readOnly !== readOnly) throw new CapabilityError("ACCESS_DENIED",
+          `Operation ${definition.id} is ${definition.readOnly ? "read-only" : "mutating"}; use ${definition.readOnly ? "capability_read" : "capability_call"} with the same operation, version and arguments. No operation was executed.`);
         if (signal.aborted) throw new CapabilityError("CANCELLED", "Request cancelled.");
         validateCapabilityInput(args.arguments, definition.inputSchema);
         const leaf = availableLeaves.find(tool => tool.name === definition.transportName)!;

@@ -23,6 +23,9 @@ try {
   };
   ({ ApiChatView } = require("../dist/chat/api-chat-view"));
 } finally { Module._load = originalLoad; }
+ApiChatView = require("./fixtures/chat-controller-runtime").bindChatControllerRuntime(ApiChatView, host, {
+  knowledgeRoot: () => knowledgeRoot,
+});
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(),"pkm-profile-fragments-"));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
@@ -216,6 +219,80 @@ test("requirement selection checks beyond the first batch without dropping older
   },()=>{},new AbortController().signal);
   assert.deepEqual(sizes,[16,1]);assert.equal(result.fragments.length,2);
   assert.equal(result.receipt.considered,17);assert.equal(result.receipt.calls.length,2);
+});
+test("profile learning survives deferred Host writer admission without waiting on its own tail",async t=>{
+  const {provider,store,chat}=fixture(t);
+  let admit;
+  const admission=new Promise(resolve=>admit=resolve);
+  provider.setHostWriterObserver(async work=>{await admission;return work();});
+  let calls=0;
+  provider.runMemoryModel=async(_chat,request)=>{
+    calls++;
+    return {text:output(JSON.parse(request.messages[1].content).sources)};
+  };
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  assert.equal((await provider.userProfileFragments("read")).queued,true);
+  assert.equal(calls,0,"no extraction before writer admission");
+  admit();
+  // Flush promise callbacks without awaiting a potentially self-dependent tail.
+  for(let turn=0;turn<3;turn++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1,"admitted extraction must not depend on its own newly assigned tail");
+  await provider.profileLearningTail;
+  const snapshot=await provider.userProfileFragments("read");
+  assert.equal(snapshot.queued,false);
+  assert.equal(snapshot.activity.status,"complete");
+  assert.equal(snapshot.processedSources,1);
+  assert.equal(snapshot.fragments.length,1);
+});
+test("profile learning reports rejected writer admission and allows the next queued job",async t=>{
+  const {provider,store,chat,errors}=fixture(t);
+  let admissions=0,calls=0;
+  provider.setHostWriterObserver(work=>{
+    if(++admissions===1)return Promise.reject(new Error("Synthetic writer admission failure"));
+    return work();
+  });
+  provider.runMemoryModel=async(_chat,request)=>{
+    calls++;
+    return {text:output(JSON.parse(request.messages[1].content).sources)};
+  };
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  await assert.rejects(provider.profileLearningTail,/Synthetic writer admission failure/);
+  assert.equal(calls,0);
+  assert.equal(errors.length,1,"the rejected predecessor must remain visible");
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  await provider.profileLearningTail;
+  assert.equal(calls,1,"a rejected predecessor must not poison later learning jobs");
+  assert.equal((await provider.userProfileFragments("read")).queued,false);
+  assert.equal(store.snapshot().fragments.length,1);
+});
+test("disabling automatic learning cancels admitted and queued jobs without poisoning later extraction",async t=>{
+  const {provider,store,chat}=fixture(t);
+  let admit,calls=0;
+  const admission=new Promise(resolve=>admit=resolve);
+  provider.setHostWriterObserver(async work=>{await admission;return work();});
+  provider.runMemoryModel=async(_chat,request)=>{
+    calls++;
+    return {text:output(JSON.parse(request.messages[1].content).sources)};
+  };
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  const disabled=await provider.userProfileFragments("automatic",{enabled:false});
+  assert.equal(disabled.queued,true,"cancellation requests do not prove jobs have drained");
+  assert.equal(calls,0);
+  admit();
+  await provider.profileLearningTail;
+  const cancelled=await provider.userProfileFragments("read");
+  assert.equal(cancelled.queued,false);
+  assert.equal(cancelled.activity.status,"cancelled");
+  assert.equal(cancelled.processedSources,0);
+  assert.equal(cancelled.fragments.length,0);
+  assert.equal(calls,0,"neither queued job may invoke inference after extraction is disabled");
+  await provider.userProfileFragments("automatic",{enabled:true});
+  provider.queueProfileLearning(store,"automatic",{chat,inputs:chat.messages});
+  await provider.profileLearningTail;
+  assert.equal(calls,1);
+  assert.equal(store.snapshot().activity.status,"complete");
+  assert.equal(store.snapshot().fragments.length,1);
 });
 test("history is background, restartable and model-backed without touching accepted cards or Chat revisions",async t=>{
   const {directory,chats,chat,store,provider}=fixture(t);

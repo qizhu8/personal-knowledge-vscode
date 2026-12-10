@@ -1,4 +1,6 @@
-import * as vscode from "vscode";
+import type * as vscode from "vscode";
+import { requireNativeChatHost } from "./chat-controller-runtime";
+import type { CopilotSdkNativeHost } from "./chat-native-ports";
 import { ChatToolScheduler, chatToolBatchContext, chatToolResultContext } from "./chat-tool-execution";
 import * as fs from "fs";
 import * as os from "os";
@@ -12,6 +14,7 @@ import { ApiChatMessage, ApiChatRequest, ApiChatToolEvent, ChatInputBaseline, Ch
 import { ChatBudgetExceededError, ChatTokenUsage, checkReportedOutput } from "./api-chat-models";
 import { abortable } from "./api-chat-tools";
 import { projectChatSummary } from "./chat-engine-projection";
+import { hasModelCustody, inheritModelCustody, modelOperation } from "./chat-model-custody";
 
 /** VS Code model-list vendor for models served through the Copilot SDK runtime bundled with VS Code. */
 export const copilotSdkVendor = "copilot-sdk";
@@ -66,8 +69,12 @@ export interface CopilotSdkDeps {
   token(interactive: boolean): Promise<string | undefined>;
 }
 
-/** An independent Next owner must never reuse or clean the original shared SDK directory. */
-export function createPrivateCopilotSdk(host: typeof vscode, baseDirectory: string): CopilotSdkDeps & { dispose(): Promise<void> } {
+/** An independent owner must never reuse or clean another owner's SDK directory. */
+export function createPrivateCopilotSdk(host: CopilotSdkNativeHost, baseDirectory: string,
+  assertCurrent: () => void = () => {}): CopilotSdkDeps & { dispose(): Promise<void> } {
+  const sdkRuntime = host.sdkRuntime;
+  const assertOwner = assertCurrent;
+  assertCurrent = () => { assertOwner(); sdkRuntime?.assertCurrent(); };
   let pending: Promise<{ sdk: SdkModule; client: SdkClient }> | undefined;
   let instance: SdkClient | undefined;
   let disposed = false, stopping: Promise<void> | undefined;
@@ -82,16 +89,20 @@ export function createPrivateCopilotSdk(host: typeof vscode, baseDirectory: stri
     client() {
       if (disposed) return Promise.reject(new Error("Private SDK owner is closed."));
       return pending ??= (async () => {
-        const runtime = await locateCopilotSdkRuntimeAsync(host.env?.appRoot);
+        assertCurrent();
+        const runtime = await locateCopilotSdkRuntimeAsync(sdkRuntime?.appRoot || host.env?.appRoot, !!sdkRuntime);
         if (!runtime || disposed) throw new Error("Private SDK runtime unavailable.");
         await new Promise<void>(resolve => setImmediate(resolve));
         if (disposed) throw new Error("Private SDK owner is closed.");
+        assertCurrent();
+        await fs.promises.mkdir(baseDirectory, { recursive: true, mode: 0o700 });
+        assertCurrent();
         const sdk = createRequire(__filename)(runtime.sdkDir) as SdkModule;
         const client = new sdk.CopilotClient({ mode: "empty", useLoggedInUser: false, logLevel: "error", baseDirectory,
           workingDirectory: baseDirectory, connection: sdk.RuntimeConnection.forStdio({ path: runtime.cliPath }),
           env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
         instance = client;
-        try { await client.start(); }
+        try { assertCurrent(); await client.start(); assertCurrent(); }
         catch (error) { await stop(); throw error; }
         if (disposed) { await stop(); throw new Error("Private SDK owner is closed."); }
         return { sdk, client };
@@ -99,7 +110,9 @@ export function createPrivateCopilotSdk(host: typeof vscode, baseDirectory: stri
     },
     async token(interactive) {
       if (disposed || !host.authentication?.getSession) return undefined;
+      assertCurrent();
       const session = await host.authentication.getSession("github", ["user:email"], interactive ? { createIfNone: true } : {});
+      assertCurrent();
       return disposed ? undefined : session?.accessToken;
     },
     async dispose() {
@@ -126,9 +139,9 @@ function platformPackages(): string[] {
 
 type RuntimeLocation = { sdkDir: string; cliPath: string };
 
-function* runtimeCandidates(appRoot: string | undefined, executablePath: string): Generator<{ location: RuntimeLocation; required: string[] }> {
+function* runtimeCandidates(appRoot: string | undefined, executablePath: string, strict = false): Generator<{ location: RuntimeLocation; required: string[] }> {
   // Remote hosts may expose the client's appRoot; their Node executable lives in the server installation.
-  const roots = [...new Set([appRoot, path.dirname(executablePath)].filter((root): root is string => !!root))];
+  const roots = [...new Set((strict ? [appRoot] : [appRoot, path.dirname(executablePath)]).filter((root): root is string => !!root))];
   for (const root of roots) {
     const sdkModules = ["node_modules", "node_modules.asar", "node_modules.asar.unpacked"].map(name => path.join(root, name));
     const runtimeModules = ["node_modules", "node_modules.asar.unpacked"].map(name => path.join(root, name));
@@ -158,14 +171,14 @@ export function locateCopilotSdkRuntime(appRoot: string | undefined, executableP
   return undefined;
 }
 
-async function locateCopilotSdkRuntimeAsync(appRoot: string | undefined): Promise<RuntimeLocation | undefined> {
+async function locateCopilotSdkRuntimeAsync(appRoot: string | undefined, strict = false): Promise<RuntimeLocation | undefined> {
   const checks = new Map<string, Promise<boolean>>();
   const exists = (file: string) => {
     let check = checks.get(file);
     if (!check) { check = fs.promises.access(file).then(() => true, () => false); checks.set(file, check); }
     return check;
   };
-  for (const { location, required } of runtimeCandidates(appRoot, process.execPath)) {
+  for (const { location, required } of runtimeCandidates(appRoot, process.execPath, strict)) {
     if ((await Promise.all(required.map(exists))).every(Boolean)) return location;
   }
   return undefined;
@@ -185,12 +198,12 @@ export async function disposeCopilotSdk(): Promise<void> {
   if (current?.stop) await current.stop().catch(() => undefined);
 }
 
-function defaultDeps(host: typeof vscode): CopilotSdkDeps {
+function defaultDeps(host: CopilotSdkNativeHost): CopilotSdkDeps {
   return {
     client: () => {
       if (shared) return shared.client;
       const entry: SharedRuntime = { client: Promise.resolve().then(async () => {
-        const runtime = await locateCopilotSdkRuntimeAsync(host.env?.appRoot);
+        const runtime = await locateCopilotSdkRuntimeAsync(host.sdkRuntime?.appRoot || host.env?.appRoot, !!host.sdkRuntime);
         if (!runtime) throw new CopilotSdkChatError("The Copilot SDK runtime is not available in this VS Code installation.");
         const baseDirectory = path.join(storageRoot || path.join(os.homedir(), ".pkm"), "copilot-sdk");
         await fs.promises.mkdir(baseDirectory, { recursive: true, mode: 0o700 });
@@ -253,20 +266,21 @@ export function isCopilotSdkModel(model: unknown): model is CopilotSdkModel {
 }
 
 /** Passive discovery never prompts; choosing SDK in the model picker enables interactive account access. */
-export async function discoverCopilotSdkModels(host: typeof vscode = vscode, signal?: AbortSignal, deps: CopilotSdkDeps = defaultDeps(host),
-  interactive = false, cache = true): Promise<CopilotSdkModel[]> {
+export async function discoverCopilotSdkModels(host: CopilotSdkNativeHost = requireNativeChatHost(), signal?: AbortSignal, deps: CopilotSdkDeps = defaultDeps(host),
+  interactive = false, cache = true, custody?: { signal: AbortSignal }): Promise<CopilotSdkModel[]> {
   if (signal?.aborted) throw new CopilotSdkChatError("Request cancelled.");
   if (cache && !interactive && modelCache && Date.now() - modelCache.at < modelCacheMs) return modelCache.models;
   try {
-    const tokenRequest = deps.token(interactive);
-    const token = signal ? await abortable(tokenRequest, signal) : await tokenRequest;
+    const tokenRequest = custody ? modelOperation(custody, () => deps.token(interactive)) : deps.token(interactive);
+    const token = signal && !custody ? await abortable(tokenRequest, signal) : await tokenRequest;
     if (signal?.aborted) throw new CopilotSdkChatError("Request cancelled.");
     if (!token) throw new CopilotSdkChatError("Copilot SDK needs GitHub account access. Choose SDK in the model picker to sign in and grant access.");
-    const pending = deps.client().then(({ client }) => {
+    const pending = (custody ? modelOperation(custody, () => deps.client()) : deps.client()).then(({ client }) => {
       if (signal?.aborted) throw new CopilotSdkChatError("Request cancelled.");
-      return client.rpc.models.list({ gitHubToken: token });
+      return custody ? modelOperation(custody, () => client.rpc.models.list({ gitHubToken: token }))
+        : client.rpc.models.list({ gitHubToken: token });
     });
-    const { models } = signal ? await abortable(pending, signal) : await pending;
+    const { models } = signal && !custody ? await abortable(pending, signal) : await pending;
     if (signal?.aborted) throw new CopilotSdkChatError("Request cancelled.");
     const result = copilotSdkModels(models);
     if (!result.length) throw new CopilotSdkChatError("The Copilot SDK returned no usable models for this account.");
@@ -343,12 +357,19 @@ function usageFromEvent(data: Record<string, unknown>): ChatTokenUsage | undefin
 }
 
 export async function streamCopilotSdkChat(model: CopilotSdkModel, request: CopilotSdkChatRequest, onText: (text: string) => void,
-  host: typeof vscode = vscode, deps: CopilotSdkDeps = defaultDeps(host)): Promise<void> {
+  host: CopilotSdkNativeHost = requireNativeChatHost(), deps: CopilotSdkDeps = defaultDeps(host)): Promise<void> {
   return streamCopilotSdkSession(model, request, onText, host, deps, false);
 }
 
 async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotSdkChatRequest, onText: (text: string) => void,
-  host: typeof vscode, deps: CopilotSdkDeps, summaryOnly: boolean): Promise<void> {
+  host: CopilotSdkNativeHost, deps: CopilotSdkDeps, summaryOnly: boolean): Promise<void> {
+  if ("nativeContinuation" in request && request.nativeContinuation !== undefined
+    || "onNativeContinuationBoundary" in request && request.onNativeContinuationBoundary !== undefined
+    || "nativeCompletionScope" in request && request.nativeCompletionScope !== undefined)
+    throw new Error("Native continuation cannot restore an SDK-managed session; no model was invoked.");
+  if ("httpContinuation" in request && request.httpContinuation !== undefined
+    || "onContinuationBoundary" in request && request.onContinuationBoundary !== undefined)
+    throw new Error("HTTP continuation is not supported by the SDK adapter; no model was invoked.");
   const { signal } = request;
   const loop = createChatToolLoop(request);
   const clock = new ChatInferenceClock("vscode", request.onInferenceTiming);
@@ -358,9 +379,14 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
   let timedOut = false;
   let failure: Error | undefined;
   let stopped = false;
+  let acceptingEvents = true;
+  let unsubscribe: (() => void) | undefined;
+  let eventQueue = Promise.resolve();
   let settle: (() => void) | undefined;
   const finish = (error?: Error) => { if (error && !failure && !stopped) failure = error; settle?.(); };
-  const stopSession = () => { void session?.abort().catch(() => undefined); };
+  const stopSession = () => {
+    if (session) void modelOperation(request, () => session!.abort(), signal, true).catch(() => undefined);
+  };
   const cancel = () => { stopSession(); finish(new CopilotSdkChatError("Request cancelled.")); };
   const activity = () => {
     if (signal.aborted) return;
@@ -431,10 +457,10 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     request.onOutputBudgetWarning?.("Copilot SDK models do not expose output token counting. The per-inference token limit is checked from provider usage; the separate 100,000-byte inference output limit remains active. Bytes are not tokens.");
     request.onStage?.("connecting");
     request.onModelActivity?.({ operation: "model-access", label: "Starting Copilot SDK session", status: "running" });
-    const token = await abortable(deps.token(true), signal);
+    const token = await modelOperation(request, () => deps.token(true));
     if (!token) throw new CopilotSdkChatError("GitHub sign-in is required for Copilot SDK models. Sign in from the Accounts menu and allow PKM to use your GitHub account.");
     const clientAcquisitionStartedAt = Date.now();
-    const runtime = await abortable(deps.client(), signal);
+    const runtime = await modelOperation(request, () => deps.client());
     const clientAcquisitionFinishedAt = Date.now();
     client = runtime.client;
 
@@ -457,7 +483,6 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     const declaredToolCallIds: string[] = [];
     const successfulToolEvents = new Map<string, ApiChatToolEvent>();
     const toolQueue = new ChatToolScheduler();
-    let eventQueue = Promise.resolve();
     const names = new Set(tools.map(tool => tool.name));
     const stopForHardLimit = async () => {
       stopped = true;
@@ -467,7 +492,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       signal.addEventListener("abort", cancelStop, { once:true });
       if (signal.aborted) cancelStop();
       const stopTimer = setTimeout(cancelStop, Math.min(request.timeoutMs ?? 5000, 5000));
-      try { await abortable(session!.abort(), stopping.signal); }
+      try { await modelOperation(request, () => session!.abort(), stopping.signal, true); }
       catch (error) {
         stopped = false;
         if (signal.aborted) throw error;
@@ -476,7 +501,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       settle?.();
     };
     const runTool = async (name: string, args: unknown, callId: string, turn: number, queuedMs: number): Promise<string> => {
-      if (failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
+      if (!acceptingEvents || failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
       const tool = tools.find(item => item.name === name);
       const arguments_ = JSON.stringify(args ?? {});
       const event: ApiChatToolEvent = { id: callId, name: tool?.label || name, arguments: arguments_, status: "running", round: turn, queuedMs };
@@ -486,9 +511,9 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
         return JSON.stringify({ error: "Not executed." });
       }
       await loop.beforeRound(request.hardToolRoundLimit === undefined ? turn + 1 : turn, signal);
-      if (failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
+      if (!acceptingEvents || failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
       await request.beforeWork?.();
-      if (failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
+      if (!acceptingEvents || failure || stopped || signal.aborted) return JSON.stringify({ error: "Not executed: the request has stopped." });
       let result: string, succeeded = false;
       let terminalEvent: ApiChatToolEvent | undefined;
       let reused: ReturnType<typeof loop.reuse>;
@@ -497,7 +522,8 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
         request.onTool?.({ ...event, status: "failed", result });
         if (summaryTurn === undefined) {
           summaryTurn = turn;
-          void session?.send({ prompt: toolBudgetSummary, mode: "immediate", source: "system" }).catch(error => finish(error instanceof Error ? error : new Error(String(error))));
+          void modelOperation(request, () => session!.send({ prompt: toolBudgetSummary, mode: "immediate", source: "system" }))
+            .catch(error => finish(error instanceof Error ? error : new Error(String(error))));
         }
       } else {
         request.onTool?.(event);
@@ -507,7 +533,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
           if (!args || typeof args !== "object" || Array.isArray(args) || arguments_.length > 32_000) throw new Error("Invalid tool arguments.");
           version = await abortable(Promise.resolve().then(() => tool.readVersion?.(args as Record<string, unknown>, signal)), signal);
           if (signal.aborted) throw new CopilotSdkChatError("Request cancelled.");
-          if (failure || stopped) throw new CopilotSdkChatError("Not executed: the request has stopped.");
+          if (!acceptingEvents || failure || stopped) throw new CopilotSdkChatError("Not executed: the request has stopped.");
           reused = loop.reuse(name, arguments_, messages, version);
           if (reused) result = reused.result;
           else {
@@ -553,7 +579,9 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     const sdkTools = tools.map(tool => runtime.sdk.defineTool(tool.name, {
       description: tool.description, parameters: tool.parameters, skipPermission: true, defer: "never", overridesBuiltInTool: true,
       handler: async (args: unknown, invocation: { toolCallId: string }) => {
+        if (!acceptingEvents) return JSON.stringify({ error: "Not executed: the request has stopped." });
         await eventQueue;
+        if (!acceptingEvents) return JSON.stringify({ error: "Not executed: the request has stopped." });
         const turn = round;
         const queuedAt = Date.now();
         const next = toolQueue.schedule(tool, signal, () => runTool(tool.name, args, invocation.toolCallId, turn, Math.max(0, Date.now() - queuedAt)));
@@ -565,7 +593,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     let contextStop: Promise<void> | undefined;
     const onPostToolUse = async (input: { toolName: string }, invocation: { sessionId: string }): Promise<{ additionalContext: string } | undefined> => {
       await eventQueue;
-      if (failure || stopped || signal.aborted || loop.summarizing || summaryTurn !== undefined || pendingCalls !== 0 || !session
+      if (!acceptingEvents || failure || stopped || signal.aborted || loop.summarizing || summaryTurn !== undefined || pendingCalls !== 0 || !session
         || invocation.sessionId !== session.sessionId || !names.has(input.toolName) || round < 0) return undefined;
       const nextRound = round + 1;
       const remainingRounds = hardLimit === undefined ? undefined : hardLimit - nextRound;
@@ -608,7 +636,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       }
     };
     const sessionCreationStartedAt = Date.now();
-    session = await abortable(client.createSession({
+    session = await modelOperation(request, () => client!.createSession({
       model: model.id, gitHubToken: token, streaming: true,
       ...(hardLimit === undefined && !request.onToolResultContext && request.onToolResultsContext === undefined ? {} : { hooks: { onPostToolUse } }),
       reasoningSummary: "concise",
@@ -618,7 +646,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       enableSessionStore: false, enableFileChangeTracking: false, enableHostGitOperations: false,
       onPermissionRequest: (permission: { kind?: string; toolName?: string }) => permission.kind === "custom-tool" && names.has(permission.toolName || "")
         ? { kind: "approve-once" } : { kind: "reject", feedback: "PKM exposes only its own tools." },
-    }), signal);
+    }));
     const sessionCreationFinishedAt = Date.now();
     transport.sdkSetupTiming = { schema:"pkm.chat.sdk-setup-timing/v1", observation:"extension-host-clock",
       clientAcquisition:{ startedAt:clientAcquisitionStartedAt, finishedAt:clientAcquisitionFinishedAt },
@@ -628,8 +656,10 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
 
     const settled = () => new Promise<void>(resolve => { settle = resolve; if (failure || stopped) resolve(); });
     let idle = settled();
-    session.on(event => {
+    unsubscribe = session.on(event => {
+      if (!acceptingEvents) return;
       eventQueue = eventQueue.then(async () => {
+      if (!acceptingEvents) return;
       if (failure) return;
       if (stopped && event.type !== "assistant.usage") return;
       const data = event.data || {};
@@ -819,7 +849,9 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     if (signal.aborted || failure || stopped) throw new CopilotSdkChatError("Request cancelled before SDK inference.");
     request.onTransportSent?.(transport);
     activity();
-    await session.send({ prompt, ...(images.length ? { attachments: images.map(image => ({ type: "blob", data: image.dataBase64, mimeType: image.mimeType, displayName: image.label })) } : {}) });
+    await modelOperation(request, () => session!.send({ prompt, ...(images.length ? { attachments: images.map(image => ({
+      type: "blob", data: image.dataBase64, mimeType: image.mimeType, displayName: image.label,
+    })) } : {}) }));
     await eventQueue;
     const summarizeHardLimit = async () => {
       clearTimeout(timer);
@@ -846,11 +878,13 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       // Reserve transcript framing as well as long historical call/image labels.
       const inputOverhead = 256 + summaryMessages.reduce((sum, message) => sum + Buffer.byteLength(message.tool_call_id || "", "utf8")
         + (message.images || []).reduce((bytes, image) => bytes + Buffer.byteLength(image.label, "utf8") + 32, 0), 0);
-      await streamCopilotSdkSession(model, { ...request, messages: summaryMessages,
+      const summaryRequest: CopilotSdkChatRequest = { ...request, messages: summaryMessages,
         tools: [], hardToolRoundLimit: undefined, onHardToolRoundLimit: undefined, beforeFinish: undefined, afterTools: undefined,
         beforeRound: (planned, outputTokens) => request.beforeRound?.(planned, outputTokens, undefined, { kind:"final-summary", inputOverhead }),
         onUsage: (usage, summaryRound) => request.onUsage?.(usage, round + 1 + (summaryRound || 0)),
-      }, onText, host, deps, true);
+      };
+      inheritModelCustody(request, summaryRequest);
+      await streamCopilotSdkSession(model, summaryRequest, onText, host, deps, true);
     };
     while (true) {
       await idle;
@@ -884,7 +918,7 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
       if (signal.aborted || failure || stopped) throw new CopilotSdkChatError("Request cancelled before SDK continuation.");
       lastAssistant = undefined;
       idle = settled();
-      await session.send({ prompt: continuation, source: "system" });
+      await modelOperation(request, () => session!.send({ prompt: continuation, source: "system" }));
     }
   } catch (error) {
     if (timedOut) throw new CopilotSdkChatError("The Copilot SDK model call timed out due to inactivity. Partial output was preserved; no automatic retry was performed.");
@@ -898,12 +932,25 @@ async function streamCopilotSdkSession(model: CopilotSdkModel, request: CopilotS
     for (const [, label] of openRouting) request.onModelActivity?.({ operation: "model-access", label, status: "failed" });
     // Session files contain the conversation, so they are removed as soon as the request ends.
     const ended = session;
+    let cleanupFailure: unknown;
+    acceptingEvents = false;
+    try { unsubscribe?.(); } catch (error) { cleanupFailure = error; }
+    try { await eventQueue; } catch (error) { cleanupFailure ??= error; }
     if (ended) {
-      const cleanup = ended.disconnect().catch(() => undefined).then(() => client?.deleteSession?.(ended.sessionId)).catch(() => undefined);
-      let cleanupTimer: NodeJS.Timeout | undefined;
-      await Promise.race([cleanup, new Promise<void>(resolve => { cleanupTimer = setTimeout(resolve, 5000); })]);
-      clearTimeout(cleanupTimer);
+      if (hasModelCustody(request)) {
+        try { await modelOperation(request, () => ended.disconnect(), signal, true); }
+        catch (error) { cleanupFailure = error; }
+        try {
+          if (client?.deleteSession) await modelOperation(request, () => client!.deleteSession!(ended.sessionId), signal, true);
+        } catch (error) { cleanupFailure ??= error; }
+      } else {
+        const cleanup = ended.disconnect().catch(() => undefined).then(() => client?.deleteSession?.(ended.sessionId)).catch(() => undefined);
+        let cleanupTimer: NodeJS.Timeout | undefined;
+        await Promise.race([cleanup, new Promise<void>(resolve => { cleanupTimer = setTimeout(resolve, 5000); })]);
+        clearTimeout(cleanupTimer);
+      }
     }
-    await loop.close?.();
+    try { await loop.close?.(); } catch (error) { cleanupFailure ??= error; }
+    if (cleanupFailure !== undefined) throw cleanupFailure;
   }
 }

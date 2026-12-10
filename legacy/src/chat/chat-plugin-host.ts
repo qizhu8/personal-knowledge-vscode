@@ -5,12 +5,13 @@ import { fork, type ChildProcess } from "node:child_process";
 import { Script } from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
-import { ChatPluginExecutionError, ChatToolLoopGuard, chatToolRoundLimit, type ChatLoopRequest, type ChatToolLoop, type ChatToolLoopNotice } from "./api-chat-client";
+import { ChatPluginExecutionError, ChatToolLoopGuard, chatToolRoundLimit, parseChatToolLoopCheckpoint, type ChatLoopRequest, type ChatToolLoop, type ChatToolLoopNotice } from "./api-chat-client";
 import { chatPluginUiFiles } from "./chat-plugin-ui";
 import { withCrossProcessLockRejectAbandoned } from "../runtime/cross-process-lock";
 import { ContextCandidateLimitError } from "./chat-context";
 import type { ApiChatMessage } from "./api-chat-client";
 import { summaryDescriptors, type SummaryArchive, type SummaryEvidenceOwner, type ChatConvergenceService } from "./chat-engine-projection";
+import { PluginLifecycleGate, PluginLifecycleBlockedError, PluginLifecycleJournal } from "../runtime/plugin-lifecycle";
 
 interface Manifest {
   schema: "pkm.chat.plugin/v1"; abi: "pkm.chat.engine/v2"; version: string;
@@ -20,8 +21,18 @@ interface Manifest {
 export interface ChatPluginSelection {
   root: string; digest: string; version: string; files: Readonly<Record<string, string>>;
 }
+export type ChatPluginActivationPolicy = "pinned-attempts" | "drained";
+export class ChatPluginActivationBlockedError extends Error {
+  constructor(readonly activeAttempts: number, readonly activeRequests: number, readonly engineResources: number, readonly detail?: string) {
+    super(`Chat plugin activation is blocked by ${activeAttempts} active attempt(s), ${activeRequests} inference request(s) and ` +
+      `${engineResources} engine resource(s). Running-task migration is not implemented. Wait for drain; nothing was cancelled, replayed or switched.` +
+      (detail ? ` ${detail}` : ""));
+    this.name = "ChatPluginActivationBlockedError";
+  }
+}
 interface Options {
   bundledRoot: string; storage: string; worker: string; isTrusted(): boolean;
+  bundledFiles?: Readonly<Record<string, string>>;
   trace(event: string, facts: Record<string, unknown>): void;
 }
 type Response = { summarizing: boolean; value?: unknown };
@@ -31,6 +42,38 @@ export interface ChatPluginResource {
 }
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+function privateBundledSelection(options: Options): ChatPluginSelection {
+  if (!options.bundledFiles) return readSelection(options.bundledRoot);
+  const names = ["manifest.json", "engine.cjs", ...chatPluginUiFiles.map(name => `ui/${name}`)];
+  const bytes = new Map<string, Buffer>();
+  for (const name of names) {
+    const expected = options.bundledFiles[`dist/chat-plugin/${name}`];
+    if (!expected || !/^[a-f0-9]{64}$/.test(expected)) throw new Error(`Missing bundled Chat artifact pin: ${name}`);
+    const filename = path.join(options.bundledRoot, name);
+    const stat = fs.lstatSync(filename);
+    if (fs.realpathSync(filename) !== filename || !stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024
+      || process.getuid && stat.uid !== process.getuid() || process.platform !== "win32" && (stat.mode & 0o022))
+      throw new Error(`Unsafe bundled Chat artifact: ${name}`);
+    const value = fs.readFileSync(filename);
+    if (hash(value) !== expected) throw new Error(`Bundled Chat artifact pin mismatch: ${name}`);
+    bytes.set(name, value);
+  }
+  const directory = fs.mkdtempSync(path.join(options.storage, "bundled-"));
+  fs.chmodSync(directory, 0o700);
+  try {
+    fs.mkdirSync(path.join(directory, "ui"), { mode: 0o700 });
+    for (const [name, value] of bytes) fs.writeFileSync(path.join(directory, name), value, { flag: "wx", mode: 0o600 });
+    const candidate = readSelection(directory);
+    const target = path.join(options.storage, `bundled-${candidate.digest}`);
+    if (fs.existsSync(target)) {
+      const current = readSelection(target);
+      if (current.digest !== candidate.digest) throw new Error("Private bundled Chat generation changed.");
+      return current;
+    }
+    fs.renameSync(directory, target);
+    return readSelection(target);
+  } finally { if (fs.existsSync(directory)) fs.rmSync(directory, { recursive: true }); }
+}
 function readSelection(root: string): ChatPluginSelection {
   if (!path.isAbsolute(root) || fs.realpathSync(root) !== root) throw new Error("Chat plugin requires a canonical absolute directory.");
   const stat = fs.lstatSync(root);
@@ -83,6 +126,8 @@ class PluginProcess {
   private readonly reviewControllers = new Map<string, Set<AbortController>>();
   private readonly pending = new Map<string, { resolve(value: Response): void; reject(error: Error): void;
     timer: NodeJS.Timeout; operation: string; loopId: string }>();
+  get unavailable(): boolean { return !!this.failed || !this.child.connected; }
+  get retired(): boolean { return !!this.closing && !this.failed; }
   constructor(readonly selection: ChatPluginSelection, private readonly options: Options) {
     const diagnostics = path.join(options.storage, "diagnostics");
     fs.mkdirSync(diagnostics, { recursive: true, mode: 0o700 });
@@ -196,8 +241,12 @@ class PluginProcess {
         if (pending) { clearTimeout(pending.timer); pending.reject(new ChatPluginExecutionError("Request cancelled.")); }
       };
       const timer = setTimeout(() => {
-        this.fail(new Error(`Chat plugin ${operation} timed out; no replay.`));
-        this.child.kill("SIGTERM");
+        // A busy owning host may have replies waiting in its IPC poll queue.
+        setImmediate(() => {
+          if (!this.pending.has(value.id)) return;
+          this.fail(new Error(`Chat plugin ${operation} timed out; no replay.`));
+          this.child.kill("SIGTERM");
+        });
       }, operation === "close" || operation.endsWith("-close") ? 2000 : 180_000);
       this.pending.set(value.id, {
         resolve: result => { signal?.removeEventListener("abort", cancel); resolve(result); },
@@ -234,20 +283,33 @@ class PluginProcess {
   }
 }
 
+interface PluginAttempt {
+  id: string;
+  owner?: string;
+  selection: ChatPluginSelection;
+  cleanup: Set<() => Promise<void>>;
+  closed: boolean;
+  engine?: PluginProcess;
+}
+
 export class ChatPluginHost {
+  private readonly bundled: ChatPluginSelection;
   private active: ChatPluginSelection;
   private previous?: ChatPluginSelection;
   private staged?: ChatPluginSelection;
   private readonly processes = new Map<string, PluginProcess>();
-  private readonly attempts = new AsyncLocalStorage<{ id: string; selection: ChatPluginSelection; cleanup: Set<() => Promise<void>> }>();
+  private readonly attempts = new AsyncLocalStorage<PluginAttempt>();
   private readonly activeAttempts = new Set<string>();
+  private readonly lifecycle: PluginLifecycleGate;
   private revision = randomUUID();
   private closed = false;
   private readonly options: Options;
   constructor(options: Options) {
     fs.mkdirSync(options.storage, { recursive: true, mode: 0o700 });
     this.options = { ...options, storage: fs.realpathSync(options.storage) };
-    this.active = readSelection(options.bundledRoot);
+    this.lifecycle = new PluginLifecycleGate(() => !this.closed && this.options.isTrusted(), new PluginLifecycleJournal(this.options.storage));
+    this.bundled = privateBundledSelection(this.options);
+    this.active = this.bundled;
     const stateFile = path.join(this.options.storage, "selection.json");
     if (fs.existsSync(stateFile)) {
       const saved: unknown = JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -265,12 +327,34 @@ export class ChatPluginHost {
   private assertAvailable(): void {
     if (this.closed || !this.options.isTrusted()) throw new Error("Chat plugin host is closed or workspace trust is unavailable.");
   }
+  private currentAttempt(): PluginAttempt | undefined {
+    const attempt = this.attempts.getStore();
+    if (attempt?.closed) throw new Error("Chat plugin attempt is closed; start a new attempt.");
+    return attempt;
+  }
+  private engineFor(selection: ChatPluginSelection, attempt?: PluginAttempt): PluginProcess {
+    if (attempt?.engine && !attempt.engine.retired) return attempt.engine;
+    let engine = this.processes.get(selection.digest);
+    if (!engine || engine.unavailable) {
+      engine = new PluginProcess(selection, this.options);
+      this.processes.set(selection.digest, engine);
+    }
+    if (attempt) attempt.engine = engine;
+    return engine;
+  }
+  private async releaseEngine(engine: PluginProcess): Promise<void> {
+    if (engine.loops.size || engine.resources.size) return;
+    if (this.processes.get(engine.selection.digest) === engine) this.processes.delete(engine.selection.digest);
+    await engine.close();
+  }
   snapshot() {
     return { schema: "pkm.chat.plugin-status/v1", revision: this.revision,
+      coverage: "engine-context-summary-convergence-ui", runningTaskMigration: "unsupported",
       active: { digest: this.active.digest, version: this.active.version },
       staged: this.staged && { digest: this.staged.digest, version: this.staged.version },
       previous: this.previous && { digest: this.previous.digest, version: this.previous.version },
       activeAttempts: this.activeAttempts.size,
+      lifecycle: this.lifecycle.snapshot(),
       processes: [...this.processes.values()].map(item => ({ digest: item.selection.digest, pid: item.child.pid, activeRequests: item.loops.size, engineResources: item.resources.size })),
       isolation: "separate-process-not-os-sandbox", automaticReplay: false };
   }
@@ -320,13 +404,33 @@ export class ChatPluginHost {
     this.options.trace("staged", { digest: pinned.digest, version: pinned.version });
     return this.snapshot();
   }
-  async activate(expectedRevision: string, digest: string): Promise<ReturnType<ChatPluginHost["snapshot"]>> {
+  async activate(expectedRevision: string, digest: string, policy: ChatPluginActivationPolicy = "pinned-attempts"): Promise<ReturnType<ChatPluginHost["snapshot"]>> {
     this.assertAvailable();
+    if (policy !== "pinned-attempts" && policy !== "drained") throw new Error("Unsupported Chat plugin activation policy.");
     fs.mkdirSync(this.options.storage, { recursive: true, mode: 0o700 });
     return withCrossProcessLockRejectAbandoned(path.join(this.options.storage, "selection.lock"),
-      "PKM Chat plugin selection", 2000, async () => this.commitSelection(expectedRevision, digest));
+      "PKM Chat plugin selection", 2000, async () => {
+        if (policy === "pinned-attempts") return this.commitSelection(expectedRevision, digest, policy);
+        // Reserve only after the cross-process lock wait: admissions during that wait must count.
+        let permit;
+        try { permit = this.lifecycle.beginActivation(); }
+        catch (error) {
+          if (!(error instanceof PluginLifecycleBlockedError)) throw error;
+          const counts = error.snapshot.counts;
+          const blocked = new ChatPluginActivationBlockedError(counts.work, counts.request, counts.resource + counts.effect,
+            error.snapshot.unknownEffects || (error.reason === "busy" ? undefined : error.message));
+          this.options.trace("activation.blocked", { digest, policy, activeAttempts: blocked.activeAttempts,
+            activeRequests: blocked.activeRequests, engineResources: blocked.engineResources, reason: error.reason });
+          throw blocked;
+        }
+        try {
+          let result!: ReturnType<ChatPluginHost["snapshot"]>;
+          permit.commit(() => { result = this.commitSelection(expectedRevision, digest, policy); });
+          return result;
+        } finally { permit.release(); }
+      });
   }
-  private commitSelection(expectedRevision: string, digest: string): ReturnType<ChatPluginHost["snapshot"]> {
+  private commitSelection(expectedRevision: string, digest: string, policy: ChatPluginActivationPolicy): ReturnType<ChatPluginHost["snapshot"]> {
     this.assertAvailable();
     const next = this.staged?.digest === digest ? this.staged : this.previous?.digest === digest ? this.previous : undefined;
     if (expectedRevision !== this.revision || !next || readSelection(next.root).digest !== digest) throw new Error("Chat plugin selection changed or candidate was not staged.");
@@ -335,10 +439,10 @@ export class ChatPluginHost {
       const saved: unknown = JSON.parse(fs.readFileSync(stateFile, "utf8"));
       if (!object(saved) || saved.digest !== this.active.digest)
         throw new Error("Another window changed the Chat plugin selection. Reopen this host before switching.");
-    } else if (this.active.root !== this.options.bundledRoot)
+    } else if (this.active.root !== this.bundled.root)
       throw new Error("Saved Chat plugin selection disappeared; explicit inspection required.");
     // A bundled baseline can also be selected durably during rollback.
-    for (const bundled of [next, this.active].filter(item => item.root === this.options.bundledRoot)) {
+    for (const bundled of [next, this.active].filter(item => item.root === this.bundled.root)) {
       const generations = path.join(this.options.storage, "generations");
       fs.mkdirSync(generations, { recursive: true, mode: 0o700 });
       const target = path.join(generations, bundled.digest);
@@ -354,44 +458,50 @@ export class ChatPluginHost {
     const temporary = path.join(this.options.storage, `selection-${randomUUID()}.tmp`);
     try {
       fs.writeFileSync(temporary, JSON.stringify({ digest, previousDigest: this.active.digest }), { mode: 0o600, flag: "wx" });
+      this.assertAvailable();
       fs.renameSync(temporary, path.join(this.options.storage, "selection.json"));
     } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
     this.previous = this.active; this.active = next; this.staged = undefined; this.revision = randomUUID();
-    this.options.trace("activated", { digest, previous: this.previous.digest, revision: this.revision });
+    this.options.trace("activated", { digest, previous: this.previous.digest, revision: this.revision, policy });
     return this.snapshot();
   }
   createLoop(request: ChatLoopRequest): ChatToolLoop {
     this.assertAvailable();
     const local = new ChatToolLoopGuard(request);
-    const attempt = this.attempts.getStore(), pinned = attempt?.selection || this.active;
+    if (request.continuation) local.restoreCheckpoint(request.continuation);
+    const attempt = this.currentAttempt(), pinned = attempt?.selection || this.active;
     const selection = readSelection(pinned.root);
     if (selection.digest !== pinned.digest) throw new Error("Chat plugin bytes changed before request admission.");
-    let process = this.processes.get(selection.digest);
-    if (!process) { process = new PluginProcess(selection, this.options); this.processes.set(selection.digest, process); }
-    const engine = process, id = randomUUID();
+    const lease = this.lifecycle.admit("request");
+    let engine: PluginProcess;
+    try { engine = this.engineFor(selection, attempt); }
+    catch (error) { lease.settle("unknown"); throw error; }
+    const id = randomUUID();
     engine.loops.set(id, request);
     const started = engine.call("start", id, { maxToolRounds: local.limit, hardToolRoundLimit: request.hardToolRoundLimit,
-      loopExemptTools: request.loopExemptTools, loopReviewAfterMs: request.loopReviewAfterMs });
+      loopExemptTools: request.loopExemptTools, loopReviewAfterMs: request.loopReviewAfterMs, continuation: request.continuation });
     let queue: Promise<unknown> = started;
-    let summarizing = false, disposed = false, terminalError: unknown, hardReported = false;
+    let summarizing = local.summarizing, disposed = false, terminalError: unknown, hardReported = false;
     const observeFailure = (error: unknown) => { terminalError = error; };
     started.catch(observeFailure);
     this.options.trace("request.admitted", { requestId: id, attemptId: attempt?.id, digest: selection.digest, version: selection.version });
     const close = async () => {
       if (disposed) return;
       disposed = true;
+      let outcome: "known" | "unknown" = "unknown";
       try {
         await queue;
         await engine.call("close", id, null);
+        outcome = "known";
       } finally {
-        engine.loops.delete(id);
+        engine.loops.delete(id); attempt?.cleanup.delete(close);
         this.options.trace("request.closed", { requestId: id, digest: selection.digest, failed: terminalError !== undefined });
-        if (!engine.loops.size && !engine.resources.size) {
-          this.processes.delete(selection.digest);
-          await engine.close();
-        }
+        try { await this.releaseEngine(engine); }
+        catch (error) { outcome = "unknown"; throw error; }
+        finally { lease.settle(outcome); }
       }
     };
+    attempt?.cleanup.add(close);
     return {
       limit: local.limit, get summarizing() { return summarizing; },
       reuse: (...args) => local.reuse(...args), remember: (...args) => local.remember(...args),
@@ -421,10 +531,22 @@ export class ChatPluginHost {
           }
         } finally { signal.removeEventListener("abort", cancel); }
       },
+      checkpoint() {
+        if (disposed) return Promise.reject(new Error("Chat plugin request is closed."));
+        const captured = queue.then(async () => {
+          if (disposed) throw new Error("Chat plugin request is closed.");
+          if (terminalError) throw terminalError;
+          const remote = parseChatToolLoopCheckpoint((await engine.call("checkpoint", id, null)).value, request);
+          return parseChatToolLoopCheckpoint({ ...remote, reads: local.checkpoint().reads }, request);
+        });
+        queue = captured;
+        captured.catch(observeFailure);
+        return captured;
+      },
       close,
     };
   }
-  hasCurrentAttempt(): boolean { return !!this.attempts.getStore(); }
+  hasCurrentAttempt(): boolean { const attempt = this.attempts.getStore(); return !!attempt && !attempt.closed; }
   async projectSummary(evidence: readonly ApiChatMessage[], maxBytes: number, signal?: AbortSignal, owner?: SummaryEvidenceOwner): Promise<string> {
     this.assertAvailable();
     if (owner && [owner.chatId, owner.responseId, owner.attemptId].filter(value => value !== undefined)
@@ -476,14 +598,18 @@ export class ChatPluginHost {
     callback: (operation: string, args: unknown) => Promise<unknown>, signal?: AbortSignal): ChatPluginResource {
     this.assertAvailable();
     if (signal?.aborted) throw new ChatPluginExecutionError("Request cancelled.");
-    const attempt = this.attempts.getStore(), selection = attempt?.selection || this.active, id = randomUUID();
+    const attempt = this.currentAttempt(), selection = attempt?.selection || this.active, id = randomUUID();
     if (readSelection(selection.root).digest !== selection.digest) throw new Error("Chat plugin resource generation changed.");
-    let engine = this.processes.get(selection.digest);
-    if (!engine) { engine = new PluginProcess(selection, this.options); this.processes.set(selection.digest, engine); }
-    const process = engine;
-    process.resources.set(id, (operation, args) => {
+    const lease = this.lifecycle.admit("resource");
+    let process: PluginProcess;
+    try { process = this.engineFor(selection, attempt); }
+    catch (error) { lease.settle("unknown"); throw error; }
+    process.resources.set(id, async (operation, args) => {
       if (signal?.aborted) throw new ChatPluginExecutionError("Request cancelled.");
-      return callback(operation, args);
+      const effect = this.lifecycle.admit("effect");
+      let outcome: "known" | "unknown" = "unknown";
+      try { const result = await callback(operation, args); outcome = "known"; return result; }
+      finally { effect.settle(outcome); }
     });
     const started = process.call(startOperation, id, args, signal);
     started.catch(error => this.options.trace("resource.failed", { resourceId: id, attemptId: attempt?.id,
@@ -492,12 +618,13 @@ export class ChatPluginHost {
     const close = async () => {
       if (closed) return;
       closed = true;
-      try { await started; await process.call(closeOperation, id, null); }
+      let outcome: "known" | "unknown" = "unknown";
+      try { await started; await process.call(closeOperation, id, null); outcome = "known"; }
       finally {
         process.resources.delete(id); attempt?.cleanup.delete(close);
-        if (!process.loops.size && !process.resources.size) {
-          this.processes.delete(selection.digest); await process.close();
-        }
+        try { await this.releaseEngine(process); }
+        catch (error) { outcome = "unknown"; throw error; }
+        finally { lease.settle(outcome); }
       }
     };
     attempt?.cleanup.add(close);
@@ -509,18 +636,30 @@ export class ChatPluginHost {
       }, close,
     };
   }
-  async runAttempt<T>(work: () => Promise<T>): Promise<T> {
+  async runAttempt<T>(work: () => Promise<T>, owner?: string): Promise<T> {
     this.assertAvailable();
-    if (this.attempts.getStore()) return work();
+    const parent = this.attempts.getStore();
+    if (parent && !parent.closed && (owner === undefined || parent.owner === owner)) return work();
     const selection = readSelection(this.active.root), id = randomUUID();
     if (selection.digest !== this.active.digest) throw new Error("Chat plugin bytes changed before attempt admission.");
+    const lease = this.lifecycle.admit("work");
     this.activeAttempts.add(id);
     this.options.trace("attempt.admitted", { attemptId: id, digest: selection.digest, version: selection.version });
-    const cleanup = new Set<() => Promise<void>>();
-    try { return await this.attempts.run({ id, selection, cleanup }, work); }
+    const attempt: PluginAttempt = { id, owner, selection, cleanup: new Set(), closed: false };
+    try { return await this.attempts.run(attempt, work); }
     finally {
-      try { await Promise.all([...cleanup].map(close => close())); }
-      finally { this.activeAttempts.delete(id); this.options.trace("attempt.closed", { attemptId: id, digest: selection.digest }); }
+      attempt.closed = true;
+      let outcome: "known" | "unknown" = "unknown";
+      try {
+        const results = await Promise.allSettled([...attempt.cleanup].map(close => close()));
+        const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+        if (failure) throw failure.reason;
+        outcome = "known";
+      }
+      finally {
+        try { lease.settle(outcome); }
+        finally { this.activeAttempts.delete(id); this.options.trace("attempt.closed", { attemptId: id, digest: selection.digest }); }
+      }
     }
   }
   async dispose(): Promise<void> {

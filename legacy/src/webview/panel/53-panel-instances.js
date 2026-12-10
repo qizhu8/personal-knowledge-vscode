@@ -134,6 +134,10 @@ window.addEventListener('message', event => {
     // An explicit Run/Action link replaces only this instance's renderer; ordinary view switching retains it.
     if (embeddedActionViews.actions.frame) embeddedActionViews.actions.frame.srcdoc = '';
     document.querySelector('.tab[data-tab="actions"]')?.click();
+  } else if (message.command === 'browserNavigate') {
+    const route = message.state;
+    if (route?.workspace) [...document.querySelectorAll('.workspace-button')].find(button => button.dataset.workspace === route.workspace)?.click();
+    if (route?.tab) [...document.querySelectorAll('.tab')].find(button => button.dataset.tab === route.tab)?.click();
   } else if (message.command === 'panelVisible') {
     // Keep the live DOM and drafts; fetch missed changes silently after the existing view is visible.
     if (cachedKnowledgeTabs.has(state.tab)) ask('list', { tab:state.tab, filter:state.filter, q:state.search }, null, true);

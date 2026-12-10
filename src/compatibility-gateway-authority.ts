@@ -3,11 +3,18 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { compatibilityMcpConfiguration, connectCompatibilityMcp } from "./compatibility-mcp.js";
 import { acquireCompatibilityGatewayCustody, type LegacySharedFence } from "./compatibility-gateway-custody.js";
 import { createNativePublicFacade } from "./native-public-mcp.js";
 import { directModuleTools } from "./native-public-mcp-module-tools.js";
 import { backendVersion } from "./public-identity.js";
+import { assertOriginalMcpBrokerDirectory } from "./original-mcp-relay.js";
+import { originalMcpPrivateBytes } from "./original-mcp-root-custody.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { assertCompatibilityRuntimePayload, assertCompatibilityRuntimePayloadHost,
+  type CompatibilityRuntimePayloadHost, type RuntimeGenerationIdentity } from "./compatibility-runtime-generations.js";
 
 type Json = Record<string, unknown>;
 type ToolResult = Awaited<ReturnType<ReturnType<typeof createNativePublicFacade>["invoke"]>>;
@@ -27,6 +34,8 @@ export interface VerifiedCompatibilityGateway {
   readonly runtimeBuild: string;
   readonly managedRoot: string;
   readonly createFacade: typeof createNativePublicFacade;
+  readonly runtimePayloadHost?: CompatibilityRuntimePayloadHost;
+  readonly initialPayload?: import("./compatibility-runtime-generations.js").RuntimePayloadDescriptor;
   assertVerified(): void;
 }
 
@@ -53,13 +62,18 @@ export interface CompatibilityGatewayHost {
   chatAttribution: Readonly<Json>;
   assertAllowed?(): void;
   hasActiveChatWork?(): boolean;
-  confirm(review: { from: CompatibilityDispatchMode; to: CompatibilityDispatchMode; runtimeBuild: string }): Promise<boolean>;
+  observeBusinessWork?<T>(work: () => Promise<T>): Promise<T>;
+  onBusinessUncertain?(reason: string): void;
+  onOwnerUncertain?(reason: string): void;
+  confirm(review: { from: RuntimeGenerationIdentity; to: RuntimeGenerationIdentity; runtimeBuild: string }): Promise<boolean>;
 }
 
+/** Historical API input only; active state and outputs always use exact runtime identities. */
 export type CompatibilityDispatchMode = "original" | "bundled-v5";
-export type CompatibilitySwitchExpectation = { mode: CompatibilityDispatchMode; selectionRevision: string };
+export type CompatibilityRuntimeTarget = RuntimeGenerationIdentity | CompatibilityDispatchMode;
+export type CompatibilitySwitchExpectation = ({ mode: CompatibilityDispatchMode } | RuntimeGenerationIdentity) & { selectionRevision: string };
 export interface CompatibilityGatewaySelection {
-  mode: CompatibilityDispatchMode;
+  active: RuntimeGenerationIdentity;
   selectionRevision: string;
   switching: boolean;
   failed: boolean;
@@ -67,14 +81,13 @@ export interface CompatibilityGatewaySelection {
 export type CompatibilityGatewayAuthority = Awaited<ReturnType<typeof startCompatibilityGatewayAuthority>>;
 
 export async function startCompatibilityGatewayAuthority(input: unknown, bundled: VerifiedCompatibilityGateway,
-  host: CompatibilityGatewayHost, initialMode: CompatibilityDispatchMode = "bundled-v5",
+  host: CompatibilityGatewayHost, initialTarget: CompatibilityRuntimeTarget = bundled,
   shared?: CompatibilityGatewaySelection) {
   const config = compatibilityMcpConfiguration.parse(input);
   if (config.legacy.compatibleUpdates || config.gateway.generation !== bundled.generation
     || config.gateway.runtimeBuild !== bundled.runtimeBuild || config.managedRoot !== bundled.managedRoot
-    || !uuid(bundled.generation) || !digest(bundled.runtimeBuild) || bundled.generation === config.legacy.generation
-    || initialMode !== "original" && initialMode !== "bundled-v5")
-    throw new Error("Exact Original and bundled v5 bindings are required.");
+    || !uuid(bundled.generation) || !digest(bundled.runtimeBuild) || bundled.generation === config.legacy.generation)
+    throw new Error("Exact canonical business backend and host runtime bindings are required.");
   bundled.assertVerified();
   type Role = "workbench" | "chat";
   const roles = host.relayRoles ?? ["workbench", "chat"] as const;
@@ -89,10 +102,25 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     || roles.includes("chat") && (attributions.chat.source !== "pkm-chat"
       || !["shared-host", "chat"].includes(String(attributions.chat.scope))))
     throw new Error("Distinct exact Original launch attribution is required.");
+  host.assertAllowed?.();
   const custody = await (host.acquireCustody?.(config.knowledgeRoot)
     ?? acquireCompatibilityGatewayCustody(config.knowledgeRoot, root => host.acquireLegacyFence(root)));
   const originals = new Map<Role, Awaited<ReturnType<typeof connectCompatibilityMcp>>>();
   const original = (role: Role) => originals.get(role)!;
+  type BusinessReceipt = { dispatched: boolean; uncertainReported: boolean };
+  const businessContext = new AsyncLocalStorage<BusinessReceipt>();
+  const invokeBackend = (role: Role): ReturnType<typeof original>["backend"]["invoke"] =>
+    ((...args: Parameters<ReturnType<typeof original>["backend"]["invoke"]>) => {
+      const receipt = businessContext.getStore();
+      if (receipt) receipt.dispatched = true;
+      return original(role).backend.invoke(...args);
+    });
+  function reportBusinessUncertain(receipt: BusinessReceipt, reason: string) {
+    if (!receipt.dispatched || receipt.uncertainReported) return;
+    receipt.uncertainReported = true;
+    try { host.onBusinessUncertain?.(reason); }
+    catch { uncertain = true; if (shared) shared.failed = true; }
+  }
   type Session = { id: string; role: Role; accepting: boolean; inFlight: number; acknowledgedRevision?: string };
   const sessions = new Map<string, Session>();
   type Facade = ReturnType<typeof createNativePublicFacade>;
@@ -100,17 +128,36 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
   const bundledVersions = new Map<Role, string>();
   const catalogHashes = new Map<Role, string>();
   const shortcuts = new Map<Role, ReturnType<typeof directModuleTools>>();
+  type Candidate = RuntimeGenerationIdentity & { version: string; storageVersion: "original/v1"; catalogVersion: 1;
+    facades?: Map<Role, Facade>; verify(): void };
+  const candidates = new Map<string, Candidate>();
+  const key = (identity: RuntimeGenerationIdentity) => `${identity.generation}:${identity.runtimeBuild}`;
+  const resolve = (target: CompatibilityRuntimeTarget): RuntimeGenerationIdentity =>
+    target === "original" ? config.legacy : target === "bundled-v5" ? bundled : target;
+  const initialIdentity = resolve(initialTarget);
+  if (!initialIdentity || !uuid(initialIdentity.generation) || !digest(initialIdentity.runtimeBuild))
+    throw new Error("Exact initial runtime generation and build required.");
+  const lookup = (target: CompatibilityRuntimeTarget) => {
+    const identity = resolve(target);
+    const candidate = candidates.get(key(identity));
+    if (!candidate) throw new Error("Runtime generation has not been prepared and verified.");
+    return candidate;
+  };
   const serviceId = randomUUID(), tokens = Object.fromEntries(roles
     .map(role => [role, randomBytes(32).toString("hex")])) as Record<Role, string>;
   const relayIdentity = Object.freeze({ generation: serviceId, runtimeBuild: createHash("sha256")
     .update(JSON.stringify(["pkm.compatibility-relay/v1", bundled.runtimeBuild, config.legacy.runtimeBuild])).digest("hex") });
   let accepting = true, switching = false, inFlight = 0, stopping = false, closed = false, uncertain = false;
-  const selection = shared ?? { mode: initialMode, selectionRevision: randomUUID(), switching: false, failed: false };
-  const currentMode = () => selection.mode;
+  const selection = shared ?? { active: { generation: initialIdentity.generation, runtimeBuild: initialIdentity.runtimeBuild },
+    selectionRevision: randomUUID(), switching: false, failed: false };
+  const active = () => lookup(selection.active);
+  const isOriginal = () => selection.active.generation === config.legacy.generation
+    && selection.active.runtimeBuild === config.legacy.runtimeBuild;
+  const currentFacade = (role: Role) => (active().facades ?? facades).get(role)!;
   const dispatchGeneration = (role: Role) => ({
     selectionRevision: selection.selectionRevision,
-    generation: currentMode() === "original" ? config.legacy.generation : bundled.generation,
-    runtimeBuild: currentMode() === "original" ? config.legacy.runtimeBuild : bundled.runtimeBuild,
+    generation: selection.active.generation,
+    runtimeBuild: selection.active.runtimeBuild,
     catalogSha256: catalogHashes.get(role)!,
   });
   const originalUncertain = () => Math.max(0, ...[...originals.values()].map(item => item.identity.health.uncertainCalls));
@@ -127,7 +174,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         catalogProfile: "original-full" as const, profile: "compact", toolSurface: "hybrid" as const, serverName: "pkm" as const,
         closeBackend: async () => {},
       };
-      const facade = bundled.createFacade({ invoke: upstream.backend.invoke, close: async () => {} }, options);
+      const facade = bundled.createFacade({ invoke: invokeBackend(role), close: async () => {} }, options);
       facades.set(role, facade);
       catalogHashes.set(role, createHash("sha256").update(JSON.stringify(facade.definitions)).digest("hex"));
       await verifyBundled(role);
@@ -137,6 +184,77 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       const enabled = new Set(upstream.catalog.contracts.filter(item => config.writable || item.readOnly).map(item => item.id));
       shortcuts.set(role, directModuleTools(upstream.catalog.contracts, enabled, config.writable));
     }
+    candidates.set(key(config.legacy), { generation: config.legacy.generation, runtimeBuild: config.legacy.runtimeBuild,
+      version: String(original("workbench").originalVersion.version), storageVersion: "original/v1", catalogVersion: 1, verify() {} });
+    candidates.set(key(bundled), { generation: bundled.generation, runtimeBuild: bundled.runtimeBuild,
+      version: bundledVersions.get("workbench")!, storageVersion: "original/v1", catalogVersion: 1,
+      facades, verify: () => bundled.assertVerified() });
+  }
+  let preparingGeneration = false;
+  async function prepareGeneration(target: RuntimeGenerationIdentity) {
+    if (!target || !uuid(target.generation) || !digest(target.runtimeBuild))
+      throw new Error("Exact runtime generation and build required.");
+    if (candidates.has(key(target))) { lookup(target).verify(); return; }
+    if (!available() || switching || selection.switching || stopping || preparingGeneration || inFlight || originalInFlight()
+      || host.hasActiveChatWork?.()) throw new Error("Outstanding work blocks runtime preparation.");
+    const factory = bundled.runtimePayloadHost;
+    if (!factory) throw new Error("No host-owned runtime payload inventory is configured.");
+    assertCompatibilityRuntimePayloadHost(factory);
+    preparingGeneration = true;
+    const staged = new Map<Role, Facade>();
+    try {
+      const payload = await factory.prepare(target);
+      assertCompatibilityRuntimePayload(payload);
+      payload.assertVerified();
+      assertOriginalMcpBrokerDirectory(bundled.managedRoot);
+      const managedRoot = join(bundled.managedRoot, `runtime-${payload.generation}-${payload.runtimeBuild}`);
+      try { await mkdir(managedRoot, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      assertOriginalMcpBrokerDirectory(managedRoot);
+      const control = JSON.stringify({ schema: "pkm.mcp.lifecycle/v1", generation: payload.generation });
+      const controlPath = join(managedRoot, "active-generation.json");
+      try { await writeFile(controlPath, control, { mode: 0o600, flag: "wx" }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      if (originalMcpPrivateBytes(controlPath).toString() !== control) throw new Error("Runtime candidate control changed.");
+      for (const role of roles) {
+        const upstream = original(role);
+        const facade = payload.createFacade({ invoke: invokeBackend(role), close: async () => {} }, {
+          manifest: { schema: "pkm.mcp.lifecycle/v1", managedRoot,
+            generation: payload.generation, runtimeBuild: payload.runtimeBuild, version: payload.version,
+            components: upstream.originalVersion.components, enabledFeatureDomains: [] },
+          adapterCatalog: upstream.catalog, adapterIdentity: upstream.identity, writable: config.writable,
+          catalogProfile: "original-full", profile: "compact", toolSurface: "hybrid", serverName: "pkm",
+          closeBackend: async () => {},
+        });
+        staged.set(role, facade);
+        if (!isDeepStrictEqual(facade.definitions, facades.get(role)!.definitions)
+          || facade.instructions !== facades.get(role)!.instructions)
+          throw new Error("Runtime candidate changes the connected MCP catalog contract.");
+        await verifyCandidate(role, { ...payload, facades: staged, verify: () => payload.assertVerified() });
+      }
+      payload.assertVerified();
+      if (!available() || stopping || inFlight || originalInFlight() || host.hasActiveChatWork?.())
+        throw new Error("Runtime preparation lost its idle admission.");
+      candidates.set(key(payload), { ...target, version: payload.version, catalogVersion: 1,
+        storageVersion: "original/v1", facades: staged, verify: () => payload.assertVerified() });
+    } catch (error) {
+      await Promise.allSettled([...staged.values()].map(facade => facade.close()));
+      throw error;
+    } finally { preparingGeneration = false; }
+  }
+  async function verifyCandidate(role: Role, candidate: Candidate) {
+    candidate.verify();
+    await original(role).observeVersion({}, true);
+    if (!candidate.facades) return;
+    const observed = version(await candidate.facades.get(role)!.invoke("check_version", {}));
+    const { backend, runtime } = observed;
+    if (!object(backend) || backend.storageEngine !== "original" || backend.storageMigrated !== false
+      || backend.runtimeBuild !== config.legacy.runtimeBuild || backend.generation !== config.legacy.generation
+      || backend.catalogRevision !== original(role).identity.catalogRevision
+      || !object(runtime) || runtime.generation !== candidate.generation || runtime.runtimeBuild !== candidate.runtimeBuild
+      || runtime.phase !== "accepting" || runtime.controlError || observed.version !== candidate.version)
+      throw new Error("Runtime candidate did not verify its exact authority, version and storage contract.");
+    candidate.verify();
   }
   async function verifyBundled(role: Role) {
     const observed = version(await facades.get(role)!.invoke("check_version", {}));
@@ -154,34 +272,47 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     if (result.isError || !object(value)) throw new Error("Unverified gateway version observation.");
     return value;
   }
+  let availabilityError: unknown;
   function available() {
+    availabilityError = undefined;
     try { host.assertAllowed?.(); custody.assertHeld(); } catch (error) {
+      availabilityError = error;
       if (error instanceof CompatibilityParticipantFreshnessError) return false;
       accepting = false;
     }
     return accepting && !selection.failed && !uncertain && !closed && originals.size === roles.length
       && [...originals.values()].every(item => item.identity.health.phase === "accepting") && !originalUncertain();
   }
-  const localStatus = (session: Session) => ({
+  const localStatus = (session: Session) => {
+    const ready = available();
+    const awaitingFreshness = availabilityError instanceof CompatibilityParticipantFreshnessError
+      && accepting && !selection.failed && !uncertain && !closed && !stopping
+      && originals.size === roles.length
+      && [...originals.values()].every(item => item.identity.health.phase === "accepting") && !originalUncertain();
+    return {
     schema: "pkm.mcp.lifecycle/v1", ...relayIdentity,
-    instanceId: session.id, acceptingNewCalls: session.accepting && available() && !switching && !selection.switching && !stopping,
-    phase: !available() ? "action-required" : session.accepting
+    instanceId: session.id, acceptingNewCalls: session.accepting && ready && !switching && !selection.switching && !stopping,
+    phase: !ready ? "action-required" : session.accepting
       ? switching || selection.switching || stopping ? "draining" : "accepting" : session.inFlight ? "draining" : "drained",
     inFlight: session.inFlight, uncertainCalls: Math.max(Number(uncertain), originalUncertain()),
     dispatchGeneration: dispatchGeneration(session.role),
     acknowledged: session.acknowledgedRevision === selection.selectionRevision,
+    ...(awaitingFreshness ? { admissionRefusal: {
+      code: "STALE_PARTICIPANT", effect: "not-committed", retryable: true,
+    } } : {}),
     controlError: "", automaticReplay: false,
     ...(host.externalPeer ? { participant: { source: "external", writable: config.writable,
       memberId: host.externalPeer.memberId, process: host.externalPeer.process,
       verifiedBy: "authenticated-owner-rendezvous" } } : {}),
-  });
+    };
+  };
   const toolResult = (value: Json): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value });
   const refused = (message: string): ToolResult => ({ content: [{ type: "text", text: message }], isError: true });
 
   async function invokeOriginal(role: Role, name: string, args: Json) {
     const upstream = original(role);
     const shortcut = shortcuts.get(role)!.find(item => item.tool.name === name);
-    if (shortcut) return upstream.backend.invoke("original_mcp_public", {
+    if (shortcut) return invokeBackend(role)("original_mcp_public", {
       tool: shortcut.operationId.slice("mcp.tool.".length), arguments: args,
     });
     if (name === "capability_read" || name === "capability_call") {
@@ -199,10 +330,10 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
             return refused("INVALID_ARGUMENT: Invalid worker token argument.");
           fields.worker_token = args.worker_token;
         }
-        return upstream.backend.invoke("original_mcp_public", { tool: leaf.transportName, arguments: fields });
+        return invokeBackend(role)("original_mcp_public", { tool: leaf.transportName, arguments: fields });
       }
       const { worker_token, ...input } = args;
-      const raw = await upstream.backend.invoke(read ? "legacy_capability_read" : "legacy_capability_call",
+      const raw = await invokeBackend(role)(read ? "legacy_capability_read" : "legacy_capability_call",
         { action: read ? "read" : "call", args: input, workerToken: worker_token });
       if (raw.isError) return raw;
       return toolResult(version(raw));
@@ -213,7 +344,8 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     return refused("NOT_AVAILABLE: Tool is not exposed here.");
   }
 
-  async function invoke(session: Session, name: string, args: Json, requestedGeneration?: unknown) {
+  async function invoke(session: Session, name: string, args: Json, requestedGeneration?: unknown,
+    receipt: BusinessReceipt = { dispatched: false, uncertainReported: false }) {
     if (name === "mcp_lifecycle_quiesce") session.accepting = false;
     if (name === "mcp_lifecycle_status" || name === "mcp_lifecycle_quiesce") return toolResult(localStatus(session));
     if (!available() || switching || selection.switching || stopping || !session.accepting)
@@ -233,17 +365,22 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         return refused("BUSY: Gateway unavailable or draining; no call dispatched. No request was replayed.");
       }
       if (name === "check_version") {
-        const observed = currentMode() === "original" ? await original(session.role).observeVersion(args)
-          : version(await facades.get(session.role)!.invoke(name, args));
+        const observed = isOriginal() ? await original(session.role).observeVersion(args)
+          : version(await currentFacade(session.role).invoke(name, args));
         const upstream = original(session.role).originalVersion.runtime as Json;
-        const result = toolResult({ ...observed, dispatchMode: currentMode(),
+        const result = toolResult({ ...observed, dispatchSelection: { ...selection.active },
           routeRuntime: { ...localStatus(session), inFlight: session.inFlight - 1 },
           originalConnection: { instanceId: upstream.instanceId, attribution: upstream.attribution } });
         completed = true;
         return result;
       }
-      const result = currentMode() === "original" ? await invokeOriginal(session.role, name, args)
-        : await facades.get(session.role)!.invoke(name, args);
+      const dispatch = async () => {
+        if (!available() || switching || selection.switching || stopping || !session.accepting || !current())
+          return refused("BUSY: Gateway unavailable or draining; no call dispatched. No request was replayed.");
+        return isOriginal() ? invokeOriginal(session.role, name, args) : currentFacade(session.role).invoke(name, args);
+      };
+      const result = await businessContext.run(receipt, () =>
+        host.observeBusinessWork ? host.observeBusinessWork(dispatch) : dispatch());
       completed = true;
       return result;
     }
@@ -251,6 +388,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       // Validation can throw before dispatch. Original owns the dispatch receipt:
       // its accepting/settled channel distinguishes refusal from unknown effects.
       uncertain ||= originalUncertain() > 0 || !evidence && !!custody.beginRecoveryEvidence;
+      if (originalUncertain() > 0) reportBusinessUncertain(receipt, "An admitted Root operation has an UNKNOWN backend outcome.");
       completed = !uncertain && [...originals.values()].every(item => item.identity.health.phase === "accepting");
       if (uncertain && shared) shared.failed = true;
       return refused("Gateway call failed. Do not retry an uncertain effect.");
@@ -260,6 +398,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
           await custody.completeRecoveryEvidence(evidence);
       } catch {
         uncertain = true;
+        reportBusinessUncertain(receipt, "An admitted Root operation's outcome receipt was not durable.");
         if (shared) shared.failed = true;
         throw new Error("Recovery receipt was not durable; no outcome may be inferred or replayed.");
       } finally { session.inFlight--; inFlight--; }
@@ -286,8 +425,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
           return reply(409, { error: "Cannot enroll relay." });
         inFlight++;
         try {
-          if (currentMode() === "original") await original(role).observeVersion({}, true);
-          else await verifyBundled(role);
+          await verifyCandidate(role, active());
         } finally { inFlight--; }
         if (!available() || switching || selection.switching || stopping || sessions.has(input.clientId) || sessions.size >= 64)
           return reply(409, { error: "Cannot enroll relay." });
@@ -318,11 +456,15 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
           return reply(409, { error: "STALE_GENERATION: Refresh and acknowledge the current MCP generation; no call dispatched.",
             effect: "not-committed" });
         let terminal = false;
+        const receipt: BusinessReceipt = { dispatched: false, uncertainReported: false };
         const disconnected = () => {
-          if (!terminal && !control.has(input.name as string)) { uncertain = true; if (shared) shared.failed = true; }
+          if (!terminal && !control.has(input.name as string)) {
+            uncertain = true; if (shared) shared.failed = true;
+            reportBusinessUncertain(receipt, "An admitted Root operation disconnected before its outcome was delivered.");
+          }
         };
         res.once("close", disconnected);
-        const result = await invoke(session, input.name, input.arguments, input.dispatchGeneration);
+        const result = await invoke(session, input.name, input.arguments, input.dispatchGeneration, receipt);
         terminal = true;
         res.off("close", disconnected);
         return reply(200, { result, dispatchGeneration: dispatchGeneration(role) });
@@ -342,6 +484,7 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         throw new Error("Actual Original launch attribution does not match the host-owned client role.");
     }
     await prepare();
+    if (!candidates.has(key(selection.active))) await prepareGeneration(selection.active);
     await new Promise<void>((ready, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => { server.off("error", reject); ready(); });
@@ -355,48 +498,46 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
     throw error;
   }
 
-  const identity = (value: CompatibilityDispatchMode) => value === "original" ? config.legacy : bundled;
   const missingRelays = () => roles.filter(role =>
     ![...sessions.values()].some(session => session.role === role && session.accepting));
-  function assertSwitchable(expected: CompatibilitySwitchExpectation, target: CompatibilityDispatchMode) {
-    if (!available() || switching || selection.switching || stopping || inFlight || originalInFlight() || host.hasActiveChatWork?.()
-      || currentMode() !== expected.mode || selection.selectionRevision !== expected.selectionRevision || currentMode() === target
-      || target !== "original" && target !== "bundled-v5")
+  const expectedIdentity = (expected: CompatibilitySwitchExpectation) => resolve("mode" in expected ? expected.mode : expected);
+  function assertSwitchable(expected: CompatibilitySwitchExpectation, target: CompatibilityRuntimeTarget) {
+    const candidate = lookup(target);
+    if (!available() || switching || selection.switching || stopping || preparingGeneration || inFlight || originalInFlight() || host.hasActiveChatWork?.()
+      || key(selection.active) !== key(expectedIdentity(expected)) || selection.selectionRevision !== expected.selectionRevision
+      || key(selection.active) === key(candidate))
       throw new Error("Gateway selection changed or outstanding work blocks switching; no switch applied.");
     if (missingRelays().length) throw new Error("Both native PKM relays must verify their live backend before switching.");
   }
-  async function approveSwitch(expected: CompatibilitySwitchExpectation, target: CompatibilityDispatchMode, onDraining?: () => void) {
+  async function approveSwitch(expected: CompatibilitySwitchExpectation, target: CompatibilityRuntimeTarget, onDraining?: () => void) {
     expected = { ...expected };
     assertSwitchable(expected, target);
-    if (!await host.confirm({ from: expected.mode, to: target, runtimeBuild: identity(target).runtimeBuild }))
+    const candidate = lookup(target);
+    if (!await host.confirm({ from: { ...selection.active },
+      to: { generation: candidate.generation, runtimeBuild: candidate.runtimeBuild }, runtimeBuild: candidate.runtimeBuild }))
       return { applied: false, status: status() };
     assertSwitchable(expected, target);
     switching = true;
     try {
       onDraining?.();
-      if (target === "bundled-v5") bundled.assertVerified();
-      const results = await Promise.allSettled(roles.map(async role => {
-        await original(role).observeVersion({}, true);
-        if (target === "bundled-v5") await verifyBundled(role);
-      }));
+      const results = await Promise.allSettled(roles.map(role => verifyCandidate(role, candidate)));
       for (const result of results) if (result.status === "rejected") throw result.reason;
       if (!available() || stopping || inFlight || originalInFlight() || host.hasActiveChatWork?.() || missingRelays().length)
         throw new Error("Gateway no longer accepts handoff.");
       // Linearization point: both existing relays resolve the same active reference.
-      selection.mode = target;
+      selection.active = { generation: candidate.generation, runtimeBuild: candidate.runtimeBuild };
       selection.selectionRevision = randomUUID();
     } finally { switching = false; }
     return { applied: true, status: status() };
   }
   function status() {
-    const mode = currentMode(), active = identity(mode);
-    const candidates = (["original", "bundled-v5"] as const).map(mode => {
-      const { generation, runtimeBuild } = identity(mode);
-      const version = mode === "original" ? original("workbench").originalVersion.version : bundledVersions.get("workbench")!;
-      return { mode, generation, runtimeBuild, version };
-    });
-    return { mode, version: candidates.find(item => item.mode === mode)!.version,
-      generation: active.generation, runtimeBuild: active.runtimeBuild, selectionRevision: selection.selectionRevision, candidates, inFlight, missingRelays: missingRelays(),
+    const current = active();
+    return { version: current.version,
+      generation: current.generation, runtimeBuild: current.runtimeBuild, selectionRevision: selection.selectionRevision,
+      candidates: [...candidates.values()].map(({ generation, runtimeBuild, version, catalogVersion, storageVersion }) =>
+        ({ generation, runtimeBuild, version, catalogVersion, storageVersion })),
+      availablePayloads: bundled.runtimePayloadHost?.candidates ?? [],
+      inFlight, missingRelays: missingRelays(),
       phase: !available() ? "action-required" : switching || selection.switching || stopping ? "draining" : "accepting",
       uncertain: uncertain || originalUncertain() > 0, automaticReplay: false,
       clients: [...sessions.values()].map(session => ({
@@ -411,14 +552,18 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
   }
   let closing: Promise<void> | undefined;
   return {
-    async verifyHandoff(target: CompatibilityDispatchMode) {
+    prepareGeneration,
+    resolveRuntimeTarget(target: CompatibilityRuntimeTarget) {
+      const candidate = lookup(target);
+      return { generation: candidate.generation, runtimeBuild: candidate.runtimeBuild };
+    },
+    matchesExpectation(expected: CompatibilitySwitchExpectation) {
+      return key(selection.active) === key(expectedIdentity(expected)) && selection.selectionRevision === expected.selectionRevision;
+    },
+    async verifyHandoff(target: CompatibilityRuntimeTarget) {
       if (!shared || !selection.switching || !available() || stopping || inFlight || originalInFlight()
         || host.hasActiveChatWork?.() || missingRelays().length) throw new Error("Gateway no longer accepts handoff.");
-      bundled.assertVerified();
-      for (const role of roles) {
-        await original(role).observeVersion({}, true);
-        if (target === "bundled-v5") await verifyBundled(role);
-      }
+      for (const role of roles) await verifyCandidate(role, lookup(target));
       if (!available() || stopping || inFlight || originalInFlight()) throw new Error("Gateway no longer accepts handoff.");
     },
     bindBrowserReads() {
@@ -462,6 +607,12 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
       return { origin, serviceId, token: tokens[role] };
     },
     relayIdentity, approveSwitch, status,
+    inspectRetirementWork() {
+      return { inFlight: inFlight + originalInFlight(), uncertain: uncertain || originalUncertain() > 0,
+        switching: switching || preparingGeneration || selection.switching, stopping: stopping || closed,
+        originalHealthy: originals.size === roles.length
+          && [...originals.values()].every(item => item.identity.health.phase === "accepting") };
+    },
     close() {
       stopping = true;
       return closing ??= (async () => {
@@ -476,7 +627,8 @@ export async function startCompatibilityGatewayAuthority(input: unknown, bundled
         accepting = false; closed = true;
         const outcomes = await Promise.allSettled([
           new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
-          ...[...facades.values()].map(facade => facade.close()),
+          ...[...new Set([...candidates.values()].flatMap(candidate => [...candidate.facades?.values() ?? []]))]
+            .map(facade => facade.close()),
           ...[...originals.values()].map(item => item.close()),
         ]);
         const failures = outcomes.flatMap(item => item.status === "rejected" ? [item.reason] : []);

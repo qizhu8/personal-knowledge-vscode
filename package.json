@@ -1,6 +1,6 @@
 {
   "name": "pkm",
-  "version": "3.0.3",
+  "version": "3.0.14",
   "private": true,
   "runtimeMcpFacade": "native-v1",
   "type": "module",
@@ -8,10 +8,15 @@
     "node": ">=22.18.0"
   },
   "scripts": {
+    "dev:browser": "npm --prefix legacy run dev:browser --",
+    "test:browser:shared": "npm --prefix legacy run test:browser:shared",
+    "test:portal-execution": "node scripts/test-portal-execution.mjs",
+    "test:portal-account-host": "node scripts/test-portal-account-host.mjs",
+    "test:account-panel-browser": "node scripts/test-account-application-panel-browser.mjs",
     "test": "node tests/framework/run.cjs",
     "test:list": "node tests/framework/run.cjs --list",
     "test:framework": "node tests/framework/run.cjs --suite framework",
-    "build": "node scripts/verify-native-public-mcp-contracts.mjs && tsc -p tsconfig.json && node scripts/generate-original-mcp-source-protocol.mjs && node scripts/build-chatroom-retained.cjs && node scripts/generate-storage-bootstrap-profile.mjs --check",
+    "build": "node scripts/verify-native-public-mcp-contracts.mjs && tsc -p tsconfig.json && node scripts/generate-original-mcp-source-protocol.mjs && node scripts/build-chatroom-retained.cjs && node scripts/build-portal-execution-runtime.cjs && node scripts/generate-storage-bootstrap-profile.mjs --check",
     "build:compat": "npm --prefix legacy run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && npm run typecheck:client && npm run typecheck:host",
     "typecheck:client": "tsc -p clients/vscode/tsconfig.json",

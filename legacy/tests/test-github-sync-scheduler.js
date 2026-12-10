@@ -227,9 +227,15 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert(!isGitHubSyncAuthenticationFailure({ error:"fetch failed: connection reset", phase:"fetch" }));
   assert(!isGitHubSyncAuthenticationFailure({ error:"Repository not found", phase:"fetch" }),
     "an unknown repository is not sufficient evidence of an authentication failure");
+  for (const error of ["Could not resolve host: github.com", "Connection reset", "Authentication error: network disconnected"]) {
+    const failure = {error, phase:"authenticating"};
+    assert(!isGitHubSyncRemoteAuthenticationFailure(failure), "an authentication-phase transport failure is not proof of rejected credentials");
+    assert(isGitHubSyncCredentialRetryFailure(failure), "a temporary credential-phase transport failure must not exhaust Auto's retry budget");
+  }
 
   for (const [intervalMinutes, failureKind] of [[2, "channel"], [30, "channel"], [2, "authentication"], [30, "authentication"]]) {
     let clock = Date.parse("2026-10-27T23:00:00Z"), attempts = 0, recovered = false;
+    const retryMs = failureKind === "channel" ? intervalMinutes * 60_000 : GITHUB_SYNC_AUTHENTICATION_RETRY_MS;
     const authTimers = new Map(), pauses = [];
     const authTarget = { id:"auth", enabled:true, intervalMinutes, syncOnChange:true };
     const auth = new GitHubSyncScheduler({
@@ -254,25 +260,29 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
       assert.equal(authTarget.enabled, true, "authentication failures never switch Auto off after three attempts");
       assert.equal(auth.snapshot().auth.status, "error");
       assert.equal(authTimers.size, 1);
-      assert.equal([...authTimers.values()][0].delay, 15 * 60_000,
-        "retry is fifteen minutes after the failed credential read finishes, independent of the configured interval");
+      assert.equal([...authTimers.values()][0].delay, retryMs,
+        "local channel failures retain the configured cadence; explicit authentication rejection uses authentication backoff");
       auth.notifyContentChanged();
       assert.equal(authTimers.size, 1, "watcher events cannot bypass authentication backoff");
       assert.equal(auth.request("auth", "configuration"), false);
       auth.configure([authTarget]);
-      assert.equal([...authTimers.values()][0].delay, 15 * 60_000,
-        "reconfiguration preserves persisted authentication delay even after the ordinary failure budget is exhausted");
+      assert.equal([...authTimers.values()][0].delay, retryMs,
+        "reconfiguration preserves the appropriate retry deadline even after the ordinary failure budget is exhausted");
       const [id, timer] = [...authTimers.entries()][0]; authTimers.delete(id);
       clock += timer.delay; timer.callback(); await flush();
     }
     assert.deepEqual(pauses, []);
     assert.equal(attempts, 5);
-    clock += 4 * 60_000;
+    const elapsed = Math.min(4 * 60_000, retryMs / 2);
+    clock += elapsed;
     auth.configure([authTarget]);
-    assert.equal([...authTimers.values()][0].delay, 11 * 60_000,
-      "reload resumes only the remaining delay, without resetting or shortening the fifteen-minute deadline");
+    assert.equal([...authTimers.values()][0].delay, retryMs - elapsed,
+      "reload resumes only the remaining delay without resetting the retry deadline");
     recovered = true;
-    assert.equal(auth.request("auth", "manual"), true, "manual retry remains immediate");
+    if (failureKind === "channel") {
+      const [id, timer] = [...authTimers.entries()][0]; authTimers.delete(id);
+      clock += timer.delay; timer.callback();
+    } else assert.equal(auth.request("auth", "manual"), true, "manual retry remains immediate");
     await flush();
     assert.equal(attempts, 6);
     assert.equal(authTarget.lastFailure, undefined);

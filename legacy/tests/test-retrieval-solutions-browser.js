@@ -19,7 +19,7 @@ test("Router model lifecycle preserves focus, budgets and truthful progress on n
   const root = process.env.PKM_RETRIEVAL_SETUP_EXTENSION_ROOT || path.resolve(__dirname, "..");
   await page.addStyleTag({ path: path.join(root, "dist/webview/panel.css") });
   await page.evaluate(() => Object.assign(window, {
-    state: { tab: "skillRouter" }, __posts: [],
+    state: { tab: "skillRouter" }, uiI18n: { resolved: "en" }, __posts: [],
     esc: value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
     ask: (command, payload) => window.__posts.push({ command, ...payload }),
@@ -27,6 +27,7 @@ test("Router model lifecycle preserves focus, budgets and truthful progress on n
     vscode:{ getState:() => ({}), setState() {} },
   }));
   const panel = fs.readFileSync(path.join(root, "dist/webview/panel.js"), "utf8");
+  await page.addScriptTag({ path: path.join(root, "src/webview/panel/06-help.js") });
   await page.addScriptTag({ content:panel.slice(panel.indexOf("const settingsSubtabs ="), panel.indexOf("function initColumnResizer(")) });
   await page.addScriptTag({ path: path.join(root, "src/webview/panel/51-skill-router.js") });
   await page.evaluate(() => {

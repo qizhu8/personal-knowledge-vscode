@@ -125,16 +125,16 @@ test("banner navigation never starts runtime repair or server generation; root u
   assert.equal(f.requests[0].command, "reconfigureKnowledgeRoot");
 });
 
-test("unknown client health stays non-warning; active uncertain calls route to lifecycle", () => {
+test("unknown client health stays non-warning; uncertain calls explain what to check without a connection-details detour", () => {
   const f = fixture();
   f.context.updateGlobalMcpWarning({ installed:true,current:true,lifecycle:{connectionState:"unverified"} });
   assert(f.banner.hidden);
   const data = { ...healthy(), lifecycle:{instances:[{heartbeatFresh:true,uncertainCalls:1}]} };
   f.context.updateGlobalMcpWarning(data);
   assert(!f.banner.hidden);
-  assert.match(f.text.textContent, /do not replay/);
-  f.button.onclick();
-  assert(f.actions.includes("focus"));
+  assert.match(f.text.textContent, /Check the affected files or records before sending it again/);
+  assert.equal(f.button.hidden, true);
+  assert.equal(f.actions.length, 0);
   assert.equal(f.requests.length, 0);
   f.context.updateGlobalMcpWarning(healthy());
   assert(f.banner.hidden);

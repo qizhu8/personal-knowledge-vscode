@@ -21,6 +21,7 @@ const parts = [
   "20-knowledge.js",
   "21-search.js",
   "22-note-todo.js",
+  "23-development-tree.js",
   "30-environments.js",
   "40-servers.js",
   "45-subscriptions.js",

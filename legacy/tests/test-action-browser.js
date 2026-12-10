@@ -2,6 +2,7 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const { createRequire } = require("node:module");
 const root = path.join(__dirname, "..");
 const build = path.resolve(process.env.PKM_ACTION_EXTENSION_BUILD || path.join(root, "dist"));
 let listener, disposal, trusted = true, healthy = true;
@@ -50,9 +51,22 @@ const vscode = {
     appendMarkdown(text) { this.value += text; return this; } },
 };
 const moduleExports = {};
+const productionRequire = createRequire(path.join(build, "ui/action-browser.js"));
+const subprocess = { execFile(program, args, options, callback) {
+  assert.strictEqual(program, "/managed/python");
+  assert.strictEqual(args[2], "/isolated/test/store");
+  assert.strictEqual(options.windowsHide, true);
+  return { stdin: { on() { return this; },
+    end(input) { const request=JSON.parse(input);serviceCalls.push(request);serviceHook?.(request);callback(null, JSON.stringify(nextResult)); } } };
+} };
+const serviceModule = { exports: {} };
+vm.runInNewContext(fs.readFileSync(path.join(build, "runtime/action-service-client.js"), "utf8"), {
+  exports: serviceModule.exports, require: name => name === "node:child_process" ? subprocess : productionRequire(name),
+});
 vm.runInNewContext(fs.readFileSync(path.join(build, "ui", "action-browser.js"), "utf8"), {
   exports: moduleExports, require(name) {
     if (name === "vscode") return vscode;
+    if (name === "../runtime/action-service-client") return serviceModule.exports;
     if (name === "../runtime/application-policy") return require(path.join(build, "runtime/application-policy"));
     if (name === "../knowledge/filestore") return { getStorePath: () => storePath };
     if (name === "../knowledge/knowledge-locator") return require(path.join(build, "knowledge/knowledge-locator"));
@@ -68,13 +82,8 @@ vm.runInNewContext(fs.readFileSync(path.join(build, "ui", "action-browser.js"), 
     } };
     if (name === "../mcp/mcp") return { configuredMcpFeatureDomains: () => domains,
       mcpRuntimeStatus: () => ({ healthy, python: "/managed/python", error: "Runtime unavailable" }), writeActionWorkspaceConfig() {} };
-    if (name === "child_process") return { execFile(program, args, options, callback) {
-      assert.strictEqual(program, "/managed/python");
-      assert.strictEqual(args[2], "/isolated/test/store");
-      assert.strictEqual(options.windowsHide, true);
-      return { stdin: { end(input) { const request=JSON.parse(input);serviceCalls.push(request);serviceHook?.(request);callback(null, JSON.stringify(nextResult)); } } };
-    } };
-    return require(name);
+    if (name === "child_process") return subprocess;
+    return productionRequire(name);
   }, process, console, URL, setTimeout: (callback, delay) => {
     if (delay === 5000) { backgroundPreparationTick = callback; return { unref() {} }; }
     return setTimeout(callback, accelerateReviewTimeout && delay === 180000 ? 5 : delay);

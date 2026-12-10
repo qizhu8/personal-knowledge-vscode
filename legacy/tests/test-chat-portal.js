@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const Module = require("node:module");
 const { randomUUID, createHmac } = require("node:crypto");
 const ts = require("typescript");
+const { chatControllerRuntime } = require("./fixtures/chat-controller-runtime");
 const { PeerSession } = require("../dist/chatroom/peer-session");
 const { assertPeerEndpoint } = require("../dist/chatroom/peer-protocol");
 const { PortalPermissions, PORTAL_PERMISSION_DIMENSIONS } = require("../dist/chatroom/portal-permissions");
@@ -36,6 +37,7 @@ function managerFixture() {
     PeerSession, PortalPermissions, PORTAL_PERMISSION_DIMENSIONS, PortalFiles, toolPermissionScope, PortalConnectionJournal, portalConnectionAccess, endpointLabel, endpointScope, portalEndpointAllowsExternalAccess, portalChanged() {}, portalLog() {}, hubLog() {},
     assertPeerEndpoint, parsePortalLink, preflightPortalEndpoint:async () => {}, path, os, process, randomUUID, setTimeout, setInterval, clearInterval, AbortController, root: "/fixture", executions: [], confirmations: [],
     getStorePath: () => scope.root,
+    assertApplicationEnabled: id => assert.equal(id, "collaboration"),
     adoptedRoomHostOwner: () => undefined,
     portalInteraction: async (chatId, interaction, current) => {
       scope.confirmations.push({ chatId, title: interaction.title, options: { detail: interaction.detail }, interaction });
@@ -753,9 +755,13 @@ test("Portal leases gate real tool scopes, expire at a fixed deadline and never 
 test("remote execution uses the existing bound Chat without changing selection, history or permissions", async () => {
   const originalLoad = Module._load;
   let ApiChatView;
+  const warnings = [];
+  const nativeHost = { workspace: { isTrusted: true, getConfiguration:() => ({ get:() => "en" }) },
+    env:{ language:"en" }, extensions:{ getExtension:() => undefined }, window: { state: { focused: true },
+    showWarningMessage: async message => { warnings.push(message); } } };
   try {
     Module._load = function(name, ...args) {
-      if (name === "vscode") return { workspace: { isTrusted: true }, window: { state: { focused: true } } };
+      if (name === "vscode") return nativeHost;
       return originalLoad.call(this, name, ...args);
     };
     ({ ApiChatView } = require("../dist/chat/api-chat-view"));
@@ -765,7 +771,9 @@ test("remote execution uses the existing bound Chat without changing selection, 
   const selected = { id: randomUUID() };
   const provider = Object.create(ApiChatView.prototype);
   Object.assign(provider, {
-    disposed: false, chat: selected, chats: new Map([[chat.id, chat]]), running: new Map(), queueDrains: new Map(),
+    disposed: false, extension:{ extensionPath:path.resolve(__dirname, "..") },
+    runtime: chatControllerRuntime(nativeHost),
+    chat: selected, chats: new Map([[chat.id, chat]]), running: new Map(), queueDrains: new Map(),
     remoteControlledRequests: new Set(), agentControlledRequests: new Set(), remoteSources: new Map(), approvals: new Map(), decisions: new Map(),
     openStore() {}, store: { namespace: chat.workspaceNamespace, resolveChat: id => { assert.equal(id, chat.id); return chat; } },
     assertRunnable() {},
@@ -787,7 +795,9 @@ test("remote execution uses the existing bound Chat without changing selection, 
   await assert.rejects(provider.executeRemoteTask("do not interrupt", new AbortController().signal, randomUUID(), chat.id), /busy/);
   Object.assign(provider, { notificationKeys: new Set(), view: { visible: true }, viewingChatId: chat.id, chat });
   assert.doesNotThrow(() => provider.notifyChat(chat, "focused-permission", "permission", "Run powershell.exe?"),
-    "visible focused target Chat must not try to open an external warning");
+    "focused Chat must still surface permission requests through the native notification API");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Run powershell\.exe/);
   provider.running.clear();
   provider.send = async () => {};
   const observations = [];

@@ -75,7 +75,12 @@ test("the actual activation callback closes retrieval admission before draining 
   };
   visit(ast);
   assert(callback && ts.isArrowFunction(callback));
-  const sandbox = { hostWriterAdmission: owner, drainManagedHost, retrievalAdmissionClosed: false,
+  let pluginsDrained = false;
+  const sandbox = { hostWriterAdmission: owner, drainManagedHost, retrievalAdmissionClosed: false, managedRootChildren: undefined,
+    featurePlugins: { drain: async () => {
+      assert.equal(sandbox.retrievalAdmissionClosed, true);
+      pluginsDrained = true;
+    } },
     apiChat: { drainManagedWriter: async () => {} }, retrievalWorker: {
       quiesceLocal: async () => { assert.equal(sandbox.retrievalAdmissionClosed, true); },
     } };
@@ -85,6 +90,7 @@ test("the actual activation callback closes retrieval admission before draining 
   await sandbox.callback();
   assert.equal(sandbox.retrievalAdmissionClosed, true);
   assert.equal(owner.status().state, "drained");
+  assert.equal(pluginsDrained, true);
 });
 
 test("ordinary deactivation closes retrieval admission before its first asynchronous wait", () => {

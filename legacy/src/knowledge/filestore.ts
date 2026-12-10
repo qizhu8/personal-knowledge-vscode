@@ -465,6 +465,13 @@ function todoBoardPath(relative: string): string {
 }
 const noteMetadataCache = new Map<string, { fingerprint: string; row: any }>();
 
+export function invalidateNoteMetadataCache(category = ""): void {
+  const prefix = join(notesRoot(), category) + sep;
+  for (const file of noteMetadataCache.keys()) {
+    if (file.startsWith(prefix)) noteMetadataCache.delete(file);
+  }
+}
+
 function noteFromFile(f: MdFile, includeContent = true, checkedContent?: string): any {
   const boardFile = todoBoardPath(f.rel);
   const boardStat = existsSync(boardFile) ? statSync(boardFile) : undefined;
@@ -1495,7 +1502,10 @@ function skillTrashDeleteUnlocked(id: string): { ok: boolean; name?: string; err
 }
 
 function skillFromFile(f: MdFile): any {
-  const { fm, body } = parseFrontmatter(readFileSync(f.full, "utf-8"));
+  return skillFromParsedFile(f, parseFrontmatter(readFileSync(f.full, "utf-8")));
+}
+
+function skillFromParsedFile(f: MdFile, { fm, body }: ReturnType<typeof parseStoreFrontmatter>) {
   const key = relNoExt(f.rel);
   return {
     name: fm.name || nameOf(key),
@@ -1559,6 +1569,24 @@ function findSkillFile(name: string): MdFile | undefined {
 export function skillGet(name: string): any {
   const f = findSkillFile(name);
   return f ? skillFromFile(f) : null;
+}
+
+export function skillDetailsWithPaths(names: readonly string[]): Array<{
+  skill: ReturnType<typeof skillGet>; path: string;
+} | undefined> {
+  const pending = new Set(names);
+  const found = new Map<string, { skill: ReturnType<typeof skillGet>; path: string }>();
+  if (pending.size) {
+    for (const file of allSkillFiles()) {
+      const parsed = parseFrontmatter(readFileSync(file.full, "utf-8"));
+      const name = parsed.fm.name || nameOf(relNoExt(file.rel));
+      if (!pending.has(name)) continue;
+      found.set(name, { skill: skillFromParsedFile(file, parsed), path: file.full });
+      pending.delete(name);
+      if (!pending.size) break;
+    }
+  }
+  return names.map(name => found.get(name));
 }
 
 export function skillUpsert(row: {

@@ -1,7 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { ChatInferenceClock } = require("../dist/chat/chat-inference-timing");
-const { streamApiChat } = require("../dist/chat/api-chat-client");
+const { streamApiChat, chatTransportReceipt, chatTransportPrefix } = require("../dist/chat/api-chat-client");
 const Module = require("node:module");
 const original = Module._load;
 const host = {
@@ -13,6 +13,25 @@ try {
   Module._load = function(name, ...args) { return name === "vscode" ? host : original.call(this, name, ...args); };
   ({ streamVscodeChat } = require("../dist/chat/api-chat-vscode"));
 } finally { Module._load = original; }
+
+test("offline inference diagnostics measure UTF-8 bytes and stable prefixes without persisting payload text", () => {
+  const messages = [{ role:"system", content:"Pinned instructions" }, { role:"user", content:"\u4e2d" }];
+  const tools = [{ name:"read_file", parameters:{ type:"object" } }];
+  const first = chatTransportReceipt("http", messages, tools);
+  const next = chatTransportReceipt("http", [...messages, { role:"tool", content:"Result" }], tools);
+  assert.equal(first.payloadBytes.total, Buffer.byteLength(JSON.stringify([messages, tools]), "utf8"));
+  assert.equal(first.payloadBytes.messages, Buffer.byteLength(JSON.stringify(messages), "utf8"));
+  assert.equal(first.inputTokens, 32 + first.payloadBytes.total, "Byte estimates retain their previous semantics");
+  assert.deepEqual(chatTransportPrefix(next, first), { messages:2,
+    bytes:first.payloadBytes.byMessage.reduce((sum, size) => sum + size, 0), toolsUnchanged:true });
+  const changed = chatTransportReceipt("http", [{ ...messages[0], content:"Changed prefix" }, messages[1]], []);
+  assert.deepEqual(chatTransportPrefix(changed, first), { messages:0, bytes:0, toolsUnchanged:false });
+  assert.equal(chatTransportPrefix({ ...next, payloadScope:"sdk-managed-context" }, first), undefined);
+  assert.equal(chatTransportPrefix(next, { ...first, provider:"vscode" }), undefined);
+  assert.equal(chatTransportPrefix(next), undefined, "No prior sent evidence is unknown, not zero reuse");
+  assert.doesNotMatch(JSON.stringify(next), /Pinned instructions|Result|read_file/, "Diagnostics contain only hashes and counts");
+  assert.equal(chatTransportReceipt("http", messages, tools).toolSchemaHash, first.toolSchemaHash);
+});
 
 test("native transport is prepared before dispatch and confirmed only after provider acceptance", async () => {
   const events = [], receipts = [], timings = [];

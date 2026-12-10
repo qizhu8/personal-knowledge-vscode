@@ -68,7 +68,7 @@ try {
   fs.promises.stat = originalStat;
 }
 
-const mcpSource = fs.readFileSync(path.join(__dirname, "../src/mcp/mcp.ts"), "utf8");
+const mcpSource = fs.readFileSync(path.join(__dirname, "../src/mcp/mcp-generation-files.ts"), "utf8");
 const uiSource = fs.readFileSync(path.join(__dirname, "../src/webview/panel/50-mcp.js"), "utf8");
 const extensionSource = fs.readFileSync(path.join(__dirname, "../src/extension.ts"), "utf8");
 const statusSource = extensionSource.match(/function mcpPanelStatusData\([\s\S]*?\n\}/)?.[0] || "";
@@ -77,7 +77,7 @@ assert(!statusSource.includes("mcpUsageSummary("), "automatic status must never 
 assert(extensionSource.includes("await mcpUsageSummary(activeStorePath)"), "explicit usage refresh must await asynchronous I/O");
 
 const context = vm.createContext({ Date, state: { tab: "other" }, updateGlobalMcpWarning() {} });
-vm.runInContext(`let mcpStatusCache = null; let mcpStatusUpdatedAt = 0;\n${
+vm.runInContext(`let mcpStatusCache = null; let mcpStatusUpdatedAt = 0; let mcpRuntimeProgressCache = null;\n${
   uiSource.slice(uiSource.indexOf("function mcpOnStatus("), uiSource.indexOf("function mcpOnGenerated("))
 }`, context);
 vm.runInContext(`

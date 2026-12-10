@@ -94,6 +94,7 @@ class Authoring(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="pkm-action-authoring-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        (self.root / "store").mkdir(mode=0o700)
         self.runtime = ModuleRuntime(self.root / "store")
         self.runtime.configure_workspace(str(self.root / "workspace"))
         self.example = authoring_contract()["examples"]["cli"]

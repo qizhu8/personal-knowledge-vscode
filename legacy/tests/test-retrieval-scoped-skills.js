@@ -38,6 +38,181 @@ const localSkills = () => filestore.skillList().flatMap(row => {
   return [{ ...row, ...detail, ...(resourceDigest ? { resourceDigest } : {}) }];
 });
 
+test("bulk Skill details preserve first-name resolution, input order, identities and path fallbacks in one read", t => {
+  const parent = path.resolve(".migration-test-work");
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, "skill-bulk-"));
+  const previous = filestore.getStorePath();
+  t.after(() => { filestore.setStorePath(previous); fs.rmSync(root, { recursive: true, force: true }); });
+  put(path.join(root, "skills/a/First.md"), skill("Duplicate", "first detail", "1"));
+  put(path.join(root, "skills/z/Last.md"), skill("Duplicate", "last detail", "2"));
+  put(path.join(root, "skills/middle/Fallback.md"), "---\nrevision: 4\n---\nfilename fallback\n");
+  put(path.join(root, "skills/.hidden.md"), skill("Hidden", "not discoverable", "3"));
+  put(path.join(root, "skills/example.assets/Hidden.md"), skill("Asset", "not discoverable", "4"));
+  filestore.setStorePath(root);
+  const names = ["Fallback", "Duplicate", "Missing", "Duplicate", "Hidden", "Asset"];
+  const expected = names.map(name => {
+    const detail = filestore.skillGet(name);
+    return detail ? { skill: detail, path: filestore.knowledgeFilePath("skills", name) } : undefined;
+  });
+  const read = fs.readFileSync, reads = new Map();
+  fs.readFileSync = function(file, ...args) {
+    if (typeof file === "string" && file.startsWith(root + path.sep)) reads.set(file, (reads.get(file) || 0) + 1);
+    return read.call(this, file, ...args);
+  };
+  let actual;
+  try { actual = filestore.skillDetailsWithPaths(names); }
+  finally { fs.readFileSync = read; }
+  assert.deepEqual(actual, expected);
+  assert.equal(actual[1].skill._key, "a/First");
+  assert.equal(actual[1].skill.knowledgeId, "knowledge_" + "1".repeat(24));
+  assert(reads.size > 0);
+  assert([...reads.values()].every(count => count === 1), "Each inventoried Skill is parsed at most once.");
+});
+
+test("bulk Skill lookup remains fresh across edits, renames, deletions and followed symlinks", t => {
+  const parent = path.resolve(".migration-test-work");
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, "skill-bulk-fresh-"));
+  const previous = filestore.getStorePath();
+  t.after(() => { filestore.setStorePath(previous); fs.rmSync(root, { recursive: true, force: true }); });
+  const file = path.join(root, "skills/Original.md");
+  put(file, skill("Original", "before edit", "1"));
+  filestore.setStorePath(root);
+  assert.equal(filestore.skillDetailsWithPaths(["Original"])[0].skill.content, "before edit\n");
+  put(file, skill("Renamed", "after edit", "2"));
+  assert.deepEqual(filestore.skillDetailsWithPaths(["Original"]), [undefined]);
+  assert.equal(filestore.skillDetailsWithPaths(["Renamed"])[0].skill.content, "after edit\n");
+  const renamed = path.join(root, "skills/Moved.md");
+  fs.renameSync(file, renamed);
+  assert.equal(filestore.skillDetailsWithPaths(["Renamed"])[0].path, renamed);
+  fs.rmSync(renamed);
+  assert.deepEqual(filestore.skillDetailsWithPaths(["Renamed"]), [undefined]);
+  if (process.platform !== "win32") {
+    const outsideSkills = path.join(root, "symlink-target.md"), link = path.join(root, "skills/Link.md");
+    put(outsideSkills, skill("Linked", "follow existing lookup behavior", "3"));
+    fs.symlinkSync(outsideSkills, link);
+    assert.deepEqual(filestore.skillDetailsWithPaths(["Linked"]), [{
+      skill: filestore.skillGet("Linked"), path: filestore.knowledgeFilePath("skills", "Linked"),
+    }]);
+    assert.equal(filestore.skillDetailsWithPaths(["Linked"])[0].path, link);
+  }
+});
+
+test("bulk Skill lookup preserves read failures and does not validate unrelated details", t => {
+  const parent = path.resolve(".migration-test-work");
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, "skill-bulk-errors-"));
+  const previous = filestore.getStorePath();
+  t.after(() => { filestore.setStorePath(previous); fs.rmSync(root, { recursive: true, force: true }); });
+  const unrelated = path.join(root, "skills/a.md"), selected = path.join(root, "skills/b.md");
+  const later = path.join(root, "skills/z.md");
+  put(unrelated, "---\nname: Unrelated\nschema: invalid\nknowledgeId: invalid\n---\nnot selected\n");
+  put(selected, skill("Selected", "selected detail", "1"));
+  put(later, skill("Later", "not needed", "2"));
+  filestore.setStorePath(root);
+  const expected = filestore.skillGet("Selected");
+  const read = fs.readFileSync, failure = new Error("Injected Skill read failure");
+  let blocked = later;
+  fs.readFileSync = function(file, ...args) {
+    if (file === blocked) throw failure;
+    return read.call(this, file, ...args);
+  };
+  try {
+    assert.deepEqual(filestore.skillDetailsWithPaths(["Selected"])[0].skill, expected,
+      "Name discovery must not validate unrelated identities or read past the final selected name.");
+    blocked = unrelated;
+    assert.throws(() => filestore.skillGet("Selected"), error => error === failure);
+    assert.throws(() => filestore.skillDetailsWithPaths(["Selected"]), error => error === failure);
+    assert.deepEqual(filestore.skillDetailsWithPaths([]), []);
+  } finally { fs.readFileSync = read; }
+});
+
+test("unchanged full refresh checks the live worker before materializing document deltas", async t => {
+  const state = fs.mkdtempSync(path.join(process.cwd(), ".retrieval-reuse-fixture-"));
+  const python = retrievalTestPython(t);
+  const manager = new RetrievalWorkerManager(state, script, python, "0.3.0.dev2026100504");
+  t.after(async () => {
+    const file = path.join(state, "worker.json");
+    if (fs.existsSync(file)) {
+      const endpoint = JSON.parse(fs.readFileSync(file, "utf8"));
+      const response = await fetch(`http://127.0.0.1:${endpoint.port}/shutdown`, {
+        method: "POST", headers: { "X-PKM-Retrieval-Token": endpoint.token },
+      });
+      assert.equal(response.status, 200);
+      await wait(() => !fs.existsSync(file));
+    }
+    fs.rmSync(state, { recursive: true, force: true });
+  });
+  const original = snapshot([{ name: "Original", content: "original searchable evidence" }]);
+  await manager.sync(original);
+  await wait(async () => (await manager.status()).corpus_revision === original.corpus_revision);
+  Object.defineProperty(original.documents, "map", { configurable: true, value() {
+    assert.fail("An unchanged live revision must not normalize and hash every document again.");
+  } });
+  try { assert.deepEqual(await manager.sync(original), { mode: "reused", upserts: 0, deletes: 0 }); }
+  finally { delete original.documents.map; }
+
+  const peer = new RetrievalWorkerManager(state, script, python, "0.3.0.dev2026100504");
+  const changed = snapshot([{ name: "Replacement", content: "replacement searchable evidence" }]);
+  await peer.sync(changed);
+  await wait(async () => (await peer.status()).corpus_revision === changed.corpus_revision);
+  assert.deepEqual(await manager.sync(original), { mode: "delta", upserts: 1, deletes: 1 },
+    "A peer's revision change must invalidate reuse even on the original manager.");
+  await wait(async () => (await manager.status()).corpus_revision === original.corpus_revision);
+  assert.equal((await manager.search("original searchable evidence", 1)).hits[0].skill_id, "skill:Original");
+
+  fs.rmSync(path.join(state, "client-index.json"));
+  assert.equal((await manager.sync(original)).mode, "full",
+    "A matching worker alone cannot prove that the local index manifest is current.");
+});
+
+for (const lostAcknowledgement of [false, true]) {
+  test(`full refresh recovers an event generation ahead of its manifest after ${lostAcknowledgement ? "a lost acknowledgement" : "a rejected update"}`, async t => {
+    const state = fs.mkdtempSync(path.join(process.cwd(), ".retrieval-generation-fixture-"));
+    const manager = new RetrievalWorkerManager(state, script, retrievalTestPython(t), "0.3.0.dev2026100504");
+    t.after(async () => {
+      const file = path.join(state, "worker.json");
+      if (fs.existsSync(file)) {
+        const endpoint = JSON.parse(fs.readFileSync(file, "utf8"));
+        const response = await fetch(`http://127.0.0.1:${endpoint.port}/shutdown`, {
+          method: "POST", headers: { "X-PKM-Retrieval-Token": endpoint.token },
+        });
+        assert.equal(response.status, 200);
+        await wait(() => !fs.existsSync(file));
+      }
+      fs.rmSync(state, { recursive: true, force: true });
+    });
+    const input = revision => ({ corpus_revision: `generation-${revision}`, documents: [{
+      skill_id: "skill:recovery", source_id: "pkm://knowledge/knowledge_" + "8".repeat(24),
+      source_revision: String(revision), title: "Generation recovery", description: "",
+      body: `generation recovery ${revision}`, content_type: "skill", source_uri: "pkm://skills/recovery",
+      metadata: {}, provenance: { provider: "pkm" }, read_only: false, visibility: "available", links: [],
+    }] });
+    await manager.sync(input(1));
+    await wait(async () => (await manager.status()).corpus_revision === "generation-1");
+    const request = manager.request.bind(manager);
+    const failure = t.mock.method(manager, "request", async (endpoint, route, ...args) => {
+      if (route === "/update") {
+        if (lostAcknowledgement) await request(endpoint, route, ...args);
+        throw new Error("Injected index acknowledgement failure");
+      }
+      return request(endpoint, route, ...args);
+    });
+    await assert.rejects(manager.sync(input(2)), /Injected index acknowledgement failure/);
+    failure.mock.restore();
+    if (lostAcknowledgement) await wait(async () => (await manager.status()).corpus_revision === "generation-2");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "client-index.json"))).generation, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "index-events.json"))).generation, 2);
+    assert.equal((await manager.sync(input(3))).mode, "full", "Unknown intermediate worker state requires a canonical full snapshot.");
+    await wait(async () => (await manager.status()).corpus_revision === "generation-3");
+    assert.equal((await manager.status()).ready_generation, 3);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "client-index.json"))).generation, 3);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "index-events.json"))).generation, 3);
+    assert.equal((await manager.search("generation recovery", 1)).hits[0].skill_id, "skill:recovery");
+  });
+}
+
 test("first Skills sync initializes a real index without touching other areas and survives restart", async t => {
   const root = fs.mkdtempSync(path.join(process.cwd(), ".skills-first-fixture-"));
   const store = path.join(root, "store"), state = path.join(root, "state");

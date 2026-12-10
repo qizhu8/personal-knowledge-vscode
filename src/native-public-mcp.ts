@@ -12,6 +12,7 @@ import { createNativePublicStdio } from "./native-public-mcp-stdio.js";
 import type { DeploymentIntegrity } from "./deployment-integrity.js";
 import { originalPublicMcpContracts } from "./native-public-original-mcp-contracts.js";
 import { directModuleInstructions, directModuleTools } from "./native-public-mcp-module-tools.js";
+import { installedApplicationToolFilter } from "./optional-application-tools.js";
 
 type JsonObject = Record<string, any>;
 interface Contract {
@@ -226,10 +227,15 @@ export function createNativePublicFacade(backend: NativePublicBackend, options: 
   if (!selectedVariant) throw new Error("Unsupported native MCP admission combination.");
   const enabled = new Set(selectedVariant.names);
   const allowed = options.availability && new Set(options.availability.enabledOperationIds);
-  const availableLeaves = selectedCatalog.contracts.filter(contract => enabled.has(contract.transportName));
+  const installedTool = installedApplicationToolFilter();
+  const variantLeaves = selectedCatalog.contracts.filter(contract => enabled.has(contract.transportName));
+  const availableLeaves = variantLeaves.filter(contract => installedTool(contract.transportName));
   const leaves = availableLeaves.filter(contract => !allowed || allowed.has(contract.id));
-  const selectedAvailability = options.availability && (options.catalogProfile !== "original-full" || leaves.length !== availableLeaves.length) ? { ...selectedVariant,
-    revision: createHash("sha256").update(JSON.stringify([selectedVariant.revision, options.availability])).digest("hex"),
+  const distributionChanged = availableLeaves.length !== variantLeaves.length;
+  const selectedAvailability = distributionChanged
+    || options.availability && (options.catalogProfile !== "original-full" || leaves.length !== availableLeaves.length) ? { ...selectedVariant,
+    revision: createHash("sha256").update(JSON.stringify([selectedVariant.revision, options.availability,
+      ...(distributionChanged ? [availableLeaves.map(contract => contract.id)] : [])])).digest("hex"),
   } : selectedVariant;
   const byId = new Map(leaves.map(contract => [contract.id, contract]));
   const hybrid = (options.toolSurface ?? (options.catalogProfile === "original-full" ? "hybrid" : "compact")) === "hybrid";

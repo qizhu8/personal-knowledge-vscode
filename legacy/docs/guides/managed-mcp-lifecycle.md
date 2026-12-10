@@ -1,12 +1,279 @@
 # Managed PKM MCP generations
 
+## Portable operator preparation
+
+Native stopped/drained operator review may call
+`mcp/mcp-generation-preparation.prepareManagedMcpGeneration` without VS Code:
+
+```ts
+await prepareManagedMcpGeneration({
+  extensionPath, knowledgeRoot, directory, python, storageDirectory,
+  features: {
+    enabledFeatureDomains: ["knowledge", "automation", "skillRouter"],
+    enabledApplications: [], installedApplications: [],
+  },
+  assertCurrent,
+  // runtimeMaintenance: optional reviewed maintenance-marker path
+});
+```
+
+Paths are explicit absolute paths. Root, extension and storage directories must
+already exist and be canonical; the managed directory must be empty or contain
+a readable qualified generation. Application lists select reviewed subsets of
+`research`, `retrieval` and `skill-router`; enabled applications must be installed.
+The native function `assertCurrent()` must verify the original operator review,
+all stopped/drained participants, source binding and reviewed Python throughout
+preparation. It is not a public MCP operation or automatic startup repair.
+
+The helper validates Python 3.10+ using a bounded isolated `-I -S -B` version probe,
+holds the exclusive Root fence and existing cross-process generation lock,
+stages the same full generated server/runtime as VS Code, and publishes real
+manifests and launcher pointers. It returns
+`{directory, serverPath, configSnippet, manifest, pythonVersion}`.
+There is no dependency installation, business dispatch, MCP owner startup,
+profile enrollment or client-configuration edit. Writes are confined to the
+managed generation/code/control directory; Root action/workspace/toolchain
+settings are **not** synchronized. Existing VS Code generation retains its
+host-owned action-settings synchronization. Preparation does not grant custody,
+resolve UNKNOWN, rebind an existing gateway journal, or qualify interpreter
+dependencies; those require their separate explicit admission/review.
+The exclusive fence establishes the existing reentrant writer scope, so
+`assertCurrent()` may call real managed-session enrollment/discovery guards
+which use shared writer scopes. They reuse the held exclusive fence; a caller
+already holding only a shared scope cannot implicitly upgrade to exclusive.
+
 Run `npm run test:mcp-lifecycle` to build coherent bundles and execute the
 generated-runtime/Chat connector Node tests plus real FastMCP concurrency tests.
 The fixtures use the shared dev venv `~/pkm-envs/personal-knowledge-vscode-dev` (see `tests/dev-paths.js`) and a `python` on PATH with
 FastMCP available. All server instances and generations belong to isolated test
 directories; this command does not upgrade or reconnect production clients.
 
-## Native runtime hot switching (Linux, opt-in)
+## Host-owned runtime generation switching
+
+The admitted compatibility owner selects an exact `{ generation, runtimeBuild }`,
+not an Original/bundled-version mode. `status()` reports the active version,
+prepared `candidates`, and the host's available verified payload inventory.
+`prepareGeneration(identity)` verifies a candidate before `approveSwitch(snapshot,
+identity)` can commit it. The snapshot pins both the old identity and its selection
+revision. Any prepared generation can be selected again for rollback.
+
+The native host may configure `runtimePayloads` before owner startup. Each entry
+pins an extension payload's inventory digest, version, generation, catalog version
+`1`, and storage contract `original/v1`. The executable comes only from the
+host-pinned real payload verifier, never from an MCP request's factory or allow
+flag. Candidates must preserve the complete connected MCP catalog and the same
+canonical business backend; this mechanism does not migrate or roll back storage.
+An authenticated native host may also call `registerRuntimePayload(descriptor)`
+on the existing manager. Registration accepts only complete, verified,
+content-addressed artifacts in the owner's retained-artifact directory, with
+exact package/payload digests. Native peer registration requires its correlated
+private host callback; external MCP peers cannot register or select generations.
+Registration prepares the complete catalog on current participants before
+publishing approval. A failed candidate leaves the old selection usable.
+
+The normal native route retains its shipped runtime and registers it with an
+existing compatible owner when connecting, without changing client MCP
+configuration. The underlying canonical business-generation/build binding must
+still match; installing code is not permission to rebind a different business
+authority. Retained payload pins distinguish package/payload version from the
+runtime's actual observed version and gateway build identity.
+
+Preparation failures leave the old selection usable. Commit verifies all admitted
+participants are idle and certain; background work, in-flight operations, UNKNOWN
+outcomes, missing relays and failed authority guards prevent handoff. Existing
+connections retain their sessions, refresh the exact generation/catalog
+acknowledgment, and never replay an effect. The original owner's denial policy
+also applies to every peer's business admission.
+Private `observeBusinessWork` and `onBusinessUncertain` owner capabilities can
+couple every peer to the account owner's real work/drain authority. UNKNOWN
+notification requires actual backend dispatch, not a rejected request or failed
+candidate preparation. These are native functions, never RPC authorization flags.
+An unreserved external join that was verified idle keeps its new backend private
+until preparation, participant verification and response construction complete.
+If the connection closes first, the owner does not publish relay credentials or
+replay the join. It finishes owner-controlled startup, verifies zero outstanding
+or uncertain work, actually closes owned backends and records an explicit
+`external-join-failed-before-relay-publication` participant terminal with
+`relayPublished: false`. This also covers cancellation after durable participant
+admission or client process exit during startup. The terminal does not claim
+process drain. Native/reserved participants, declared background work,
+uncertain startup, failed backend drain or failed audit retain shared inhibition.
+This cancellation path cannot repair an already inhibited owner.
+
+The separate owner-private `onOwnerUncertain(reason)` notification covers shared
+owner inhibition, including journal publication, participant/custody failure and
+uncertain shutdown. It fires at most once per owner, independently of whether a
+business request was dispatched. Known busy/peer close refusals and transient
+freshness refusals do not trigger it. A notification failure cannot grant clean
+custody or suppress recovery inhibition.
+
+`joinCurrentCompatibilityGatewayPeer(root, host)` snapshots the private live owner
+descriptor and joins using its exact pins. It never acquires cold custody.
+`inspectCurrentCompatibilityGatewayOwner(root)` reveals only the verified service
+ID. Historic custody descriptors and recovery receipts retain their original
+schemas and fields; they are not rewritten as new authority evidence.
+
+Previously reviewed stable CLI launchers refresh their private payload pointer
+after a verified route launch or committed switch, without rewriting client
+configuration. Publication failures are reported separately as `publicationError`;
+they do not pretend a committed switch was rolled back.
+
+### Recovering an existing Copilot conversation
+
+The account-native client registers `personalKnowledge.pkm` before the account
+activation path returns. Discovery obtains `public-mcp-definition` from the
+admitted account owner; the thin client never chooses a runtime, grants public
+access or starts a second business owner. The owner returns only its reviewed
+stable command, Root and read-only/writable scope after a live accepting-state
+check. Disabled or unreviewed public MCP publishes no definition. Existing
+`manual-user` registrations are not taken over; Root, binding and trust are
+rechecked after asynchronous discovery. `PKM: Start PKM MCP` resolves this same
+definition through the normal VS Code MCP controls.
+
+Legacy direct launchers still refuse live shared custody. Newly generated
+launchers identify `PKM_STABLE_ENTRY_REQUIRED` and give supported migration
+instructions rather than silently spawning another owner. Installing a new
+extension does not rewrite a frozen business generation or automatically replace
+an already-open conversation's effective configuration.
+
+The user MCP document is not necessarily the effective configuration of an
+already-open conversation. VS Code can contribute a synchronized plugin definition
+that still names an older Python launcher or installation-specific entry.
+`copilot mcp get pkm --json` checks user configuration; a successful fresh SDK
+connection does not prove that the existing conversation uses that definition.
+Inspect only the affected server's configuration and provenance, without printing
+other servers' credentials.
+
+After reviewing and persisting the stable launch, an admitted Copilot SDK host can
+replace just the current conversation's PKM connection:
+
+```typescript
+await session.rpc.mcp.restartServer({
+  serverName: "pkm",
+  config: reviewedStableConfiguration,
+});
+```
+
+Use the complete reviewed local configuration, preserving its access scope and
+tool selection. This is a session-scoped replacement, not a persistent user
+configuration update or a backend generation switch. Normal host permissions and
+MCP trust checks still apply. Do not edit synchronized plugin snapshots, bypass
+custody in the old launcher, restart another window, or treat a refused host
+operation as permission to use a private control channel.
+
+The SDK control method need not appear as a model-callable tool. A host that
+supports Copilot SDK extensions can provide the live current-session handle
+through `joinSession()` from `@microsoft/copilot-sdk/extension`. Follow that
+host's extension-authoring guide and normal admission checks; a temporary helper
+can expose only the reviewed PKM replacement above. Use a scope supported by the
+host, retain normal tool permissions, and refuse an absent or disabled server.
+Do not install an extension globally merely to reach another conversation: each
+affected conversation must use its own live session handle. An explicitly
+refused replacement, including an owned-installation configuration restriction,
+is not permission to bypass ownership checks.
+
+Verify discovery and actual reads through the original conversation's PKM tools,
+then repeat them after removing any temporary recovery extension. The facade
+inventory excludes the relay-local connection-status tool; the operation catalog
+must be paged separately. Check actual `connected`/`accepting` state, generation
+acknowledgment and uncertainty, rather than only counting tools. Keep historical
+UNKNOWN receipts unchanged and never replay a write to test reconnection.
+
+A verified transient participant-freshness refusal is not a broken transport.
+The owner reports `action-required`, `acceptingNewCalls: false` and an exact
+`STALE_PARTICIPANT` / `not-committed` / `retryable: true` admission refusal. With no
+uncertain calls, the relay retains its enrollment and reports that non-accepting
+service state until a verified probe succeeds; business admission remains closed
+during the refusal. Other failures retain bounded reconnect and fail-closed
+behavior. Reviewed Python executables are rehashed when their device, inode,
+size, nanosecond mtime or ctime changes, not for every unchanged health probe;
+the reviewed path, digest and environment are still checked.
+
+`runtime-selection.json` is a separate, owner-controlled, fsynced selection
+journal. It records approved artifact pins and the exact selected generation.
+A clean owner shutdown marks it clean only after participants and operations
+drain; a new owner verifies and restores that selection before accepting calls.
+Missing or changed selected artifacts, changed canonical authority, interrupted
+commits, active/UNKNOWN journals, and corrupt journal contents block startup:
+there is no canonical or older-version fallback.
+
+Custody-only crash recovery does **not** make an interrupted selection clean.
+The journal remains inhibited unless the operator separately confirms the exact
+published canonical selection. The owner-private recovery API accepts that
+decision only for an unchanged `active` canonical-business record, matching
+business pins, dead producers and settled operation evidence. It preserves the
+original journal bytes and every rollback candidate in the custody archive,
+then publishes a distinct `recovered` state bound to the exact audit bytes.
+This is not a clean-shutdown receipt. Changed audits, interrupted `switching`,
+noncanonical selections and unresolved operations remain refused, even if an
+UNKNOWN abandonment was separately approved. The next owner still validates
+the original business and retained artifacts; no fallback is selected.
+No automatic UNKNOWN relabeling is provided. Retained artifacts are bounded to 32 registered
+generations; there is no automatic garbage collection or arbitrary-directory
+registration API. Old artifacts must remain available for rollback.
+
+An authenticated **external MCP** participant whose exact pinned process is
+proved dead may be retired without fencing the account owner, but only when
+owner-held execution evidence shows no in-flight or uncertain work, no declared
+background work, and no generation preparation or switch. The owner first
+blocks that participant's admission, then actually drains its backends. Only a
+confirmed backend drain permits a durable participant terminal with the original
+process pin and an explicit abnormal-retirement audit. This does not infer a
+clean client shutdown, complete an unknown operation, or replay a request.
+Concurrent probes share the same retirement; any drain or audit failure still
+fences the owner. Native-window crashes, background work, UNKNOWN work, and
+unverifiable process identities retain the original fail-closed behavior.
+This rule cannot clear an already inhibited production owner or its journals.
+
+Account-client acceptance must separately cover the native hierarchy and exact
+item commands, panel read/edit paths, Chat, and MCP disconnect/reconnect while
+the owner remains usable. MCP tool discovery alone is not extension acceptance.
+The account-native tree reads canonical inventories through IPC; it must never
+start a native filesystem business owner or replace an owner error with fake
+content. Read-only application support must not be reported as full feature
+parity.
+
+Native account owners may use `route.prepareInProcessOwner(host)` after their
+genuine profile/HWA admission. It retains and verifies the runtime, acquires the
+normal Root fence, requires real owner custody, and creates the manager in that
+same process. It starts no alternate headless owner and exposes no JSON allow
+flag. Constructor `writable` defaults to `true`; reviewed read-only owners must
+pass `false`, which also refuses writable external peers.
+
+The in-process account owner uses the existing service-owner model: it creates
+no Workbench/Chat member and accepts no confirmation callback. Its returned
+`status()` reports service readiness, selection and aggregate work, not a fictional
+UI connection or observed runtime version. Its native handle provides only
+status, idle inspection, close and fail-closed shutdown. Actual authenticated
+native peers must join, enroll their real relays and confirm selection/rollback;
+the account process and external MCP peers cannot grant that approval. Last-peer
+departure does not stop the account-owned service; the account lifecycle explicitly
+drains and closes it.
+Same-process ownership resolves and pins the native host's already-reviewed
+`runtime/next-payload-verifier` module. It does not execute or authorize the
+control-directory verifier copy used by independent child-service bootstrap.
+Candidate payloads still require full verification and the original private
+payload-authorization capability before import.
+
+The public gateway intentionally retains the hybrid wire contract: nine
+discovery/lifecycle tools plus admitted content aliases from `directModuleTools`;
+the stdio relay additionally exposes `mcp_connection_status`. Capability
+operations are not all eagerly published as tool-name aliases. Enumerate the
+complete admitted operation catalog with paginated `capabilities_list` under
+`mcp.tool`, inspect exact schemas with `capabilities_describe`, and dispatch
+through `capability_read` or `capability_call` with `version: 1`.
+`capabilities_inventory` inventories the facade's exposed tools, not all
+operations or the relay-local connection-status tool.
+
+Core exposes authenticated native joining through
+`joinCurrentCompatibilityGatewayPeer(root, host)`, including runtime registration,
+preparation and reviewed switching. This is not yet an account-specific extension
+control adapter: the extension compatibility route excludes managed-writer Roots.
+External MCP restoration therefore does not imply that account-owned services
+have a wired native UI upgrade/rollback path. No approval or cold-acquisition
+bypass is provided.
+
+## Historical independently staged runtime switching (Linux, opt-in)
 
 Run **PKM: Enable MCP Runtime Hot Switching** once and confirm the window reload.
 This profile then owns the native `pkm` MCP process behind its stdio bridge.

@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 const assert = require("assert");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
+const { createRequire } = require("node:module");
 const { execFileSync } = require("child_process");
 
 const repositoryRoot = path.resolve(process.env.PKM_TEST_EXTENSION_PATH || path.join(__dirname, ".."));
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-mcp-stdio-smoke-"));
+const root = fs.mkdtempSync(path.join(__dirname, ".pkm-mcp-stdio-smoke-"));
 
 try {
   const source = fs.readFileSync(path.join(repositoryRoot,
-    process.env.PKM_TEST_EXTENSION_PATH ? "dist/mcp/mcp.js" : "src/mcp/mcp.ts"), "utf8");
+    process.env.PKM_TEST_EXTENSION_PATH ? "dist/mcp/mcp-generation-files.js" : "src/mcp/mcp-generation-files.ts"), "utf8");
+  const versionsSource = fs.readFileSync(path.join(repositoryRoot,
+    process.env.PKM_TEST_EXTENSION_PATH ? "dist/mcp/mcp-generation-versions.js" : "src/mcp/mcp-generation-versions.ts"), "utf8");
   const match = /fs\.writeFileSync\(serverPy, `([\s\S]*?)`\);\s+fs\.writeFileSync\(reqTxt/.exec(source);
   assert(match, "could not extract generated unified MCP server template");
   const componentVersions = Object.fromEntries(["RECIPE_MCP_VERSION", "AGENT_SESSION_MCP_VERSION"].map(name => {
-    const version = new RegExp(`${name}\\s*=\\s*["']([^"']+)["']`).exec(source);
+    const version = new RegExp(`${name}\\s*=\\s*["']([^"']+)["']`).exec(versionsSource);
     assert(version, `could not extract ${name}`);
     return [name, version[1]];
   }));
@@ -28,6 +30,7 @@ try {
   fs.mkdirSync(store, { recursive: true });
 
   const render = new Function(
+    "require",
     "exports",
     "UNIFIED_MCP_VERSION",
     "KNOWLEDGE_MCP_VERSION",
@@ -38,10 +41,12 @@ try {
     "subscriptionCacheFwd",
     "retrievalStateFwd",
     "environmentsRegistryFwd",
-    "context",
+    "options",
+    "mcp_generation_versions_1",
     `return \`${match[1]}\`;`,
   );
   const server = render(
+    createRequire(path.join(repositoryRoot, "dist/mcp/mcp.js")),
     { UNIFIED_MCP_VERSION: "stdio-test" },
     "stdio-test",
     "knowledge-test",
@@ -52,7 +57,9 @@ try {
     subscriptionCache.replaceAll("\\", "/"),
     retrievalState.replaceAll("\\", "/"),
     environmentsRegistry.replaceAll("\\", "/"),
-    { extensionPath: repositoryRoot },
+    { extensionPath: repositoryRoot, features: { enabledApplications: ["research", "retrieval", "skill-router"] } },
+    { UNIFIED_MCP_VERSION: "stdio-test", KNOWLEDGE_MCP_VERSION: "knowledge-test", CHAT_MCP_VERSION: "chat-test",
+      RECIPE_MCP_VERSION: "recipe-test", AGENT_SESSION_MCP_VERSION: "agent-session-test" },
   );
   fs.writeFileSync(path.join(moduleDirectory, "server.py"), server);
   fs.writeFileSync(

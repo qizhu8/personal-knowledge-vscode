@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile, chmod, unlink, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -13,6 +14,29 @@ import { SharedRelayConnection } from "../dist/shared-relay-connection.js";
 const hash = value => createHash("sha256").update(value).digest("hex");
 const value = result => result.structuredContent ?? JSON.parse(result.content[0].text);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+test("missing relay admission fails with safe recovery instructions and no credential disclosure", () => {
+  for (const missing of ["all", "origin", "serviceId", "token"]) {
+    const env = { ...process.env, PKM_SHARED_ORIGIN: "http://127.0.0.1:1",
+      PKM_SHARED_SERVICE_ID: "synthetic-service", PKM_SHARED_TOKEN: "SYNTHETIC_PRIVATE_RELAY_TOKEN" };
+    for (const name of ["PKM_RELAY_RENDEZVOUS", "PKM_RELAY_SCOPE"]) delete env[name];
+    for (const [field, variable] of Object.entries({
+      origin: "PKM_SHARED_ORIGIN", serviceId: "PKM_SHARED_SERVICE_ID", token: "PKM_SHARED_TOKEN",
+    })) if (missing === "all" || missing === field) delete env[variable];
+    const result = spawnSync(process.execPath, [resolve("dist/compatibility-gateway-relay.js")], {
+      env, encoding: "utf8", timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "", "Startup errors must not corrupt the MCP protocol on stdout.");
+    for (const instruction of ["Verified host relay launch required.", "PKM: Start PKM MCP",
+      "Developer: Reload Window", "reconnect this MCP server", "start a new agent session",
+      "PKM: Register Copilot CLI MCP (User)", "check_version", "stop retrying",
+      "Do not invent or copy private tokens, edit lock/owner files, or bypass verification."])
+      assert(result.stderr.includes(instruction), `Missing recovery instruction: ${instruction}`);
+    assert(!result.stderr.includes("SYNTHETIC_PRIVATE_RELAY_TOKEN"));
+  }
+});
+
 async function until(observe) {
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -45,7 +69,7 @@ async function fixture(t) {
     const dispatchGeneration = { selectionRevision: randomUUID(), generation: randomUUID(),
       runtimeBuild: hash(label), catalogSha256: hash(JSON.stringify(tools)) };
     const acknowledged = new Set();
-    let hold, held, effects = 0, closed = false, enrollmentBusy = false;
+    let hold, held, effects = 0, closed = false, enrollmentBusy = false, healthPhase = "accepting", admissionRefusal;
     const enrollments = [];
     const server = createServer(async (req, res) => {
       const chunks = [];
@@ -87,13 +111,17 @@ async function fixture(t) {
         await new Promise(resolve => { hold = resolve; });
       }
       const result = input.name.startsWith("mcp_lifecycle_")
-        ? { schema: "pkm.mcp.lifecycle/v1", phase: "accepting", inFlight: 0, uncertainCalls: 0 }
+        ? { schema: "pkm.mcp.lifecycle/v1", phase: healthPhase, acceptingNewCalls: healthPhase === "accepting",
+          inFlight: 0, uncertainCalls: 0, ...(admissionRefusal ? { admissionRefusal } : {}) }
         : { label, effects };
+      if (input.name.startsWith("mcp_lifecycle_")) healthPhase = "accepting";
       send(200, { result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result }, dispatchGeneration });
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const binding = { origin: `http://127.0.0.1:${server.address().port}`, serviceId, token };
     const result = { binding, calls, enrollments, set enrollmentBusy(value) { enrollmentBusy = value; },
+      set healthPhase(value) { healthPhase = value; },
+      set admissionRefusal(value) { admissionRefusal = value; },
       get effects() { return effects; }, get held() { return held; }, release: () => hold?.(),
       async close() { if (!closed) { closed = true; server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } } };
     services.push(result); return result;
@@ -141,6 +169,39 @@ test("unchanged real stdio MCP session reconnects to a new authenticated service
   assert(!log.includes(first.binding.token)); assert(!log.includes("private-original"));
 });
 
+test("six recovered outages on the same publication each receive a fresh bounded retry budget", async t => {
+  const f = await fixture(t), service = await f.service("same-publication");
+  const publication = publishRelayRendezvous(f.directory, f.scope, service.binding);
+  const connection = new SharedRelayConnection(service.binding, { filename:publication.filename, scope:f.scope }, 50);
+  await connection.start(); f.retain(connection);
+  for (let cycle = 1; cycle <= 6; cycle++) {
+    service.healthPhase = "draining";
+    await until(() => connection.snapshot().phase === "connected" && connection.snapshot().reconnects === cycle);
+    assert.equal(connection.snapshot().uncertainCalls, 0);
+    assert.equal(connection.snapshot().automaticReplay, false);
+  }
+  assert.equal(service.enrollments.length, 7);
+  assert.equal(service.effects, 0);
+});
+
+test("verified temporary participant freshness refusal does not discard or re-enroll the live relay", async t => {
+  const f = await fixture(t), service = await f.service("freshness-pending");
+  const publication = publishRelayRendezvous(f.directory, f.scope, service.binding);
+  const connection = new SharedRelayConnection(service.binding, { filename: publication.filename, scope: f.scope }, 50);
+  await connection.start(); f.retain(connection);
+  service.admissionRefusal = { code: "STALE_PARTICIPANT", effect: "not-committed", retryable: true };
+  service.healthPhase = "action-required";
+  await until(() => connection.snapshot().service.phase === "action-required");
+  assert.equal(connection.snapshot().phase, "connected");
+  assert.equal(connection.snapshot().reconnects, 0);
+  assert.equal(service.enrollments.length, 1);
+  await until(() => connection.snapshot().service.phase === "accepting");
+  assert.equal(connection.snapshot().uncertainCalls, 0);
+  assert.equal(service.effects, 0);
+  service.admissionRefusal = { code: "STALE_PARTICIPANT", effect: "not-committed", retryable: false };
+  service.healthPhase = "action-required";
+  await until(() => connection.snapshot().reconnects === 1);
+});
 test("an explicit non-committed business refusal preserves the actual MCP session for subsequent authorized work", async t => {
   const f = await fixture(t), service = await f.service("same-service");
   const publication = publishRelayRendezvous(f.directory, f.scope, service.binding);

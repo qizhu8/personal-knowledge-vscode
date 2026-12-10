@@ -1,4 +1,15 @@
 const assert = require("assert");
+if (process.env.PKM_CHAT_TEST_BUILD) {
+  const Module = require("module"), path = require("path");
+  const resolve = Module._resolveFilename, sharedDist = path.resolve(__dirname, "../dist");
+  Module._resolveFilename = function(request, parent, ...rest) {
+    const candidate = request.startsWith(".") && parent ? path.resolve(path.dirname(parent.filename), request) : request;
+    if (candidate.startsWith(sharedDist + path.sep))
+      request = path.resolve(process.env.PKM_CHAT_TEST_BUILD, candidate.slice(sharedDist.length + 1));
+    return resolve.call(this, request, parent, ...rest);
+  };
+}
+if (!process.argv.includes("--loop-checkpoints-only") && !process.argv.includes("--tool-loop-only") && !process.argv.includes("--native-continuation-only") && !process.argv.includes("--native-completion-only")) {
 const hostLoad = require("child_process").spawnSync(process.execPath, ["-e", `
   const assert = require("assert");
   const Module = require("module");
@@ -16,15 +27,16 @@ const hostLoad = require("child_process").spawnSync(process.execPath, ["-e", `
   assert.strictEqual(navigatorReads, 0);
   const { ApiChatView } = require(${JSON.stringify(require.resolve("../dist/chat/api-chat-view"))});
   let pong;
-  ApiChatView.prototype.handle.call({
+  ApiChatView.prototype.handle.call(Object.assign(Object.create(ApiChatView.prototype), {
     disposed: false,
     view: { webview: { postMessage: message => { pong = message; } } },
     initialize() { throw new Error("Heartbeat must not initialize or access Chat storage"); },
-  }, { type: "hostHealth", id: "fixture-ping" }).then(() => {
+  }), { type: "hostHealth", id: "fixture-ping" }).then(() => {
     assert.deepStrictEqual(pong, { type: "hostHealth", id: "fixture-ping" });
   }).catch(error => { console.error(error); process.exitCode = 1; });
 `], { encoding: "utf8", timeout: 10_000 });
 assert.strictEqual(hostLoad.status, 0, hostLoad.stderr || String(hostLoad.error || "Chat module failed to load in the extension host"));
+}
 const { streamApiChat, decodeChatImage, toolBudgetSummary, chatToolRoundBudgetNotice } = require("../dist/chat/api-chat-client");
 const { ApiChatStore, agentSessionOrigin, apiChatStatus, apiChatDiagnostics, apiChatHarnessSnapshot, apiChatSessionDiagnostics, apiChatContextSummary } = require("../dist/chat/api-chat-store");
 const { ChatBudgetExceededError, modelProfiles, validateBudget, estimateInputTokens, estimateCost, assertModelAvailable, checkReportedOutput, parseThinkingBudget } = require("../dist/chat/api-chat-models");
@@ -33,6 +45,7 @@ const crypto = require("crypto");
 const os = require("os");
 const path = require("path");
 const vm = require("vm");
+const { chatControllerRuntime } = require("./fixtures/chat-controller-runtime");
 
 const encoder = new TextEncoder();
 function events(chunks) {
@@ -51,14 +64,28 @@ const base = {
   messages: [{ role: "user", content: "Hello" }], signal: new AbortController().signal,
 };
 
-if (process.argv.includes("--copilot-sdk-only")) {
+if (process.argv.includes("--native-completion-only")) {
+  testNativePublicCompletion().then(() => console.log("Native public request completion evidence tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--native-continuation-only")) {
+  (async () => { await testNativePublicCompletion(); await testNativeContinuation(); await testVscodeModels(); })()
+    .then(() => console.log("Native continuation and existing native transport regression tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--loop-checkpoints-only")) {
+  testLoopCheckpoints().then(() => console.log("Exact loop checkpoint/restore tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--tool-loop-only")) {
+  (async () => { await testLoopCheckpoints(); await testToolLoop(); })()
+    .then(() => console.log("Tool-loop and exact checkpoint regression tests passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--copilot-sdk-only")) {
   testCopilotSdkChannel().then(() => console.log("Copilot SDK transport and context budget tests passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--library-only")) {
   testCrossProcessStore().then(() => console.log("Chat library mutation, batch and cross-process tests passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--transports-only")) {
-  (async () => { await testVscodeModels(); await testCopilotSdkChannel(); await testToolLoop(); })()
+  (async () => { await testNativePublicCompletion(); await testNativeContinuation(); await testVscodeModels(); await testCopilotSdkChannel(); await testToolLoop(); })()
     .then(() => console.log("HTTP, native and SDK transport tests passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--native-tools-only")) {
@@ -69,6 +96,9 @@ if (process.argv.includes("--copilot-sdk-only")) {
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--host-writer-only")) {
   testController().then(() => console.log("Chat host-writer admission test passed."))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+} else if (process.argv.includes("--memory-controller-only")) {
+  testController().then(() => console.log("Integrated Chat controller Memory tests passed."))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else if (process.argv.includes("--model-source-only")) {
   testController().then(() => console.log("Connected native and SDK Chat source-isolation tests passed."))
@@ -270,7 +300,7 @@ else (async () => {
     const foreignQueueContext = captureExecutionContext(require("crypto").randomUUID(), [], contextRoot, true, "protective");
     const foreignQueuedInput = { id: require("crypto").randomUUID(), text: "From another window", mode: "task", executionContext: foreignQueueContext };
     const staleViewerChat = contextViewer.load(queuedChat.id, false);
-    contextViewer.enqueueInput(staleViewerChat, foreignQueuedInput);
+    const persistedForeignInput = contextViewer.enqueueInput(staleViewerChat, foreignQueuedInput).queuedInputs[0];
     contextViewer.enqueueInput(staleViewerChat, foreignQueuedInput);
     assert.strictEqual(contextViewer.load(queuedChat.id, false).queuedInputs.length, 1, "duplicate foreign delivery must be idempotent");
     assert.throws(() => contextViewer.enqueueInput(staleViewerChat, { ...foreignQueuedInput, text: "Retargeted text" }), /different text or execution context/);
@@ -289,7 +319,7 @@ else (async () => {
     queuedChat.messages[0].content += " output";
     contextStore.save(queuedChat);
     assert.strictEqual(contextViewer.load(queuedChat.id, false).messages[0].content, "partial output");
-    assert.deepStrictEqual(queuedChat.queuedInputs, [foreignQueuedInput], "active output must preserve concurrently submitted work");
+    assert.deepStrictEqual(queuedChat.queuedInputs, [persistedForeignInput], "active output must preserve concurrently submitted canonical work");
     const secondForeignInput = { ...foreignQueuedInput, id: require("crypto").randomUUID(), text: "Second foreign task" };
     contextViewer.enqueueInput(staleViewerChat, secondForeignInput);
     contextStore.assertRunnable(queuedChat, queuedChat.progress.attemptId, executionContext);
@@ -647,6 +677,8 @@ else (async () => {
   } finally { clearTimeout(controllerTimeout); }
   await testCrossProcessStore();
   await testAcceptanceIsolation();
+  await testNativePublicCompletion();
+  await testNativeContinuation();
   await testVscodeModels();
   await testCopilotSdkChannel();
   await testToolLoop();
@@ -827,9 +859,14 @@ function testControlRegistration(directory) {
     exports: registered, console,
     require: name => {
       if (name === "vscode") return vscode;
-      if (["fs", "path", "crypto", "os"].includes(name)) return require(name);
+      if (name === "./chat-controller-runtime") return {
+        requireNativeChatHost: () => vscode,
+        nativeChatControllerRuntime: () => chatControllerRuntime(vscode, { knowledgeRoot: () => root }),
+      };
+      if (["fs", "path", "crypto", "os", "async_hooks"].includes(name)) return require(name);
       if (name.endsWith("/filestore")) return { getStorePath: () => root };
       if (name === "./agent-control") return require("../dist/chat/agent-control");
+      if (name === "./chat-text-projection") return require("../dist/chat/chat-text-projection");
       if (name === "../chatroom/portal-runtime") return require("../dist/chatroom/portal-runtime");
       if (name === "./api-chat-shell") {
         const shell = {};
@@ -837,6 +874,7 @@ function testControlRegistration(directory) {
           exports: shell, console,
           require: dependency => {
             if (dependency === "vscode") return vscode;
+            if (dependency === "./chat-controller-runtime") return { requireNativeChatHost: () => vscode };
             if (["fs", "path", "crypto", "os"].includes(dependency)) return require(dependency);
             if (dependency.endsWith("/filestore")) return { getStorePath: () => root };
             if (dependency === "./agent-control") return require("../dist/chat/agent-control");
@@ -931,8 +969,14 @@ async function testController() {
         });
         return mcp;
       }
-      if (parent?.filename.endsWith("api-chat-view.js") && name === "../mcp/mcp") {
-        return { ...originalLoad.call(this, name, parent, ...rest), mcpServerDefinitionData: () => ({ command: "fixture", args: [] }) };
+      if (parent?.filename.endsWith("api-chat-view.js") && name === "./chat-native-capabilities") {
+        const capabilities = originalLoad.call(this, name, parent, ...rest);
+        const mcp = require("../dist/mcp/mcp");
+        require("../dist/chat/persona-profile-ui");
+        require("../dist/chat/api-chat-acceptance");
+        return { ...capabilities, managedMcpServerDirectory: mcp.managedMcpServerDirectory,
+          warmMcpPythonProbes: mcp.warmMcpPythonProbes,
+          mcpServerDefinitionData: () => ({ command: "fixture", args: [] }) };
       }
       if (parent?.filename.endsWith("api-chat-view.js") && name === "../knowledge/filestore" || parent?.filename.endsWith("knowledge-reader.js") && name === "../knowledge/filestore") return { getStorePath: () => discoveryRoot, noteList: () => [{ title: "Selected memory", slug: "note", content: "memory" }], noteGet: () => ({ content: "memory snapshot" }), skillList: () => [{ name: "Selected skill" }], skillGet: () => ({ content: "pkm skill snapshot" }),
         paperList: () => [{ title:"Selected research", slug:"research" }],
@@ -944,7 +988,8 @@ async function testController() {
       if (parent?.filename.endsWith("knowledge-reader.js") && name === "../workflows/recipe-filesystem-store") return { RecipeFilesystemStore: class { list() { return { recipes: [{ recipeId: "recipe_fixture", name: "Selected Recipe", revision: 3, executableDigest: "a".repeat(64), definition: { spec: { nodes: [{ nodeId: "inspect", instructions: "Read actual evidence" }] } } }] }; } } };
       if (name === "vscode") return {
         commands: { executeCommand: async () => {} }, QuickPickItemKind: { Separator: -1 }, ProgressLocation: { Notification: 15 }, FileSystemError: MockFileSystemError,
-        Uri: { joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts), path: path.join(uri.fsPath, ...parts) }) },
+        Uri: { file: require("vscode-uri").URI.file,
+          joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts), path: path.join(uri.fsPath, ...parts) }) },
         LanguageModelTextPart: class {}, CancellationTokenSource: class { constructor() { this.token = {}; } cancel() { this.token.cancelled = true; } dispose() {} },
         lm: { tools: registeredTools, invokeTool: async (name, options) => { nativeInvocations.push({ name, options }); return { content: [] }; } },
         window: {
@@ -972,13 +1017,37 @@ async function testController() {
       }
       return loaded;
     };
+    pickerHost = require("vscode");
+    const nativeRuntime = chatControllerRuntime(pickerHost, {
+      knowledgeRoot: () => discoveryRoot,
+      memoryPython: () => require("../dist/mcp/mcp").detectMcpPython(),
+    });
     delete require.cache[require.resolve("../dist/chat/api-chat-view")];
     const { ApiChatView } = require("../dist/chat/api-chat-view");
+    if (process.argv.includes("--memory-controller-only")) {
+      nativeClient = require("../dist/chat/api-chat-vscode");
+      originalNativeDiscovery = nativeClient.discoverVscodeModels;
+      originalNativeStream = nativeClient.streamVscodeChat;
+      const models = [
+        { id: "current-native", name: "Current model", vendor: "copilot", maxInputTokens: 8192,
+          capabilities: { toolCalling: true, imageInput: true } },
+        { id: "next-native", name: "Next model", vendor: "copilot", maxInputTokens: 16384,
+          capabilities: { toolCalling: true, imageInput: true } },
+      ];
+      class MemoryChatView extends ApiChatView {
+        constructor(context, retrieval, prepareMcp, selectGateway, runtime = nativeRuntime) {
+          super(context, retrieval, prepareMcp, selectGateway, runtime);
+        }
+      }
+      await require("./test-chat-memory-controller")(MemoryChatView, context, nativeClient, models);
+      return;
+    }
     const streamFlush = Object.create(ApiChatView.prototype);
     const streamChats = [{ id: "one" }, { id: "two" }];
     const streamSaves = [];
     let streamRefreshes = 0;
     Object.assign(streamFlush, {
+      runtime: nativeRuntime,
       chats: new Map(streamChats.map(chat => [chat.id, chat])),
       running: new Map(streamChats.map(chat => [chat.id, new AbortController()])),
       view: { visible: true },
@@ -1011,7 +1080,7 @@ async function testController() {
       let releasePreparation;
       const preparing = new ApiChatView(context, undefined, () => new Promise((resolve, reject) => {
         releasePreparation = () => outcome === "failed" ? reject(new Error("preparation fixture failed")) : resolve();
-      }));
+      }), undefined, nativeRuntime);
       const before = managedConnectionStarts;
       const discovery = preparing.discoverPkmMcp();
       assert.strictEqual(preparing.discoverPkmMcp(), discovery, "preparation and discovery are single-flight");
@@ -1033,14 +1102,17 @@ async function testController() {
       preparing.dispose();
       assert.strictEqual(managedInvocations.length, 0, "preparation cannot invoke content tools");
     }
-    provider = new ApiChatView(context);
+    provider = new ApiChatView(context, undefined, undefined, undefined, nativeRuntime);
     const { HostWriterAdmission } = require("../dist/runtime/host-writer-admission");
     const hostOwner = new HostWriterAdmission(directory, () => discoveryRoot);
     provider.setHostWriterObserver((work, cancellation) => cancellation
       ? hostOwner.observeCancellation(work) : hostOwner.observe("chat", work));
     provider.view = { webview: { postMessage: value => {
       posts.push(value);
-      if (automaticPermissionApproval) for (const approval of value.approvals || []) queueMicrotask(() => { if (provider.approvals.has(approval.id)) void provider.handle({ type: "approval", id: approval.id, value: sessionApproval ? "approve" : "deny" }); });
+      if (automaticPermissionApproval) for (const approval of value.approvals || []) queueMicrotask(() => {
+        if (provider.approvals.has(approval.id)) void provider.handle({ type: "approval", id: approval.id, value: sessionApproval ? "approve" : "deny" })
+          .catch(error => assert.match(error.message, /no longer pending|cancelled/, "Async approval may lose ownership while waiting for the history lock"));
+      });
       if (automaticDecisionApproval) for (const decision of value.decisions || []) queueMicrotask(() => {
         if (!provider.decisions.has(decision.id)) return;
         const choice = decision.choices.find(item => item.label === sessionApproval) || decision.choices.find(item => item.value === "cancel");
@@ -1093,7 +1165,7 @@ async function testController() {
     await assert.rejects(provider.agentControl("get", { chatId: `pkm://chats/aaaaaaaaaaaaaaaa/${deleteFixture}` }), /stored identity/);
     await assert.rejects(provider.openPkmChat(`pkm://chats/${provider.store.namespace}/00000000-0000-0000-0000-000000000000`), /existing non-Trash/);
     assert.strictEqual(requests.length, 0, "Opening and reading URLs must not invoke a model");
-    const otherWindow = new ApiChatView(context);
+    const otherWindow = new ApiChatView(context, undefined, undefined, undefined, nativeRuntime);
     otherWindow.store = new ApiChatStore(provider.store.stateDirectory, "fedcba9876543210");
     const otherPosts = [];
     await otherWindow.openPkmChat(deleteFixtureUrl);
@@ -1974,7 +2046,7 @@ async function testController() {
     queuedA.resolve(); await new Promise(setImmediate);
     assert.strictEqual(requests.length, queuedRequestCount + 1, "all queued tasks are delivered in one ordered request");
     assert.strictEqual(provider.chat.queuedInputs.length, 0); assert.strictEqual(provider.running.size, 0);
-    const senderViewer = new ApiChatView(context);
+    const senderViewer = new ApiChatView(context, undefined, undefined, undefined, nativeRuntime);
     senderViewer.store = provider.store;
     senderViewer.chat = provider.store.load(first, false);
     senderViewer.chats.set(first, senderViewer.chat);
@@ -2391,7 +2463,7 @@ async function testController() {
     picks.push(items => items.find(item => item.id === "copilot"), items => items.find(item => item.id === previousModel));
     await provider.handle({ type:"chooseModel" });
     console.log("Plan Host workflow: read-only preparation, local approval, cancellation, revision and Portal fences verified.");
-    const freshView = new ApiChatView(context);
+    const freshView = new ApiChatView(context, undefined, undefined, undefined, nativeRuntime);
     freshView.initialize();
     assert.strictEqual(freshView.settings().selectedProfile.id, previousModel);
     assert.strictEqual(freshView.settings().needsModelConnection, false);
@@ -2674,17 +2746,27 @@ async function testController() {
     const staleWait = provider.availableVscodeModels();
     provider.invalidateModels();
     const currentWait = provider.availableVscodeModels();
+    const requestsBeforeStaleDiscovery = nativeRequests.length;
+    const staleRejected = assert.rejects(staleWait, /changed/);
     pendingDiscoveries[1].resolve([models[0]]);
-    await assert.rejects(staleWait, /changed/);
+    // Flush discovery continuations before awaiting the stale waiter: a hidden
+    // rediscovery must fail here rather than hang until the controller deadline.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pendingDiscoveries.length, 3, "a stale discovery must reject without starting an unowned retry");
+    assert.deepEqual(provider.vscodeModels, [], "stale results cannot publish while the current discovery is pending");
+    await staleRejected;
     const currentSharedWait = provider.availableVscodeModels();
     assert.equal(pendingDiscoveries.length, 3, "settling a stale discovery cannot clear a newer pending discovery");
     pendingDiscoveries[2].resolve(models);
     await Promise.all([currentWait, currentSharedWait]);
     assert.deepEqual(provider.vscodeModels, models, "stale models never replace the current catalog");
+    assert.deepEqual(await provider.availableVscodeModels(), models);
+    assert.equal(pendingDiscoveries.length, 3, "the refreshed catalog is reused without rediscovery");
+    assert.equal(nativeRequests.length, requestsBeforeStaleDiscovery, "catalog refresh never sends or replays inference");
     nativeClient.discoverVscodeModels = async () => models;
     }
     await context.workspaceState.update("apiChat.defaultModel", undefined);
-    const restartedView = new ApiChatView(context);
+    const restartedView = new ApiChatView(context, undefined, undefined, undefined, nativeRuntime);
     try {
       await restartedView.handle({ type: "new" });
       restartedView.chat.modelProvider = "vscode";
@@ -2712,9 +2794,14 @@ async function testController() {
       restartedView.dispose();
       await context.workspaceState.update("apiChat.defaultModel", rememberedModel);
     }
-    await require("./test-chat-memory-controller")(ApiChatView, context, nativeClient, models);
-    await require("./fixtures/chat-review-controller")(ApiChatView, context, nativeClient, models);
-    await require("./test-chat-lifecycle-browser-controller")(ApiChatView, context, client, value => { sessionApproval = value; }, configuration);
+    class FixtureChatView extends ApiChatView {
+      constructor(context, retrieval, prepareMcp, selectGateway, runtime = nativeRuntime) {
+        super(context, retrieval, prepareMcp, selectGateway, runtime);
+      }
+    }
+    await require("./test-chat-memory-controller")(FixtureChatView, context, nativeClient, models);
+    await require("./fixtures/chat-review-controller")(FixtureChatView, context, nativeClient, models);
+    await require("./test-chat-lifecycle-browser-controller")(FixtureChatView, context, client, value => { sessionApproval = value; }, configuration);
     assert(chatNotifications.some(notice => notice.kind === "error" && notice.title.includes("Fixture extraction failure")),
       "A failed extraction receipt must notify without marking the saved reply failed");
     console.log("API chat controller tests passed: rename persistence/ownership, run/approval/unread status, model picker, request ownership, memory privacy, budgets and cancellation.");
@@ -3881,6 +3968,447 @@ async function testCopilotSdkChannel() {
   assert.equal(sessions.length, before);
 }
 
+async function testNativePublicCompletion() {
+  const { createVscodeContinuationAdapter } = require("../dist/chat/api-chat-vscode");
+  const { startNativeChatModelDispatch } = require("../dist/chat/native-chat-model-dispatch");
+  const { bindNativeContinuationAdapter, consumeNativePublicRequestCompletion } = require("../dist/chat/chat-native-continuation");
+  const { configureChatToolLoopFactory, ChatToolLoopGuard } = require("../dist/chat/api-chat-client");
+  const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+  class TextPart { constructor(value) { this.value = value; } }
+  class CallPart { constructor(callId, name, input) { Object.assign(this, { callId, name, input }); } }
+  class ResultPart { constructor(callId, content) { Object.assign(this, { callId, content }); } }
+  class DataPart { constructor(data, mimeType) { Object.assign(this, { data, mimeType }); } }
+  class ThinkingPart { constructor(value) { this.value = value; } }
+  const host = { LanguageModelChatMessage: { User: content => ({ role: "user", content }), Assistant: content => ({ role: "assistant", content }) },
+    LanguageModelTextPart: TextPart, LanguageModelToolCallPart: CallPart, LanguageModelToolResultPart: ResultPart,
+    LanguageModelDataPart: DataPart, LanguageModelThinkingPart: ThinkingPart,
+    CancellationTokenSource: class { token = {}; cancel() {} dispose() {} } };
+  const scope = { ownerId: "owner", chatId: "chat", attemptId: "attempt", messageId: "reply" };
+  const fixture = (modelOverrides = {}, requestOverrides = {}) => {
+    const stop = new AbortController();
+    const model = { id: "native-model", name: "Native", vendor: "copilot", version: "1", family: "fixture", maxInputTokens: 8192,
+      capabilities: { toolCalling: true, imageInput: true }, countTokens: async () => 1,
+      sendRequest: async () => ({ stream: (async function* () { yield new TextPart("Done"); })() }), ...modelOverrides };
+    const request = { messages: [{ role: "user", content: "Complete this public request" }], signal: stop.signal,
+      nativeCompletionScope: { ...scope }, maxOutputTokens: 256, loopReviewClock: () => 0, ...requestOverrides };
+    const adapter = createVscodeContinuationAdapter(model, host);
+    const target = { provider: "vscode", nativeContinuationAdapter: adapter,
+      stream: async () => { throw Error("Completion must not route to an arbitrary stream"); } };
+    return { model, request, stop, adapter, target };
+  };
+  const streamGate = deferred(), streamEntered = deferred(), toolGate = deferred(), toolEntered = deferred();
+  const roundGate = deferred(), roundEntered = deferred(), finishGate = deferred(), finishEntered = deferred();
+  const closeGate = deferred(), closeEntered = deferred(), publicationGate = deferred();
+  const toolPublicationGate = deferred();
+  let round = 0, text = "", tools = 0;
+  const real = fixture({ id: "auto", name: "Auto", sendRequest: async () => ({ stream: (async function* () {
+    if (round++ === 0) {
+      yield new TextPart("Working\n"); streamEntered.resolve(); await streamGate.promise;
+      yield new CallPart("completion-tool", "read_file", { path: "file" });
+    } else yield new TextPart("Done");
+  })() }) }, {
+    tools: [{ name: "read_file", description: "Read", parameters: { type: "object" },
+      execute: async () => { tools++; toolEntered.resolve(); await toolGate.promise; return "completed evidence"; } }],
+    afterRound: async current => { if (current === 1) { roundEntered.resolve(); await roundGate.promise; } },
+    beforeFinish: async () => { finishEntered.resolve(); await finishGate.promise; },
+    onTool: event => { if (event.status === "complete") return toolPublicationGate.promise; },
+  });
+  configureChatToolLoopFactory(config => {
+    const loop = new ChatToolLoopGuard(config);
+    loop.close = async () => { closeEntered.resolve(); await closeGate.promise; };
+    return loop;
+  });
+  const execution = startNativeChatModelDispatch(real.target, real.request, chunk => {
+    text += chunk; if (chunk === "Done") return publicationGate.promise;
+  });
+  let completed = false;
+  void execution.completion.then(() => { completed = true; });
+  try {
+    for (const [entered, gate] of [[streamEntered, streamGate], [toolEntered, toolGate], [roundEntered, roundGate],
+      [finishEntered, finishGate], [closeEntered, closeGate]]) {
+      await entered.promise;
+      assert.equal(completed, false, "Native evidence must await stream/tool/round/finish/loop cleanup, not caller declarations");
+      gate.resolve();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(completed, false, "Returned asynchronous output callback work must settle before evidence");
+    publicationGate.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(completed, false, "Returned asynchronous tool notification work must also settle before evidence");
+    toolPublicationGate.resolve();
+    await execution.result;
+  } finally {
+    for (const gate of [streamGate, toolGate, roundGate, finishGate, closeGate, publicationGate, toolPublicationGate]) gate.resolve();
+    configureChatToolLoopFactory(undefined);
+  }
+  const proof = await execution.completion;
+  assert(proof);
+  assert.equal(tools, 1);
+  assert.deepEqual(await execution.settled, { status: "complete" });
+  const claim = { request: real.request, scope, text };
+  for (const fake of [{ completed: true }, { schema: "pkm.chat.native-public-request-completion/v1", ...scope },
+    structuredClone(proof), new Proxy(proof, {}), {}])
+    assert.throws(() => consumeNativePublicRequestCompletion(real.adapter, fake, claim), /Unrecognized/);
+  assert.throws(() => JSON.stringify(proof), /nonpersisted/);
+  assert.throws(() => consumeNativePublicRequestCompletion(createVscodeContinuationAdapter(real.model, host), proof, claim), /mismatched/);
+  for (const mismatch of [{ ...claim, request: { ...real.request } }, { ...claim, text: "Other" },
+    { ...claim, scope: { ...scope, ownerId: "foreign" } }, { ...claim, images: [testImage] }])
+    assert.throws(() => consumeNativePublicRequestCompletion(real.adapter, proof, mismatch), /binding changed/);
+  for (const [object, key, replacement] of [[real.model, "id", "changed"], [real.model, "vendor", "copilot-sdk"],
+    [real.model, "countTokens", async () => 2], [real.request, "maxOutputTokens", 128],
+    [real.request, "beforeFinish", async () => {}], [real.request.nativeCompletionScope, "messageId", "changed"]]) {
+    const original = object[key]; object[key] = replacement;
+    try { assert.throws(() => consumeNativePublicRequestCompletion(real.adapter, proof, claim), /binding changed/); }
+    finally { object[key] = original; }
+  }
+  const receipt = consumeNativePublicRequestCompletion(real.adapter, proof, claim);
+  assert.equal(receipt.settlement, "native-stream-exhausted-and-awaited-work/v1");
+  assert.equal(receipt.completedRounds, 2);
+  assert.match(receipt.transportSha256, /^[a-f0-9]{64}$/);
+  assert.match(receipt.toolCallsSha256, /^[a-f0-9]{64}$/);
+  assert.equal(receipt.responseSha256, crypto.createHash("sha256").update(text, "utf16le").digest("hex"));
+  assert.throws(() => consumeNativePublicRequestCompletion(real.adapter, proof, claim), /already consumed/);
+  assert.throws(() => consumeNativePublicRequestCompletion(real.adapter, JSON.parse(JSON.stringify(receipt)), claim), /Unrecognized/);
+
+  const imageFixture = fixture({ sendRequest: async () => ({ stream: (async function* () {
+    yield new DataPart(decodeChatImage(testImage), "image/png");
+  })() }) }, { onImage: image => { receivedImages.push(image); } });
+  const receivedImages = [];
+  const imageExecution = startNativeChatModelDispatch(imageFixture.target, imageFixture.request, () => {});
+  await imageExecution.result;
+  const imageProof = await imageExecution.completion;
+  assert.throws(() => consumeNativePublicRequestCompletion(imageFixture.adapter, imageProof,
+    { request: imageFixture.request, scope, text: "" }), /binding changed/);
+  assert.throws(() => consumeNativePublicRequestCompletion(imageFixture.adapter, imageProof,
+    { request: imageFixture.request, scope, text: "", images: [{ ...receivedImages[0], extra: "unbounded claim payload" }] }),
+    /Invalid native public request completion images/);
+  const imageReceipt = consumeNativePublicRequestCompletion(imageFixture.adapter, imageProof,
+    { request: imageFixture.request, scope, text: "", images: receivedImages });
+  assert.equal(imageReceipt.imageCount, 1);
+
+  const held = deferred(), entered = deferred();
+  const cancelled = fixture({}, {});
+  const cancelExecution = startNativeChatModelDispatch(cancelled.target, cancelled.request, () => { entered.resolve(); return held.promise; });
+  const cancelledResult = assert.rejects(cancelExecution.result, /cancelled/);
+  await entered.promise;
+  let actuallySettled = false;
+  void cancelExecution.settled.then(() => { actuallySettled = true; });
+  cancelled.stop.abort();
+  await cancelledResult;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(actuallySettled, false, "Caller cancellation cannot settle held native callback work or mint evidence");
+  held.resolve();
+  assert.equal((await cancelExecution.settled).status, "failed");
+  assert.equal(await cancelExecution.completion, undefined);
+  const streamHeld = deferred(), streamWaiting = deferred();
+  const interrupted = fixture({ sendRequest: async () => ({ stream: (async function* () {
+    yield new TextPart("Partial"); streamWaiting.resolve(); await streamHeld.promise;
+  })() }) });
+  const interruptedExecution = startNativeChatModelDispatch(interrupted.target, interrupted.request, () => {});
+  const interruptedResult = assert.rejects(interruptedExecution.result, /cancelled/);
+  await streamWaiting.promise; interrupted.stop.abort();
+  try {
+    await interruptedResult;
+    assert.equal((await interruptedExecution.settled).status, "failed");
+    assert.equal(await interruptedExecution.completion, undefined);
+  } finally { streamHeld.resolve(); }
+  const postCancel = fixture();
+  const postExecution = startNativeChatModelDispatch(postCancel.target, postCancel.request, () => {});
+  await postExecution.result;
+  const postProof = await postExecution.completion;
+  postCancel.stop.abort();
+  assert.throws(() => consumeNativePublicRequestCompletion(postCancel.adapter, postProof,
+    { request: postCancel.request, scope, text: "Done" }), /cancelled/);
+
+  const toolModel = () => {
+    let call = 0;
+    return { sendRequest: async () => ({ stream: (async function* () {
+      if (call++ === 0) yield new CallPart("limit-tool", "read_file", {});
+      else yield new TextPart("Done");
+    })() }) };
+  };
+  const tool = { name: "read_file", description: "Read", parameters: {}, execute: async () => "result" };
+  let retry = 0;
+  const noEvidence = [
+    ["hard limit", toolModel(), { tools: [tool], hardToolRoundLimit: 1 }],
+    ["renewed soft limit", toolModel(), { tools: [tool], maxToolRounds: 1, onToolLoopNotice: async () => "continue" }],
+    ["early tool stop", toolModel(), { tools: [tool], afterTools: () => true }],
+    ["failed tool", toolModel(), { tools: [{ ...tool, execute: async () => { throw Error("Tool failed"); } }] }],
+    ["structured tool failure", toolModel(), { tools: [{ ...tool, execute: async () => '{"ok":false,"error":"Tool failed"}' }] }],
+    ["unverified tokenizer", { countTokens: undefined }, {}],
+    ["output cap edge", { countTokens: async () => 4 }, { maxOutputTokens: 4 }],
+    ["invalid usage metadata", { sendRequest: async () => ({ stream: (async function* () {
+      yield new DataPart(encoder.encode("{}"), "usage"); yield new TextPart("Done");
+    })() }) }, {}],
+    ["recovered provider error", { sendRequest: async () => {
+      if (retry++ === 0) throw Error("ECONNRESET");
+      return { stream: (async function* () { yield new TextPart("Done"); })() };
+    } }, {}],
+    ["thinking truncation", { sendRequest: async () => ({ stream: (async function* () {
+      yield new ThinkingPart("x".repeat(40_000)); yield new TextPart("Done");
+    })() }) }, { onThinking: () => {} }],
+    ["readable thinking outside primary response scope", { sendRequest: async () => ({ stream: (async function* () {
+      yield new ThinkingPart("Public thinking section"); yield new TextPart("Done");
+    })() }) }, { onThinking: () => {} }],
+  ];
+  for (const [name, model, request] of noEvidence) {
+    const sample = fixture(model, request), run = startNativeChatModelDispatch(sample.target, sample.request, () => {});
+    await run.result;
+    assert.equal(await run.completion, undefined, name);
+  }
+  for (const [name, model, request] of [
+    ["output budget", { countTokens: async () => 10 }, { maxOutputTokens: 1 }],
+    ["unsupported response", { sendRequest: async () => ({ stream: (async function* () { yield {}; })() }) }, {}],
+    ["empty response", { sendRequest: async () => ({ stream: (async function* () {})() }) }, {}],
+    ["suspension", {}, { onNativeContinuationBoundary: async () => "suspend" }],
+    ["SDK", { vendor: "copilot-sdk", copilotSdk: {} }, {}],
+    ["disguised SDK", { copilotSdk: {} }, {}],
+    ["callback error", {}, { afterRound: async () => { throw Error("Callback failed"); } }],
+    ["notification callback error", {}, { onInferenceTiming: () => { throw Error("Timing observer failed"); } }],
+  ]) {
+    const sample = fixture(model, request), run = startNativeChatModelDispatch(sample.target, sample.request, () => {});
+    await assert.rejects(run.result, undefined, name);
+    assert.equal(await run.completion, undefined, name);
+  }
+  const failingNotification = fixture({}, { onUsageMetadata: () => {} });
+  const notifyExecution = startNativeChatModelDispatch(failingNotification.target, failingNotification.request, async () => { throw Error("Publication failed"); });
+  await assert.rejects(notifyExecution.result, /callback work failed/);
+  assert.equal(await notifyExecution.completion, undefined);
+  const changing = fixture();
+  changing.request.beforeFinish = () => { changing.request.maxOutputTokens = 128; };
+  const changedExecution = startNativeChatModelDispatch(changing.target, changing.request, () => {});
+  await changedExecution.result;
+  assert.equal(await changedExecution.completion, undefined, "Changed request configuration cannot acquire completion evidence");
+  const transient = fixture();
+  const originalModelId = transient.model.id;
+  transient.request.beforeRound = () => { transient.model.id = "temporarily-substituted"; };
+  transient.request.afterRound = () => { transient.model.id = originalModelId; };
+  const transientExecution = startNativeChatModelDispatch(transient.target, transient.request, () => {});
+  await transientExecution.result;
+  assert.equal(await transientExecution.completion, undefined, "An observed substituted binding cannot be repaired by changing it back");
+  const overflowGate = deferred(), overflowEntered = deferred();
+  let outputCallbacks = 0;
+  const overflow = fixture({ sendRequest: async () => ({ stream: (async function* () {
+    for (let index = 0; index < 513; index++) yield new TextPart("a");
+    overflowEntered.resolve();
+  })() }) }, { maxOutputTokens: 2000 });
+  const overflowExecution = startNativeChatModelDispatch(overflow.target, overflow.request,
+    () => { outputCallbacks++; return overflowGate.promise; });
+  const overflowResult = assert.rejects(overflowExecution.result, /callback tracking limit exceeded/);
+  await overflowEntered.promise; overflowGate.resolve();
+  await overflowResult;
+  assert.equal(outputCallbacks, 513);
+  assert.equal(await overflowExecution.completion, undefined);
+  configureChatToolLoopFactory(config => { const loop = new ChatToolLoopGuard(config); loop.close = async () => { throw Error("Cleanup failed"); }; return loop; });
+  try {
+    const closing = fixture(), run = startNativeChatModelDispatch(closing.target, closing.request, () => {});
+    await assert.rejects(run.result, /Cleanup failed/);
+    assert.equal(await run.completion, undefined);
+  } finally { configureChatToolLoopFactory(undefined); }
+  let invoked = 0;
+  const untrusted = fixture();
+  const fakeAdapter = bindNativeContinuationAdapter(async () => { invoked++; return { completed: true }; });
+  assert.throws(() => bindNativeContinuationAdapter(async () => {}, { completed: true }), /not a completion DTO/);
+  const fakeExecution = startNativeChatModelDispatch({ ...untrusted.target, nativeContinuationAdapter: fakeAdapter }, untrusted.request, () => {});
+  await assert.rejects(fakeExecution.result, /cannot certify/);
+  assert.equal(invoked, 0);
+  assert.equal(await fakeExecution.completion, undefined);
+  const legacyExecution = startNativeChatModelDispatch({ provider: "vscode", stream: async () => ({ completed: true }) },
+    { messages: [], signal: new AbortController().signal }, () => {});
+  await legacyExecution.result;
+  assert.equal(await legacyExecution.completion, undefined, "A legacy stream's DTO return is never exposed as native completion evidence");
+  const preDispatch = fixture({ sendRequest: async () => { invoked++; throw Error("Must reject before provider invocation"); } });
+  const scopeExecution = startNativeChatModelDispatch(preDispatch.target, preDispatch.request, () => {});
+  preDispatch.request.nativeCompletionScope.messageId = "changed-before-admission";
+  await assert.rejects(scopeExecution.result, /scope changed before dispatch/);
+  assert.equal(await scopeExecution.completion, undefined);
+  const rebound = fixture({ sendRequest: async () => { invoked++; throw Error("Must reject before provider invocation"); } });
+  rebound.model.id = "changed-after-binding";
+  const reboundExecution = startNativeChatModelDispatch(rebound.target, rebound.request, () => {});
+  await assert.rejects(reboundExecution.result, /adapter model.host binding changed/);
+  assert.equal(await reboundExecution.completion, undefined);
+  assert.equal(invoked, 0);
+  const { streamCopilotSdkChat } = require("../dist/chat/api-chat-copilot-sdk");
+  await assert.rejects(streamCopilotSdkChat({ vendor: "copilot-sdk", copilotSdk: {} },
+    { ...untrusted.request }, () => {}, host, { client: async () => { throw Error("SDK runtime must not be acquired"); } }), /SDK-managed/);
+  await assert.rejects(streamApiChat({ ...base, nativeCompletionScope: scope, fetch: async () => { throw Error("Must not invoke HTTP"); } }, () => {}), /HTTP adapter/);
+}
+
+async function testNativeContinuation() {
+  const { streamVscodeChat, createVscodeContinuationAdapter } = require("../dist/chat/api-chat-vscode");
+  const { dispatchNativeChatModel, startNativeChatModelDispatch } = require("../dist/chat/native-chat-model-dispatch");
+  const { parseChatNativeContinuation, ChatNativeContinuationSuspendedError } = require("../dist/chat/chat-native-continuation");
+  const { configureChatToolLoopFactory, ChatToolLoopGuard } = require("../dist/chat/api-chat-client");
+  class TextPart { constructor(value) { this.value = value; } }
+  class CallPart { constructor(callId, name, input) { Object.assign(this, { callId, name, input }); } }
+  class ResultPart { constructor(callId, content) { Object.assign(this, { callId, content }); } }
+  class DataPart { constructor(data, mimeType) { Object.assign(this, { data, mimeType }); } }
+  const host = { LanguageModelChatMessage: { User: content => ({ role: "user", content }), Assistant: content => ({ role: "assistant", content }) },
+    LanguageModelTextPart: TextPart, LanguageModelToolCallPart: CallPart, LanguageModelToolResultPart: ResultPart, LanguageModelDataPart: DataPart,
+    CancellationTokenSource: class { token = {}; cancel() {} dispose() {} } };
+  const prompts = [], events = [], hardStops = [], usage = [];
+  let execution = 0, releaseTool, toolStarted;
+  const started = new Promise(resolve => { toolStarted = resolve; });
+  const work = new Promise(resolve => { releaseTool = resolve; });
+  let parts = [new TextPart("working"), new DataPart(decodeChatImage(testImage), "image/png"),
+    new DataPart(encoder.encode('{"prompt_tokens":10,"completion_tokens":2}'), "usage"),
+    new DataPart(encoder.encode("opaque-never-replayed"), "stateful_marker"),
+    new CallPart("native-cont-1", "read_file", { path: "file.txt" })];
+  const model = { vendor: "copilot", id: "auto", name: "Auto", version: "1", family: "fixture", maxInputTokens: 8192,
+    capabilities: { toolCalling: true, imageInput: true }, countTokens: async () => 1,
+    sendRequest: async (messages, options) => { prompts.push(structuredClone({ messages, options })); return { stream: (async function* () { yield* parts; })() }; } };
+  const reference = { role: "system", content: "Original automatically selected reference" };
+  const request = { messages: [reference, { role: "user", content: "Original image request", images: [testImage] }],
+    signal: new AbortController().signal, contextWindow: 8192, maxOutputTokens: 128, thinkingBudget: 8,
+    maxToolRounds: 10, hardToolRoundLimit: 2, loopReviewClock: () => 0,
+    automaticKnowledge: { inputBudget: 1000, includes: message => message === reference },
+    tools: [{ name: "read_file", description: "Read", parameters: { type: "object" }, execution: "parallel-read",
+      readVersion: async () => "v1", execute: async () => { execution++; toolStarted(); await work; return "completed native evidence"; } }],
+    onImage: () => {}, onUsage: value => usage.push(value), onTool: event => events.push(event),
+    onHardToolRoundLimit: value => hardStops.push(value) };
+  let boundaryCount = 0, beforeFinish = 0, checkpoint;
+  const target = { provider: "vscode", nativeContinuationAdapter: createVscodeContinuationAdapter(model, host),
+    stream: async () => { throw new Error("Arbitrary stream must not receive native continuation"); } };
+  const suspend = dispatchNativeChatModel(target, { ...request, beforeFinish: () => { beforeFinish++; },
+    onNativeContinuationBoundary: async state => {
+      boundaryCount++;
+      if (state.nextRound === 0) return "continue";
+      checkpoint = JSON.parse(JSON.stringify(state));
+      state.messages.length = 0;
+      return "suspend";
+    } }, () => {});
+  await started;
+  assert.equal(boundaryCount, 1, "No checkpoint is exposed while an awaited batch is incomplete");
+  releaseTool();
+  await assert.rejects(suspend, error => {
+    assert(error instanceof ChatNativeContinuationSuspendedError);
+    assert.match(error.message, /not completion/);
+    assert.equal(error.continuation.messages.at(-1).content, "completed native evidence");
+    return true;
+  });
+  assert.equal(beforeFinish, 0, "Suspension never manufactures settlement through beforeFinish/Stop");
+  assert.equal(execution, 1);
+  assert.deepEqual(checkpoint.callIds, ["native-cont-1"]);
+  assert.equal(checkpoint.imagesReturned, 1);
+  assert.deepEqual(checkpoint.automaticKnowledgeIndices, [0]);
+  assert.equal(usage.length, 1, "Completed provider usage is reported once, not replayed");
+  assert(!JSON.stringify(checkpoint).includes("opaque-never-replayed"));
+  const cloned = parseChatNativeContinuation(checkpoint, model, request);
+  assert.equal(cloned.messages[1].images[0].dataBase64, testImage.dataBase64);
+  assert.equal(cloned.messages.find(message => message.role === "assistant").images[0].dataBase64, testImage.dataBase64);
+  parts = [new CallPart("native-cont-2", "read_file", { path: "file.txt" })];
+  let second;
+  const resumed = startNativeChatModelDispatch(target, { ...request, nativeContinuation: checkpoint,
+    onNativeContinuationBoundary: async state => {
+      if (state.nextRound === 1) return "continue";
+      second = JSON.parse(JSON.stringify(state)); return "suspend";
+    } }, () => {});
+  await assert.rejects(resumed.result, ChatNativeContinuationSuspendedError);
+  const suspendedSettlement = await resumed.settled;
+  assert.equal(suspendedSettlement.status, "failed", "Explicit suspension is never reported as completion");
+  assert(suspendedSettlement.error instanceof ChatNativeContinuationSuspendedError);
+  assert.equal(execution, 1, "Versioned native read reuse survives restore without replay");
+  assert(events.some(event => event.id === "native-cont-2" && event.reused));
+  const sent = prompts[1].messages;
+  assert(sent.some(message => message.content.some(part => part.callId === "native-cont-1" && part.content)));
+  assert.match(sent.at(-1).content[0].value, /Original image request/);
+  assert.equal(sent.flatMap(message => message.content).filter(part => part.mimeType === "image/png").length, 2);
+  assert.equal(usage.length, 1);
+  parts = [new TextPart("Summary")];
+  await streamVscodeChat(model, { ...request, nativeContinuation: second }, () => {}, host);
+  assert.deepEqual(hardStops, [{ limit: 2, rounds: 2 }]);
+  assert.equal(prompts.at(-1).options.tools, undefined, "Resume retains the nonrenewable hard cap");
+  assert.equal(execution, 1);
+  const beforeInvalid = prompts.length;
+  for (const changed of [
+    state => { state.nextRound++; },
+    state => { state.callIds = []; },
+    state => { state.messages.pop(); },
+    state => { state.imagesReturned = 0; },
+    state => { state.messages[1].images[0].dataBase64 = "invalid"; },
+    state => { state.automaticKnowledgeIndices = [0, 0]; },
+  ]) {
+    const invalid = structuredClone(checkpoint); changed(invalid);
+    await assert.rejects(streamVscodeChat(model, { ...request, nativeContinuation: invalid }, () => {}, host));
+  }
+  for (const changed of [{ contextWindow: 4096 }, { maxOutputTokens: 129 }, { thinkingBudget: 9 },
+    { messages: [{ role: "user", content: "Substituted" }] }, { hardToolRoundLimit: 3 },
+    { maxToolRounds: 11 }, { automaticKnowledge: { ...request.automaticKnowledge, inputBudget: 2000 } },
+    { tools: [{ ...request.tools[0], execution: undefined }] }])
+    await assert.rejects(streamVscodeChat(model, { ...request, ...changed, nativeContinuation: checkpoint }, () => {}, host), /configuration/);
+  for (const changed of [{ vendor: "other" }, { id: "substituted" }, { version: "2" }, { maxInputTokens: 4096 }])
+    await assert.rejects(streamVscodeChat({ ...model, ...changed }, { ...request, nativeContinuation: checkpoint }, () => {}, host), /configuration/);
+  assert.equal(prompts.length, beforeInvalid, "Invalid restoration fails before model effects");
+  configureChatToolLoopFactory(config => new ChatToolLoopGuard(config));
+  try {
+    await assert.rejects(streamVscodeChat(model, { ...request, nativeContinuation: checkpoint }, () => {}, host), /did not restore the exact/);
+  } finally { configureChatToolLoopFactory(undefined); }
+  configureChatToolLoopFactory(config => { const loop = new ChatToolLoopGuard(config); loop.checkpoint = undefined; return loop; });
+  try {
+    await assert.rejects(streamVscodeChat(model, { ...request, onNativeContinuationBoundary: async () => "continue" }, () => {}, host),
+      /does not support exact native continuation/);
+  } finally { configureChatToolLoopFactory(undefined); }
+  parts = [new CallPart("native-cont-1", "read_file", { path: "other.txt" })];
+  await assert.rejects(streamVscodeChat(model, { ...request, nativeContinuation: checkpoint }, () => {}, host), /duplicate tool call/);
+  assert.equal(execution, 1);
+  parts = [new DataPart(decodeChatImage(testImage), "image/png"), new DataPart(decodeChatImage(testImage), "image/png")];
+  await assert.rejects(streamVscodeChat(model, { ...request, nativeContinuation: checkpoint }, () => {}, host), /image response/);
+  await assert.rejects(streamApiChat({ ...base, nativeContinuation: checkpoint, fetch: async () => { throw new Error("Must not invoke HTTP"); } }, () => {}), /Native continuation.*HTTP/);
+  await assert.rejects(streamVscodeChat({ ...model, vendor: "copilot-sdk", copilotSdk: {} }, { ...request, nativeContinuation: checkpoint }, () => {}, host), /SDK-managed session/);
+  await assert.rejects(streamVscodeChat({ ...model, vendor: "copilot-sdk" }, { ...request, nativeContinuation: checkpoint }, () => {}, host), /SDK-managed session/);
+  const { streamCopilotSdkChat } = require("../dist/chat/api-chat-copilot-sdk");
+  await assert.rejects(streamCopilotSdkChat({ vendor: "copilot-sdk", copilotSdk: {} }, { ...request, nativeContinuation: checkpoint },
+    () => {}, host, { client: async () => { throw new Error("SDK must reject before runtime acquisition"); } }), /SDK-managed session/);
+  await assert.rejects(streamCopilotSdkChat({ vendor: "copilot-sdk", copilotSdk: {} }, { ...request, httpContinuation: {} },
+    () => {}, host, { client: async () => { throw new Error("SDK must reject before runtime acquisition"); } }), /HTTP continuation/);
+  let unverifiedStream = 0;
+  await assert.rejects(dispatchNativeChatModel({ provider: "vscode", stream: async () => { unverifiedStream++; } },
+    { ...request, nativeContinuation: checkpoint }, () => {}), /arbitrary streams/);
+  assert.equal(unverifiedStream, 0);
+  await assert.rejects(dispatchNativeChatModel({ ...target, nativeContinuationAdapter: {} },
+    { ...request, nativeContinuation: checkpoint }, () => {}), /verified native adapter binding/);
+  const initialHistory = [{ role: "assistant", content: "Earlier image", images: [testImage] }, ...request.messages];
+  await assert.rejects(streamVscodeChat(model, { ...request, messages: initialHistory,
+    onNativeContinuationBoundary: async () => "suspend" }, () => {}, host), ChatNativeContinuationSuspendedError);
+  let uninterruptedRound = 0;
+  const uninterruptedPrompts = [];
+  const uninterrupted = { ...model, sendRequest: async (messages, options) => {
+    uninterruptedPrompts.push(structuredClone({ messages, options }));
+    const response = [
+      [new TextPart("working"), new DataPart(decodeChatImage(testImage), "image/png"), new CallPart("native-cont-1", "read_file", { path: "file.txt" })],
+      [new CallPart("native-cont-2", "read_file", { path: "file.txt" })],
+      [new TextPart("Summary")],
+    ][uninterruptedRound++];
+    return { stream: (async function* () { yield* response; })() };
+  } };
+  await streamVscodeChat(uninterrupted, { ...request, onUsage: undefined, onTool: undefined, onHardToolRoundLimit: undefined }, () => {}, host);
+  assert.deepEqual(prompts.slice(0, 3), uninterruptedPrompts,
+    "Resumed public native text/tool/data parts, Auto routing context and hard-budget notices match uninterrupted transport exactly");
+  let releaseBatch, batchStarted;
+  const batchGate = new Promise(resolve => { releaseBatch = resolve; });
+  const batchEntered = new Promise(resolve => { batchStarted = resolve; });
+  const completedBatch = [], batchBoundaries = [];
+  const batchModel = { ...model, sendRequest: async () => ({ stream: (async function* () {
+    yield new CallPart("batch-one", "effect", { n: 1 });
+    yield new CallPart("batch-two", "effect", { n: 2 });
+  })() }) };
+  const batchExecution = streamVscodeChat(batchModel, { ...request, tools: [{ name: "effect", description: "Synthetic", parameters: {},
+    execute: async ({ n }) => { if (n === 2) { batchStarted(); await batchGate; } completedBatch.push(n); return `completed-${n}`; } }],
+    onNativeContinuationBoundary: async state => {
+      batchBoundaries.push(state.nextRound);
+      if (state.nextRound === 0) return "continue";
+      assert.deepEqual(state.messages.filter(message => message.role === "tool").map(message => message.content), ["completed-1", "completed-2"]);
+      return "suspend";
+    } }, () => {}, host);
+  const batchRejected = assert.rejects(batchExecution, ChatNativeContinuationSuspendedError);
+  try {
+    await batchEntered;
+    assert.deepEqual(completedBatch, [1]);
+    assert.deepEqual(batchBoundaries, [0], "Checkpoint cannot split the batch after its first completed effect");
+  } finally { releaseBatch(); await batchRejected; }
+  assert.deepEqual(batchBoundaries, [0, 1]);
+}
+
 async function testVscodeModels() {
   const Module = require("module"); const originalLoad = Module._load;
   let adapter;
@@ -3902,6 +4430,17 @@ async function testVscodeModels() {
   assert.deepStrictEqual(await discoverVscodeModels({ ...host, lm: { selectChatModels: async () => [catalogOnly, model] } }), [model]);
   await assert.rejects(discoverVscodeModels({ ...host, lm: { selectChatModels: async () => [catalogOnly] } }), /catalog-only/);
   const copilotModel = {...model,vendor:"copilot"};
+  const autoModel = { ...copilotModel, id:"auto", name:"Auto" };
+  const namedAutoModel = { ...copilotModel, id:"provider-auto-alias", name:"AUTO" };
+  const nextModel = { ...copilotModel, id:"next-model" };
+  const unsortedModels = [copilotModel, autoModel, nextModel, namedAutoModel];
+  const orderedModels = [autoModel, namedAutoModel, copilotModel, nextModel];
+  const unsortedHost = { ...host, lm:{ selectChatModels:async () => unsortedModels } };
+  assert.deepStrictEqual(await discoverVscodeModels(unsortedHost), orderedModels,
+    "Acceptance pickers and agent catalogs must receive Auto first, not the provider's raw order.");
+  assert.deepStrictEqual(await discoverVscodeModels(unsortedHost, undefined, "copilot"), orderedModels);
+  assert.deepStrictEqual(unsortedModels, [copilotModel, autoModel, nextModel, namedAutoModel],
+    "Auto-first sorting preserves the provider array and the relative order within each group.");
   let sdkAuthenticationReads = 0;
   assert.deepStrictEqual(await discoverVscodeModels({
     ...host,
@@ -4067,6 +4606,82 @@ async function testVscodeModels() {
   await assert.rejects(streamVscodeChat({ ...model, sendRequest:async () => { deniedCalls++; throw Object.assign(new Error("denied"), { code:"NoPermissions" }); } },
     { ...request, tools:[] }, () => {}, host), /access was denied/);
   assert.equal(deniedCalls, 1);
+  {
+    let routedRounds = 0, completedEffects = 0, answer = "";
+    const routedPrompts = [], receipts = [], preparedSizes = [];
+    const originalMessages = [{ role:"user", content:"Inspect the endpoint, then verify the saved result." }];
+    const originalSnapshot = JSON.stringify(originalMessages);
+    const routedTools = [{ name:"save_file", description:"Synthetic counted effect", parameters:{ type:"object" },
+      execute:async args => { completedEffects++; return `SYNTHETIC_RESULT_${args.step}`; } }];
+    const routedModel = { ...model, id:"auto", vendor:"copilot",
+      countTokens:async value => Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8"),
+      sendRequest:async messages => {
+        const lastUser = [...messages].reverse().find(message => message.role === "user");
+        const routingText = lastUser?.content.filter(part => part instanceof TextPart).map(part => part.value).join("").trim();
+        if (!routingText) throw new Error("Auto mode needs a prompt or a command to route a request.");
+        const pending = new Set();
+        for (const message of messages) {
+          if (message.role === "assistant") {
+            for (const part of message.content) if (part instanceof CallPart) pending.add(part.callId);
+          } else if (pending.size) {
+            assert(message.content.every(part => part instanceof ResultPart),
+              "Tool-call matching requires pure result messages before any continuation text.");
+            for (const part of message.content) assert(pending.delete(part.callId));
+          }
+        }
+        assert.equal(pending.size, 0);
+        routedPrompts.push(messages);
+        const round = ++routedRounds;
+        return { stream:(async function* () {
+          if (round <= 2) yield new CallPart(`auto-effect-${round}`, "save_file", { step:round });
+          else yield new TextPart("Verified both results.");
+        })() };
+      },
+    };
+    await streamVscodeChat(routedModel, { ...request, messages:originalMessages,
+      tools:routedTools,
+      prepareContext:async (messages, _remaining, counter) => {
+        const sizes = await Promise.all(messages.map(message => counter.countMessage(message)));
+        preparedSizes.push(sizes.reduce((sum, size) => sum + size, 32) + await counter.countTools());
+      },
+      onTransportPrepared:receipt => receipts.push(receipt),
+    }, text => { answer += text; }, host);
+    assert.equal(routedRounds, 3, "Auto must route two tool-result continuations without retrying an inference.");
+    assert.equal(completedEffects, 2, "Completed tool effects must execute exactly once.");
+    assert.equal(answer, "Verified both results.");
+    assert.equal(JSON.stringify(originalMessages), originalSnapshot, "Routing text is transport-only, not a persisted new user request.");
+    for (const [index, prompt] of routedPrompts.entries()) {
+      const last = prompt.at(-1), results = index ? prompt.at(-2).content : [];
+      if (index) {
+        assert.equal(results.length, 1);
+        assert.equal(results[0].callId, `auto-effect-${index}`);
+        assert.equal(results[0].content[0].value, `SYNTHETIC_RESULT_${index}`);
+        const text = last.content.filter(part => part instanceof TextPart).map(part => part.value).join("");
+        assert.match(text, /not a new task/i);
+        assert(text.includes(originalMessages[0].content), "Route using the existing objective, not raw tool output.");
+        assert(!text.includes("SYNTHETIC_RESULT"), "Tool output must stay inside its correlated result part.");
+      }
+      assert.deepEqual(prompt.flatMap(message => message.content.filter(part => part instanceof CallPart).map(part => part.callId)),
+        Array.from({ length:index }, (_, i) => `auto-effect-${i + 1}`));
+      const transportBytes = Buffer.byteLength(JSON.stringify(prompt), "utf8");
+      assert(receipts[index].inputTokens >= transportBytes, "The final input gate must include routing text.");
+      assert.equal(receipts[index].inputTokens, preparedSizes[index],
+        "Context preparation must count exactly the message parts that the provider receives.");
+    }
+    assert(prompts[1].messages.some(message => Array.isArray(message.content)
+      && message.content.length && message.content.every(part => part instanceof ResultPart)));
+    assert(!JSON.stringify(prompts[1].messages).includes("Original request (routing context only)"),
+      "Specific native models must keep their existing tool-result message format.");
+    let budgetSends = 0;
+    await assert.rejects(streamVscodeChat({ ...routedModel, sendRequest:async () => {
+      budgetSends++;
+      return { stream:(async function* () { yield new CallPart("auto-effect-1", "save_file", { step:1 }); })() };
+    } }, { ...request, messages:originalMessages, tools:routedTools,
+      contextWindow:request.maxOutputTokens + receipts[1].inputTokens - 1,
+    }, () => {}, host), /Native context.*budget exceeded/);
+    assert.equal(budgetSends, 1, "An over-budget Auto continuation must be refused before another inference.");
+    assert.equal(completedEffects, 3, "The already completed synthetic effect is not replayed after budget refusal.");
+  }
   let autoCalls = 0; let autoTools = 0;
   await assert.rejects(streamVscodeChat({ ...model, id:"auto", vendor:"copilot", sendRequest:async () => {
     if (++autoCalls === 1) return { stream:(async function* () { yield new CallPart("auto-lookup", "read_file", {}); })() };
@@ -4118,13 +4733,15 @@ async function testVscodeModels() {
   let boundedRounds = 0, checkingHardBudget = false;
   const beforeBounded = execution;
   let boundedAnswer = "";
+  const nativePrefixes = [];
   const boundedModel = { ...model, sendRequest: async (messages, options) => {
     boundedRounds++;
+    if (checkingHardBudget) nativePrefixes.push(JSON.parse(JSON.stringify(messages)));
     const notices = messages.flatMap(message => message.content.map(part => part.value || ""))
       .filter(content => content.includes("Inference rounds:"));
-    if (checkingHardBudget && boundedRounds <= 2) {
-      assert.deepStrictEqual(notices, [`[PKM instructions and reference context]\n${chatToolRoundBudgetNotice(boundedRounds - 1, 2)}`],
-        "Each actual native inference receives one current budget, not accumulated reminders");
+    if (checkingHardBudget) {
+      assert.deepStrictEqual(notices, Array.from({ length: Math.min(boundedRounds, 2) }, (_, round) => `[PKM instructions and reference context]\n${chatToolRoundBudgetNotice(round, 2)}`),
+        "Budget reminders are append-only; earlier wire prefixes must not be rewritten");
     } else assert.deepStrictEqual(notices, [], "Unlimited requests and final summaries advertise no remaining tools");
     if (boundedRounds === 3) {
       assert.strictEqual(options.tools, undefined);
@@ -4154,8 +4771,10 @@ async function testVscodeModels() {
   assert.strictEqual(boundedRounds, 3); assert.strictEqual(execution - beforeHardNative, 2);
   assert.strictEqual(boundedAnswer, "Summary from completed results");
   assert.deepStrictEqual(nativeHardStops, [{ limit:2, rounds:2 }]);
-  assert.deepStrictEqual(nativeBudgetPlans, [[chatToolRoundBudgetNotice(0, 2)], [chatToolRoundBudgetNotice(1, 2)], []],
+  assert.deepStrictEqual(nativeBudgetPlans, [[chatToolRoundBudgetNotice(0, 2)], [chatToolRoundBudgetNotice(0, 2), chatToolRoundBudgetNotice(1, 2)], [chatToolRoundBudgetNotice(0, 2), chatToolRoundBudgetNotice(1, 2)]],
     "The advisory precedes native context measurement and planning");
+  assert.deepStrictEqual(nativePrefixes[1].slice(0, nativePrefixes[0].length), nativePrefixes[0], "Native round two preserves the exact sent message prefix for provider caching");
+  assert.deepStrictEqual(nativePrefixes[2].slice(0, nativePrefixes[1].length), nativePrefixes[1], "Summary preserves the prefix too");
   assert.deepStrictEqual(nativeBudgetCounts, [0, 1], "Both advisory versions reach the actual tokenizer exactly once");
   assert(nativeBudgetReceipts.every(receipt => receipt.countingMethod === "vscode-countTokens-plus-overhead" && receipt.inputTokens <= 512));
   let continuationRounds = 0; const continuationNotices = []; const beforeContinuation = execution;
@@ -4183,6 +4802,20 @@ async function testVscodeModels() {
   let metadataOutput = "";
   await streamVscodeChat(metadataModel([new TextPart("hello"), ...metadata]), { ...request, tools: [] }, text => { metadataOutput += text; }, imageHost);
   assert.strictEqual(metadataOutput, "hello");
+  let longMetadataRounds = 0, longMetadataTools = 0, longMetadataOutput = "";
+  const longMetadataModel = { ...model, maxInputTokens: 128000, sendRequest: async () => ({ stream: (async function* () {
+    longMetadataRounds++;
+    yield new DataPart(new Uint8Array([1]), "stateful_marker");
+    yield new DataPart(new Uint8Array([2]), "phase_data");
+    if (longMetadataRounds <= 65) yield new CallPart(`metadata-${longMetadataRounds}`, "read_file", { path: `file-${longMetadataRounds}` });
+    else yield new TextPart("Long task completed");
+  })() }) };
+  await streamVscodeChat(longMetadataModel, { ...request, maxToolRounds: 100, onTool: undefined,
+    tools: [{ ...request.tools[0], execute: async () => { longMetadataTools++; return `Result ${longMetadataTools}`; } }],
+  }, text => { longMetadataOutput += text; }, imageHost);
+  assert.strictEqual(longMetadataRounds, 66);
+  assert.strictEqual(longMetadataTools, 65);
+  assert.strictEqual(longMetadataOutput, "Long task completed", "metadata limits apply per response, not across the whole task");
   let partialCodingOutput = "";
   const outputWarnings = [];
   await streamVscodeChat(metadataModel([new TextPart("partial"), new TextPart("x".repeat(1024))]), { ...request, tools: [], maxOutputTokens: 1024, onOutputBudgetWarning: warning => outputWarnings.push(warning) }, text => { partialCodingOutput += text; }, imageHost);
@@ -4319,6 +4952,63 @@ function toolEvents(name = "sample_probe", arguments_ = '{"path":"sample.txt"}',
   ]);
 }
 
+async function testLoopCheckpoints() {
+  const { ChatToolLoopGuard } = require("../dist/chat/api-chat-client");
+  const signal = new AbortController().signal;
+  const notices = [], restoredNotices = [], hardStops = [];
+  const config = { maxToolRounds: 1, hardToolRoundLimit: 4, loopReviewAfterMs: 1000, loopReviewClock: () => 0 };
+  const original = new ChatToolLoopGuard({ ...config, onToolLoopNotice: async n => { notices.push(n); return "continue"; } });
+  await original.beforeRound(0, signal);
+  original.record(undefined, "sample_probe", "{}", '{"ok":false}');
+  original.record(undefined, "sample_probe", "{}", '{"ok":false}');
+  original.remember("read_file", '{"path":"fixture"}', "read-one", "retained result", true, "v1");
+  const checkpoint = JSON.parse(JSON.stringify(original.checkpoint()));
+  const restored = new ChatToolLoopGuard({ ...config,
+    onToolLoopNotice: async n => { restoredNotices.push(n); return "continue"; },
+    onHardToolRoundLimit: event => hardStops.push(event) });
+  restored.restoreCheckpoint(checkpoint);
+  const messages = [{ role: "tool", tool_call_id: "read-one", content: "retained result" }];
+  assert(restored.reuse("read_file", '{"path":"fixture"}', messages, "v1"));
+  assert.strictEqual(restored.reuse("read_file", '{"path":"fixture"}', messages, "v2"), undefined);
+  await original.beforeRound(1, signal); await restored.beforeRound(1, signal);
+  assert.deepStrictEqual(restoredNotices, notices, "Failure/stall evidence survives JSON serialization and restore");
+  await restored.beforeRound(4, signal); await restored.beforeRound(5, signal);
+  assert.deepStrictEqual(hardStops, [{ limit: 4, rounds: 4 }], "Restore cannot reset or extend the hard round budget");
+  await assert.rejects(restored.beforeRound(0, signal), /backwards/);
+  const progress = new ChatToolLoopGuard({ maxToolRounds: 30 });
+  await progress.beforeRound(0, signal);
+  for (let round = 1; round <= 3; round++) {
+    progress.record(undefined, "read_file", JSON.stringify({ path: `file-${round}` }), "same evidence");
+    await progress.beforeRound(round, signal);
+  }
+  const continued = new ChatToolLoopGuard({ maxToolRounds: 30, onToolLoopNotice: async n => {
+    assert.strictEqual(n.reason, "no-progress"); return "summarize";
+  } });
+  continued.restoreCheckpoint(JSON.parse(JSON.stringify(progress.checkpoint())));
+  continued.record(undefined, "read_file", '{"path":"next-file"}', "same evidence");
+  await continued.beforeRound(4, signal);
+  assert.strictEqual(continued.summarizing, true, "Novelty and stale-round accounting must survive migration");
+  for (const changed of [
+    state => { state.boundary = 0; },
+    state => { state.observed.push(state.observed[0]); },
+    state => { state.currentRound = -2; },
+    state => { state.config.hardToolRoundLimit = 100; },
+    state => { state.extra = true; },
+  ]) {
+    const invalid = structuredClone(checkpoint); changed(invalid);
+    const fresh = new ChatToolLoopGuard(config);
+    const before = fresh.checkpoint();
+    assert.throws(() => fresh.restoreCheckpoint(invalid), /checkpoint/);
+    assert.deepStrictEqual(fresh.checkpoint(), before, "Invalid restoration cannot partially mutate the fresh guard");
+  }
+  assert.throws(() => new ChatToolLoopGuard({ ...config, maxToolRounds: 2 }).restoreCheckpoint(checkpoint), /configuration/);
+  let decide;
+  const reviewing = new ChatToolLoopGuard({ maxToolRounds: 1, onToolLoopNotice: () => new Promise(resolve => { decide = resolve; }) });
+  const pending = reviewing.beforeRound(1, signal);
+  try { assert.throws(() => reviewing.checkpoint(), /review/); }
+  finally { decide("continue"); await pending; }
+}
+
 async function testToolLoop() {
   const { ChatToolLoopGuard, chatToolRoundLimit } = require("../dist/chat/api-chat-client");
   assert.strictEqual(chatToolRoundLimit(), 30);
@@ -4425,7 +5115,7 @@ async function testToolLoop() {
   const budgetTools = tools.map(tool => ({ ...tool, execute: async () => "Independent budget test result" }));
   {
     let inferences = 0, executions = 0, summary = "";
-    const stops = [], httpBudgetPlans = [], httpBudgetReceipts = [];
+    const stops = [], httpBudgetPlans = [], httpBudgetReceipts = [], httpPrefixes = [];
     await streamApiChat({ ...base, tools:[{ ...tools[0], execute:async () => { executions++; return "Completed evidence"; } }],
       hardToolRoundLimit:2, maxToolRounds:1, loopReviewAfterMs:1800000,
       onHardToolRoundLimit: receipt => stops.push(receipt),
@@ -4436,16 +5126,21 @@ async function testToolLoop() {
       beforeFinish:() => { throw new Error("Summary cannot reopen an unresolved goal"); },
       fetch:async (_url, options) => {
         const payload = JSON.parse(options.body); inferences++;
+        if (httpPrefixes.length) {
+          const previous = httpPrefixes.at(-1);
+          assert.deepStrictEqual(payload.messages.slice(0, previous.length), previous, "HTTP inference preserves the exact previously sent prefix");
+        }
+        httpPrefixes.push(payload.messages);
         const notices = payload.messages.filter(message => message.content.startsWith("Inference rounds:")).map(message => message.content);
         assert.deepStrictEqual(notices, httpBudgetPlans[inferences - 1], "HTTP planning and actual wire payload include the same budget");
         assert.strictEqual(httpBudgetReceipts.at(-1).inputTokens, 32 + Buffer.byteLength(JSON.stringify([payload.messages, payload.tools || []]), "utf8"),
           "HTTP receipts count the complete actual payload, including the advisory");
         if (inferences <= 2) {
-          assert.deepStrictEqual(notices, [chatToolRoundBudgetNotice(inferences - 1, 2)]);
+          assert.deepStrictEqual(notices, Array.from({ length: inferences }, (_, round) => chatToolRoundBudgetNotice(round, 2)));
           return toolEvents("sample_probe", JSON.stringify({ path:`hard-${inferences}` }));
         }
         assert.strictEqual(inferences, 3); assert.strictEqual(payload.tools, undefined);
-        assert.deepStrictEqual(notices, [], "Tool-free summary does not advertise remaining tools");
+        assert.deepStrictEqual(notices, [chatToolRoundBudgetNotice(0, 2), chatToolRoundBudgetNotice(1, 2)], "Tool-free summary keeps the original prefix and appends the stop instruction");
         assert.match(payload.messages.at(-1).content, /unresolved work/);
         return events([delta("Evidence retained; unfinished work."), done]);
       },
@@ -4994,6 +5689,8 @@ async function testVscodeTools() {
     commands: { registerCommand: (name, handler) => { nativeCommands.set(name, handler); return { dispose() {} }; },
       executeCommand: async (...args) => { startupOrder.push("start"); nativeStarts.push(args); } } };
   const nativeContext = vm.createContext({ vscode: nativeHost, _nativeMcpProvider: false, _mcpDefinitionsChanged: undefined,
+    nativeMcpStarting: false, nativeMcpStartupError: "",
+    registerHostWriterCommand: (name, handler) => nativeHost.commands.registerCommand(name, handler),
     getStorePath: () => "/fixture-knowledge", mcpRuntimeStatus: () => ({ healthy }), mcpStatus: () => ({ installed: true }),
     refreshMcpDefinitions: () => startupOrder.push("definitions"), setImmediate,
     mcpServerDefinitionData: () => ({ label: "pkm", command: "python", args: ["server.py"], cwd: "/fixture-mcp", version: "fixture" }),
@@ -5445,7 +6142,9 @@ function createDeletionPreview() {
       return originalLoad.call(this, name, parent, ...rest);
     };
     const { ApiChatView } = require("../dist/chat/api-chat-view");
-    controllers = [new ApiChatView(context), new ApiChatView(context)];
+    const runtime = chatControllerRuntime(require("vscode"), { knowledgeRoot: () => directory });
+    controllers = [new ApiChatView(context, undefined, undefined, undefined, runtime),
+      new ApiChatView(context, undefined, undefined, undefined, runtime)];
     controllers[0].view = { webview: { postMessage: message => {
       if (message.type === "state") { latest = message; publishedStates++; }
       return Promise.resolve(true);
@@ -5505,7 +6204,8 @@ async function testChatProcessControls() {
       return originalLoad.call(this, name, parent, ...rest);
     };
     const { ApiChatView } = require(viewPath);
-    provider = new ApiChatView(context);
+    provider = new ApiChatView(context, undefined, undefined, undefined,
+      chatControllerRuntime(require("vscode"), { knowledgeRoot: () => directory }));
     provider.view = { webview: { postMessage: message => { posts.push(message); return Promise.resolve(true); } } };
     await provider.handle({ type:"new" });
     const chatId = provider.chat.id;

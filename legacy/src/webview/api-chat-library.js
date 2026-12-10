@@ -1,5 +1,7 @@
 (() => {
   const t = text => globalThis.PkmChatText?.(text) || text;
+  const presentationRestricted = () => !!globalThis.PkmWebviewApi?.presentationOnly
+    || !!globalThis.PkmWebviewApi?.productionBoot?.held;
   window.PkmChatClothingRole = chat => chat?.workerManager || chat?.manager || chat?.messages?.some(message => message.delegations?.length)
     ? "manager" : chat?.workerParentChatId || chat?.workerState?.parentChatId || chat?.parentChatId ? "worker"
       : undefined;
@@ -326,6 +328,7 @@
       else if (focused?.isConnected && dialog.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll:true });
     };
     for (const id of ["open-task-overview", "list-task-overview"]) document.getElementById(id).onclick = event => {
+      if (presentationRestricted()) (globalThis.PkmWebviewApi.presentationOnly || globalThis.PkmWebviewApi.productionBoot).refuse("dialog");
       origin = event.currentTarget; dialog.showModal(); render();
     };
     document.getElementById("task-overview-close").onclick = () => dialog.close();
@@ -341,6 +344,32 @@
     const collapsed = new Set(saved.collapsedChatGroups || []);
     const expandedWorkers = new Set(saved.expandedWorkerChats || []);
     const order = [...(saved.chatListOrder || [])];
+    let manualOrder = !!saved.manualChatOrder;
+    let draggingId, hoverSection, hoverTimer, dropBefore, dragY;
+    const marker = document.createElement("div"); marker.className = "chat-drop-marker"; marker.setAttribute("aria-hidden", "true");
+    const clearDrop = () => {
+      clearTimeout(hoverTimer); hoverTimer = undefined;
+      if (hoverSection) delete hoverSection.dataset.dropTarget;
+      hoverSection = undefined; dropBefore = undefined; marker.remove();
+    };
+    const previewDrop = (section, y) => {
+      const nodes = [...section.children].filter(node => node.classList.contains("chat-list-node") && node.dataset.nodeChatId !== draggingId);
+      const before = nodes.find(node => {
+        const bounds = node.firstElementChild.getBoundingClientRect();
+        return y < bounds.top + bounds.height / 2;
+      });
+      dropBefore = before?.dataset.nodeChatId;
+      section.insertBefore(marker, before || null);
+    };
+    const moveOrder = (id, beforeId) => {
+      const index = order.indexOf(id);
+      if (index >= 0) order.splice(index, 1);
+      const before = beforeId ? order.indexOf(beforeId) : -1;
+      order.splice(before < 0 ? order.length : before, 0, id);
+      manualOrder = true;
+      save();
+    };
+    document.addEventListener("dragend", () => { clearDrop(); draggingId = undefined; });
     const rows = new Map();
     const sections = new Map();
     const selected = new Set();
@@ -394,15 +423,17 @@
     document.getElementById("list-new").onclick = () => post("new");
     document.getElementById("group-new").onclick = () => post("groupCreate");
     const controller = {
+      localUiWork: () => ({ pending: !!draggingId || !!hoverSection || !!hoverTimer }),
       collapsed,
       order,
+      get manualOrder() { return manualOrder; },
       expandedWorkers,
       get pickerGroups() { return pickerGroups; },
       render(library) {
         if (!library) return;
         const renderStarted = performance.now();
         const trace = lastTraceSize !== library.chats.length;
-        if (trace) post("chatListRender", { params: { phase: "started", chats: library.chats.length } });
+        if (!presentationRestricted() && trace) post("chatListRender", { params: { phase: "started", chats: library.chats.length } });
         latestLibrary = library;
         const scroll = root.scrollTop;
         const ids = new Set(library.chats.map(chat => chat.id));
@@ -454,7 +485,7 @@
           pendingChildren.set(manager.id, remaining);
           if (!remaining) leaves.push(manager);
         }
-        const sorted = chats => [...chats].sort((left, right) => Number(subtreeActive.get(right.id)) - Number(subtreeActive.get(left.id)) || rank.get(left.id) - rank.get(right.id));
+        const sorted = chats => [...chats].sort((left, right) => (manualOrder ? 0 : Number(subtreeActive.get(right.id)) - Number(subtreeActive.get(left.id))) || rank.get(left.id) - rank.get(right.id));
         for (const [id, descendants] of children) children.set(id, sorted(descendants));
         const buildRow = chat => {
           const trash = !!chat.trashedAt;
@@ -471,11 +502,17 @@
             const open = document.createElement("button"); open.className = "chat-list-open"; open.dataset.chatId = chat.id;
             const name = document.createElement("strong");
             open.onclick = () => post("select", { id: chat.id });
-            row.ondragstart = event => { event.dataTransfer.setData("application/x-pkm-chat-id", chat.id); event.dataTransfer.effectAllowed = "move"; };
+            row.ondragstart = event => { draggingId = chat.id; event.dataTransfer.setData("application/x-pkm-chat-id", chat.id); event.dataTransfer.effectAllowed = "move"; };
             const menuActions = event => {
-              const current = byId.get(chat.id);
+              const current = latestLibrary.chats.find(item => item.id === chat.id);
               const actions = current.trashedAt ? [["Restore Chat", () => post("restoreChat", { id: chat.id })], ["Delete permanently", () => post("deleteChat", { id: chat.id })]]
                 : [["Open Chat", () => open.click()], ["Rename chat", () => post("rename", { id: chat.id })], ...(configureCredits ? [["Credit limit", () => configureCredits({ chatId: chat.id })]] : []), ...(!parent(current) ? [["Move to group...", () => post("moveChat", { id: chat.id })]] : []), ["Move to Trash", () => post("trashChat", { id: chat.id })]];
+              if (!current.trashedAt && !parent(current)) {
+                const siblings = sorted(latestLibrary.chats.filter(item => !item.trashedAt && !parent(item) && item.groupId === current.groupId));
+                const index = siblings.findIndex(item => item.id === chat.id);
+                if (index > 0) actions.push(["Move up", () => { moveOrder(chat.id, siblings[index - 1].id); controller.render(latestLibrary); }]);
+                if (index < siblings.length - 1) actions.push(["Move down", () => { moveOrder(chat.id, siblings[index + 2]?.id); controller.render(latestLibrary); }]);
+              }
               actions.push(["Copy PKM URL", () => post("copyChatId", { id: chat.id })]); openMenu(event, actions);
             };
             const toggle = button("chevron-right", "Workers", () => {
@@ -592,10 +629,29 @@
             if (changed) controller.render(latestLibrary);
             save();
           };
-          section.ondragover = event => { if (Array.from(event.dataTransfer.types).includes("application/x-pkm-chat-id")) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } };
+          section.ondragover = event => {
+            if (!Array.from(event.dataTransfer.types).includes("application/x-pkm-chat-id")) return;
+            event.preventDefault(); event.dataTransfer.dropEffect = "move"; dragY = event.clientY;
+            if (hoverSection !== section) {
+              clearDrop(); hoverSection = section; section.dataset.dropTarget = "true";
+              if (!trash && !section.open) hoverTimer = setTimeout(() => {
+                hoverTimer = undefined;
+                collapsed.delete(group.id); section.open = true; controller.render(latestLibrary); save(); previewDrop(section, dragY);
+              }, 550);
+            }
+            if (!trash) previewDrop(section, dragY);
+          };
+          section.ondragleave = event => { if (!section.contains(event.relatedTarget)) clearDrop(); };
           section.ondrop = event => {
             event.preventDefault(); const id = event.dataTransfer.getData("application/x-pkm-chat-id");
-            if (library.chats.some(chat => chat.id === id && !chat.trashedAt && !parent(chat))) post(trash ? "trashChat" : "moveChat", { id, value: group.id });
+            const source = library.chats.find(chat => chat.id === id && !chat.trashedAt && !parent(chat));
+            const beforeId = dropBefore;
+            clearDrop(); draggingId = undefined;
+            if (!source) return;
+            if (trash) { post("trashChat", { id, value: group.id }); return; }
+            moveOrder(id, beforeId);
+            if (source.groupId !== group.id) post("moveChat", { id, value: group.id });
+            controller.render(latestLibrary);
           };
           const cleanups = trash ? (library.deletionCleanups || []).map(item => {
             const row = document.createElement("div"); row.className = "chat-list-row"; row.dataset.deletionCleanup = item.id;
@@ -613,9 +669,10 @@
         for (const id of sections.keys()) if (!groups.some(group => group.id === id)) sections.delete(id);
         root.scrollTop = scroll;
         const elapsedMs = Math.round(performance.now() - renderStarted);
-        if (trace || elapsedMs >= 100) post("chatListRender", { params: { phase: "completed", chats: library.chats.length, elapsedMs } });
+        if (!presentationRestricted() && (trace || elapsedMs >= 100)) post("chatListRender", { params: { phase: "completed", chats: library.chats.length, elapsedMs } });
         lastTraceSize = library.chats.length;
         if (fresh.length) save();
+        if (presentationRestricted()) globalThis.PkmHostHealth.restrictControls();
       },
     };
     return controller;

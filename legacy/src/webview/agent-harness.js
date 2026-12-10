@@ -884,6 +884,9 @@
     toolbar.append(title, manual, autoLabel, status);
     if (options.openBrowser) toolbar.append(button('Open in browser', () => void options.openBrowser(session.sessionId).catch(showError)));
     const warning = el('p', '', 'pkm-harness-warning');
+    const queueBox = el('section', undefined, 'pkm-harness-queue');
+    queueBox.setAttribute('aria-label', 'Task queue and Agent status');
+    let queueBusy = false;
     const dashboard = el('section', undefined, 'pkm-harness-dashboard');
     dashboard.setAttribute('aria-label', 'Agent runtime dashboard');
     const diagramTabs = el('nav', undefined, 'pkm-harness-diagram-tabs');
@@ -914,11 +917,96 @@
     const dialog = el('dialog'), dialogTitle = el('h3'), dialogBody = el('pre');
     dialog.append(dialogTitle, button('Close preview', () => dialog.close()), dialogBody);
     diagramDetail.append(diagramContent, overviewBox, tabbar, breadcrumbs, tools, viewport, inspector);
-    root.append(toolbar, error, dashboard, diagramTabs, diagramDetail, warning, dialog);
+    root.append(toolbar, error, queueBox, dashboard, diagramTabs, diagramDetail, warning, dialog);
     container.append(root);
     function view() { if (!views.has(active)) views.set(active, { zoom:1, left:0, top:0, selected:'' }); return views.get(active); }
     function capture() { if (!active) return; Object.assign(view(), { left:viewport.scrollLeft, top:viewport.scrollTop }); }
     function showError(value) { error.textContent = value instanceof Error ? value.message : String(value); }
+    async function queueAction(command, focus) {
+      if (queueBusy || disposed) return;
+      queueBusy = true; drawQueue();
+      try {
+        await options.request('queueAction', { sessionId:session.sessionId, command });
+        await refresh(true);
+      } catch (value) {
+        await refresh(true);
+        if (!disposed) showError(value);
+      } finally {
+        queueBusy = false;
+        if (!disposed) {
+          drawQueue();
+          [...queueBox.querySelectorAll('[data-harness-focus]')].find(node => node.dataset.harnessFocus === focus)?.focus({ preventScroll:true });
+        }
+      }
+    }
+    function drawQueue() {
+      const focused = document.activeElement?.dataset.harnessFocus;
+      const historyOpen = queueBox.querySelector('details')?.open === true;
+      const queue = session.harness?.queue;
+      queueBox.replaceChildren(el('h3', 'Task queue / Agent status'));
+      if (!queue) {
+        queueBox.append(el('p', 'Queue state unavailable. Historical attempts do not establish current Agent activity.'));
+        return;
+      }
+      const tasks = list(queue.tasks), history = list(queue.history), counts = new Map();
+      tasks.forEach(task => counts.set(task.state, (counts.get(task.state) || 0) + 1));
+      const summary = el('p', `${tasks.length} current${counts.size ? ` / ${[...counts].map(([state,count]) => `${count} ${state}`).join(' / ')}` : ''}`, 'pkm-harness-queue-summary');
+      summary.setAttribute('role','status');
+      queueBox.append(summary);
+      const relation = queue.relationship?.kind === 'worker'
+        ? `Worker of ${queue.relationship.managerChatId} / recorded worker state: ${queue.relationship.state || 'unknown'}`
+        : 'Chat Agent';
+      queueBox.append(el('p', `${relation}: ${queue.agent?.agentId || 'identity not recorded'}${queue.paused ? ' / admission paused' : ''}`, 'pkm-harness-queue-agent'));
+      const capability = session.queueControl;
+      const reason = capability?.available ? '' : capability?.reason || 'Live account queue authority is not attached; this view is read-only.';
+      const controls = el('div', undefined, 'pkm-harness-queue-controls');
+      const control = (label, command, disabledReason, focus) => {
+        const node = button(label, () => void queueAction(command, focus));
+        node.dataset.harnessFocus = focus;
+        node.disabled = queueBusy || !!reason || !!disabledReason;
+        node.title = reason || disabledReason || label;
+        return node;
+      };
+      controls.append(control(queue.paused ? 'Resume admission' : 'Pause admission',
+        { operation:queue.paused ? 'resume' : 'pause', expectedRevision:queue.revision },
+        !tasks.some(task => task.task) ? 'No current canonical tasks are recorded.' : '', 'queue-admission'));
+      const unsupported = el('span', 'Cancel / preempt unavailable: requires live runtime receipts.', 'pkm-harness-unknown');
+      controls.append(unsupported); queueBox.append(controls);
+      queueBox.append(el('small', reason || 'Admission controls do not interrupt running work or prove a safe checkpoint. Changes are re-read from the backend.'));
+      const rows = el('ul', undefined, 'pkm-harness-queue-tasks');
+      for (const item of tasks) {
+        const row = el('li'), task = item.task;
+        row.dataset.queueTask = item.id; row.dataset.state = item.state;
+        const line = el('div', undefined, 'pkm-harness-queue-task-head');
+        line.append(el('strong', item.text || item.id), el('span', item.state, 'pkm-harness-queue-state'));
+        row.append(line);
+        row.append(el('small', `${task ? `priority ${task.priority} / FIFO sequence ${task.sequence} / version ${task.workerVersion}${task.attemptId ? ` / attempt ${task.attemptId}` : ''}` : 'No canonical task record; execution state unknown.'}${item.editing ? ' / being edited' : ''}`));
+        if (task?.blocker) row.append(el('p', `${task.blocker.owner}: ${task.blocker.action} / requires: ${list(task.blocker.resumeConditions).join(', ')}`, 'pkm-harness-blocked'));
+        else if (item.missingDependencies?.length) row.append(el('p', `Dependencies incomplete: ${item.missingDependencies.join(', ')}`, 'pkm-harness-blocked'));
+        if (task) {
+          const actions = el('div', undefined, 'pkm-harness-queue-controls');
+          const blocked = item.priorityEditable ? '' : 'Only unclaimed, unedited queued tasks can change priority.';
+          for (const [label, delta] of [['Raise priority', -1], ['Lower priority', 1]]) {
+            const priority = task.priority + delta;
+            actions.append(control(label, { operation:'priority', expectedRevision:queue.revision, taskId:item.id,
+              expectedVersion:task.workerVersion, priority }, blocked || (!Number.isSafeInteger(priority) || priority < 0 ? 'Priority is at its limit.' : ''),
+              key('queue-priority',item.id,delta)));
+          }
+          row.append(actions);
+        }
+        rows.append(row);
+      }
+      if (!tasks.length) rows.append(el('li', 'No current queued tasks recorded.'));
+      queueBox.append(rows);
+      if (history.length || queue.omittedHistory) {
+        const details = el('details'), previous = el('ul');
+        details.open = historyOpen;
+        details.append(el('summary', `Historical task outcomes (${history.length} shown${queue.omittedHistory ? `, ${queue.omittedHistory} older omitted` : ''})`));
+        history.slice().reverse().forEach(task => previous.append(el('li', `${task.taskId}: ${task.state} / version ${task.workerVersion}${task.terminal?.receiptId ? ` / receipt ${task.terminal.receiptId}` : ''}`)));
+        details.append(previous); queueBox.append(details);
+      }
+      if (focused) [...queueBox.querySelectorAll('[data-harness-focus]')].find(node => node.dataset.harnessFocus === focused)?.focus({ preventScroll:true });
+    }
     function inspect(node) {
       view().selected = node.id;
       for (const card of viewport.querySelectorAll('.pkm-harness-node')) {
@@ -1451,7 +1539,7 @@
       title.textContent = next.task || 'PKM Chat';
       status.textContent = `Recorded: ${next.harness?.state || next.status}${next.harness?.currentPhase?.label ? ` / ${next.harness.currentPhase.label}` : ''}${next.liveness?.state ? ` / liveness: ${next.liveness.state}` : ''} / record: ${next.updatedAt || 'unknown'} / refreshed ${new Date().toLocaleTimeString()}`;
       warning.textContent = model.warnings.join('\n'); error.textContent = '';
-      drawDashboard(); drawOverview(); draw();
+      drawQueue(); drawDashboard(); drawOverview(); draw();
       options.onUpdate?.(session, model);
     }
     async function refresh(force = false) {

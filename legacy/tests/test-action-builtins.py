@@ -9,9 +9,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resources"))
-from action_modules import COPY_FIXTURE_ARTIFACT, ModuleRuntime, builtin_definitions
+from action_modules import COPY_FIXTURE_ARTIFACT, LAUNCHERS, ModuleRuntime, builtin_definitions
 from action_runtime import ActionRuntime, register_action_tools
 from fastmcp import Client, FastMCP
 from jsonschema import ValidationError
@@ -21,8 +22,37 @@ class Builtins(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="pkm-action-builtins-")
         self.addCleanup(self.temporary.cleanup)
+        (Path(self.temporary.name) / "store").mkdir(mode=0o700)
         self.runtime = ModuleRuntime(Path(self.temporary.name) / "store")
         self.runtime.configure_workspace(self.temporary.name)
+        self.processes = []
+        spawn = subprocess.Popen
+
+        def start(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            self.processes.append(process)
+            return process
+
+        launcher = patch("subprocess.Popen", new=start)
+        launcher.start()
+        self.addCleanup(launcher.stop)
+        self.addCleanup(self.stop_workers)
+
+    def stop_workers(self):
+        for path in (self.runtime.root / "runs").glob("*/run.json"):
+            record = json.loads(path.read_text())
+            if not record.get("parent_run_id") and record["state"] in {"running", "waiting"}:
+                self.runtime.cancel(record["run_id"])
+        for process in self.processes:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+        for run_id, process in list(LAUNCHERS.items()):
+            if process in self.processes:
+                LAUNCHERS.pop(run_id, None)
 
     def state(self, run_id, states, timeout=20):
         until = time.monotonic() + timeout

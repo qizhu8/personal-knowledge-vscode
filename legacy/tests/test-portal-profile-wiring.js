@@ -12,8 +12,9 @@ function visit(node) {
   if (ts.isNewExpression(node) && node.expression.getText(ast) === "PeerSession") {
     const options = node.arguments[0];
     const profiles = options.properties.find(property => property.name?.getText(ast) === "profileSnapshots").initializer.getText(ast);
-    assert.equal(vm.runInNewContext(profiles, { peerRoot: "/legacy", adoptedRoomHostOwner: () => undefined }), true);
-    assert.equal(vm.runInNewContext(profiles, { peerRoot: "/owned", adoptedRoomHostOwner: () => ({}) }), false);
+    const portalUsesRetainedContext = root => root === "/legacy";
+    assert.equal(vm.runInNewContext(profiles, { peerRoot: "/legacy", portalUsesRetainedContext }), true);
+    assert.equal(vm.runInNewContext(profiles, { peerRoot: "/owned", portalUsesRetainedContext }), false);
     execution = options.properties.find(property => property.name?.getText(ast) === "execute").initializer.getText(ast);
   }
   ts.forEachChild(node, visit);
@@ -37,7 +38,8 @@ test("controlled Portal forwards exactly the explicit Profile snapshot through t
   const factory = vm.runInContext(ts.transpileModule(`(function () { return ${execution}; })`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   const host = { chatPortals:new Map(), portalEpochs:new Map(), portalPermissions: new Map(), portalExecutions: new Map(), portalTaskChats: new Map(),
-    endpointChatId: id => id, endpoint: () => undefined };
+    endpointChatId: id => id, endpoint: () => undefined, portalUsesRetainedContext: root => root === "/knowledge",
+    admitPortalOperation: async (kind, id) => { assert.equal(kind, "task"); assert.equal(id, owner.id); } };
   const execute = factory.call(host);
   const snapshot = { schema: "fixture-explicit-snapshot" };
   assert.deepEqual(await execute("task", new AbortController().signal, "request", snapshot), { ok: true });

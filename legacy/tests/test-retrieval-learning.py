@@ -575,7 +575,8 @@ class TestWorkerLearning(unittest.TestCase):
     def test_http_scoped_serving_feedback_and_disable(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
             root = Path(temporary)
-            for name in ("retrieval_worker.py", "retrieval_runtime.py", "retrieval_solutions.py", "retrieval_solution_resources.py"):
+            for name in ("retrieval_worker.py", "retrieval_drain.py", "retrieval_owners.py",
+                         "retrieval_runtime.py", "retrieval_solutions.py", "retrieval_solution_resources.py"):
                 shutil.copy2(RESOURCES / name, root)
             (root / "vendor").mkdir()
             shutil.copy2(RESOURCES / "vendor/adaptive_skill_retrieval-0.3.0.dev2026100504-py3-none-any.whl", root / "vendor")

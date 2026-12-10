@@ -7,7 +7,8 @@ const ts = require("typescript");
 
 const panelJs = fs.readFileSync(path.join(__dirname, "..", "dist", "webview", "panel.js"), "utf8");
 const panelCss = fs.readFileSync(path.join(__dirname, "..", "dist", "webview", "panel.css"), "utf8");
-const sourceTs = fs.readFileSync(path.join(__dirname, "..", "src", "mcp/mcp.ts"), "utf8");
+const sourceTs = ["mcp.ts", "mcp-generation-files.ts", "mcp-generation-versions.ts"]
+  .map(name => fs.readFileSync(path.join(__dirname, "..", "src", "mcp", name), "utf8")).join("\n");
 const solutionSource = fs.readFileSync(path.join(__dirname, "..", "resources", "retrieval_solution.py"), "utf8");
 const extensionTs = fs.readFileSync(path.join(__dirname, "..", "src", "extension.ts"), "utf8");
 const sourcePanelCss = fs.readFileSync(path.join(__dirname, "..", "src", "webview", "panel.css"), "utf8");
@@ -105,7 +106,12 @@ assert.match(sourceTs, /promptManagerDownloadFailure/);
 assert.match(sourceTs, /--no-deps", wheel/);
 assert.match(sourceTs, /PROMPT_MANAGER_WHEEL_SHA256/);
 assert.match(sourceTs, /RETRIEVAL_ENGINE_WHEEL_SHA256/);
-assert.match(sourceTs, /import fastmcp, prompt_manager, websockets, adaptive_skill_retrieval/);
+const runtimeImportProbe = sourceTs.match(/function runtimeImportProbe\(\): string \{[\s\S]*?\n\}/);
+assert(runtimeImportProbe, "managed runtime dependency health probe must exist");
+assert.match(runtimeImportProbe[0], /const core = "import fastmcp, prompt_manager, websockets, cryptography";/,
+  "base runtime health must still import every required core dependency");
+assert.match(runtimeImportProbe[0], /return require\("\.\.\/runtime\/application-policy"\)\.applicationInstalled\("retrieval"\)\s*\? core \+ "; from adaptive_skill_retrieval import ContentType, RetrievalEngine, SkillDocument, academic_bm25_benchmark_route, exact_match_route"\s*: core;/,
+  "Retrieval payload admission must guard its complete API health probe without skipping core checks");
 assert.match(solutionSource, /from adaptive_skill_retrieval\.solution_package import import_package/,
   "offline Solution import must require the retrieval wheel's solution_package API");
 assert.match(solutionSource, /except \(ImportError,[\s\S]{0,350}return 1/,
@@ -164,7 +170,7 @@ assert.doesNotMatch(panelJs, /Account MCP registration/,
   "an account binding must not be presented as an actual client registration");
 assert(panelJs.includes("~/.pkm/mcp-binding.json is not a client registration. Verify each client separately."),
   "the binding dashboard must explicitly distinguish binding from client discovery");
-assert.match(panelJs, /clientRegistration\?\.vscode\?\.definitionAvailable \? 'available on this host \(client discovery not verified\)'/,
+assert.match(panelJs, /Client discovery has not been verified\./,
   "a native definition must not be presented as verified client discovery");
 assert.match(panelJs, /Default CLI user configuration: \$\{esc\(data\?\.clientRegistration\?\.copilot\?\.state/,
   "CLI configuration state must be shown independently from native discovery");
@@ -259,9 +265,6 @@ assert.doesNotMatch(panelJs, /pkmSkillUpdateComplete|finishPkmSkillUpdates/,
 assert(panelJs.includes('class="mcp-path-table"'));
 assert.match(panelJs, /id="mcp-copilot-registration"/,
   "MCP settings must explain the separate Copilot CLI / SDK registration");
-for (const text of ["~/.copilot/mcp-config.json", "copilot mcp list", "copilot mcp get pkm", "Enabled only confirms configuration", "do not inherit VS Code MCP definitions"]) {
-  assert(panelJs.includes(text), `missing Copilot registration guidance: ${text}`);
-}
 const copilotElements = {
   "mcp-copilot-cfg-code": { textContent: "", removeAttribute(name) { this.removedAttribute = name; } },
   "mcp-copy-copilot-cfg": { disabled: true },
@@ -276,6 +279,10 @@ const copilotSandbox = {
 };
 vm.createContext(copilotSandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "webview", "panel", "50-mcp.js"), "utf8"), copilotSandbox);
+const clientSetupHtml = copilotSandbox.renderMcpClientSetup({});
+for (const text of ["~/.copilot/mcp-config.json", "copilot mcp list", "copilot mcp get pkm", "Enabled only confirms configuration", "do not inherit VS Code MCP definitions"]) {
+  assert(clientSetupHtml.includes(text), `missing Copilot registration guidance in wizard: ${text}`);
+}
 const lifecycle = {
   connectionState:"unverified", configuredGeneration:"generation-a", reason:"Prepared; verify actual client",
   instances:[
@@ -314,24 +321,34 @@ copilotSandbox.requestAnimationFrame = () => {};
 copilotSandbox.openMcpSetup("lifecycle");
 assert.deepEqual(reviewedSubtab, { owner: "mcp", tab: "debug" }, "Review lifecycle opens Debug rather than the main MCP tab.");
 copilotSandbox.updateGlobalMcpWarning({ installed:true, current:true, lifecycle });
-assert.equal(hidden.has("hidden"), false, "actual drain/uncertainty still raises an actionable warning");
-assert.equal(regenerate.textContent, "View connection details", "uncertain writes require connection details, not regeneration");
-assert.match(copilotElements["mcp-global-warning-text"].textContent, /unconfirmed outcome/);
+assert.equal(hidden.has("hidden"), false, "genuine uncertainty still explains what the user must check");
+assert.equal(regenerate.hidden, true, "uncertain writes never offer regeneration or a connection-details detour");
+assert.match(copilotElements["mcp-global-warning-text"].textContent, /Check the affected files or records before sending it again/);
 copilotSandbox.updateGlobalMcpWarning({ installed:true, current:true, lifecycle:{
   configuredGeneration:"generation-a",
   instances:[{ generation:"generation-old", observedState:"drained", heartbeatFresh:true,
     inFlight:0, uncertainCalls:0, controlError:"instance-registry-unavailable" }],
 } });
-assert.equal(hidden.has("hidden"), false, "old registry errors stay visible without inventing write uncertainty");
-assert.match(copilotElements["mcp-global-warning-text"].textContent, /Old MCP connections/);
-assert.match(copilotElements["mcp-global-warning-text"].textContent, /not a report of an uncertain write/);
+assert.equal(hidden.has("hidden"), true, "retired connection bookkeeping is not a user-facing global warning");
+assert.equal(copilotElements["mcp-global-warning-text"].textContent, "");
 copilotSandbox.updateGlobalMcpWarning({ installed:true, current:true, lifecycle:{
   configuredGeneration:"generation-a",
   instances:[{ generation:"generation-a", observedState:"drained", heartbeatFresh:true,
     inFlight:0, uncertainCalls:0, controlError:"instance-registry-unavailable" }],
 } });
-assert.match(copilotElements["mcp-global-warning-text"].textContent, /control error/);
-assert.doesNotMatch(copilotElements["mcp-global-warning-text"].textContent, /Old MCP/);
+assert.equal(hidden.has("hidden"), true, "connection diagnostics remain in Debug, not a global banner");
+assert.equal(copilotElements["mcp-global-warning-text"].textContent, "");
+copilotSandbox.updateGlobalMcpWarning({ installed:true, current:true, automaticSetup:{ state:"running" } });
+assert.equal(hidden.has("hidden"), true, "automatic preparation does not ask users to troubleshoot normal progress");
+copilotSandbox.updateGlobalMcpWarning({ store:{ valid:false } });
+assert.equal(hidden.has("hidden"), false, "missing user input retains its direct corrective action");
+assert.equal(regenerate.hidden, false);
+assert.equal(regenerate.textContent, "Choose Knowledge Root");
+let setupAction;
+copilotSandbox.beginMcpUiAction = command => { setupAction = command; };
+vm.runInContext('mcpStatusCache = { store:{ valid:false } };', copilotSandbox);
+regenerate.onclick();
+assert.equal(setupAction, "reconfigureKnowledgeRoot");
 copilotSandbox.updateGlobalMcpWarning({ installed:true, current:true });
 assert.equal(hidden.has("hidden"), true);
 for (const definition of [

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -12,13 +12,149 @@ import { build } from "esbuild";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startCompatibilityGatewayAuthority } from "../dist/compatibility-gateway-authority.js";
+import { createCompatibilityRuntimePayloadHost } from "../dist/compatibility-runtime-generations.js";
+import { prepareCompatibilityGatewayAdmission, startOrJoinCompatibilityGateway,
+  joinCurrentCompatibilityGatewayPeer } from "../dist/compatibility-gateway-coordination.js";
+import { acquireCompatibilityGatewayCustody } from "../dist/compatibility-gateway-custody.js";
+import { openCompatibilityRuntimeSelection } from "../dist/compatibility-runtime-selection.js";
 import { sharedManagedRequest } from "../dist/shared-managed-client.js";
 import { backendVersion } from "../dist/public-identity.js";
 import { compatibilityMcpFixture as fixture, compatibilityMcpValue as value } from "./compatibility-mcp-fixture.mjs";
+import { stageRuntimePayload } from "./compatibility-runtime-fixture.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 
-test("Original ↔ bundled v5 on existing pkm relays; interrupted Original writes quarantine custody", { timeout: 120_000 }, async t => {
+test("native registration adds a later fourth payload; clean restart restores the selected rollback artifact and missing selection blocks", { timeout: 120_000 }, async t => {
+      const f = await fixture(t);
+      const config = JSON.parse(await readFile(f.target.args[0], "utf8"));
+      const artifacts = join(f.base, "retained-runtime-artifacts");
+      await mkdir(artifacts, { mode: 0o700 });
+      const retain = async descriptor => {
+        const packageSha256 = hash(await readFile(join(descriptor.extensionPath, "package.json")));
+        const extensionPath = join(artifacts, hash(JSON.stringify([packageSha256, descriptor.runtimeBuild])));
+        await rename(descriptor.extensionPath, extensionPath);
+        return { ...descriptor, extensionPath, packageSha256,
+          payloadBuild: descriptor.runtimeBuild, payloadVersion: descriptor.version };
+      };
+      const releases = [];
+      for (let index = 1; index <= 3; index++)
+        releases.push(await retain(await stageRuntimePayload(f.base, `release-${index}`, `3.1.${index}`)));
+      const verifier = join(f.base, "retained-verifier.cjs");
+      await writeFile(verifier, await readFile(new URL("../legacy/dist/runtime/next-payload-verifier.js", import.meta.url)), { mode: 0o600 });
+      const managedRoot = join(f.base, "generation-control");
+      await mkdir(managedRoot, { mode: 0o700 });
+      await writeFile(join(managedRoot, "active-generation.json"),
+        JSON.stringify({ schema: "pkm.mcp.lifecycle/v1", generation: releases[0].generation }), { mode: 0o600 });
+      config.managedRoot = managedRoot; config.legacy.compatibleUpdates = false;
+      config.gateway = { generation: releases[0].generation, runtimeBuild: releases[0].runtimeBuild };
+      const { createNativePublicFacade: createFacade } = await import(pathToFileURL(
+        join(releases[0].extensionPath, "next-runtime/server/dist/native-public-mcp.js")));
+      const { acquireLinuxRootWriterFence } = createRequire(import.meta.url)("../legacy/dist/runtime/linux-root-writer-fence.js");
+      const attribution = { schema: "pkm.mcp.attribution/v1", source: "vscode-provider", scope: "shared-host",
+        hostId: randomUUID(), editorSessionId: randomUUID(), extensionHostPid: process.pid };
+      let observedBusiness = 0;
+      const host = { workbenchAttribution: attribution, chatAttribution: { ...attribution, source: "pkm-chat" },
+        acquireLegacyFence(root) {
+          const exclusive = acquireLinuxRootWriterFence(root, "exclusive", 500);
+          try { exclusive.assertHeld(); } finally { exclusive.release(); }
+          return acquireLinuxRootWriterFence(root, "shared", 500);
+        }, assertAllowed() {}, async confirm() { return true; },
+        async observeBusinessWork(work) { observedBusiness++; return work(); } };
+      const owned = [], managers = [], peers = [];
+      const waitForOwnerOnly = async manager => {
+        const deadline = Date.now() + 15_000;
+        while ((await manager.status()).members !== 1) {
+          if (Date.now() >= deadline) throw new Error("Owned fixture peers did not finish their verified departure.");
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      };
+      f.retainCleanup(async () => {
+        await Promise.allSettled(owned.map(client => client.close()));
+        await Promise.allSettled(peers.map(peer => peer.close()));
+        for (const manager of managers) {
+          try { await waitForOwnerOnly(manager); await manager.close(); }
+          catch { await manager.failClosed().catch(() => {}); }
+        }
+      });
+      const start = async () => {
+        const runtimePayloadHost = createCompatibilityRuntimePayloadHost({
+          path: verifier, sha256: hash(await readFile(verifier)),
+        }, [releases[0]], { artifactDirectory: artifacts });
+        const admission = await prepareCompatibilityGatewayAdmission(f.root,
+          () => acquireCompatibilityGatewayCustody(f.root, host.acquireLegacyFence));
+        const manager = await startOrJoinCompatibilityGateway(config, { ...config.gateway, managedRoot,
+          createFacade, assertVerified() {}, runtimePayloadHost, initialPayload: releases[0] }, host, admission);
+        managers.push(manager);
+        return manager;
+      };
+      const connect = async (manager, role) => {
+        const binding = manager.relay(role), client = new Client({ name: role, version: "1" });
+        owned.push(client);
+        const transport = new StdioClientTransport({ command: process.execPath,
+          args: [new URL("../dist/compatibility-gateway-relay.js", import.meta.url).pathname],
+          env: { ...process.env, HOME: join(f.base, "home"), PKM_SHARED_ORIGIN: binding.origin,
+            PKM_SHARED_SERVICE_ID: binding.serviceId, PKM_SHARED_TOKEN: binding.token }, stderr: "pipe" });
+        await client.connect(transport);
+        return client;
+      };
+      const call = (client, name, args = {}) => client.callTool({ name, arguments: args });
+      const manager = await start();
+      const clients = await Promise.all(["workbench", "chat"].map(role => connect(manager, role)));
+      const catalog = await clients[0].listTools();
+      await manager.registerRuntimePayload(releases[1]);
+      await manager.registerRuntimePayload(releases[2]);
+      await manager.approveSwitch(await manager.status(), releases[1]);
+      const before = await manager.status();
+      const fourth = await retain(await stageRuntimePayload(f.base, "release-4-after-start", "3.1.4"));
+      const artifact = join(fourth.extensionPath, "next-runtime/server/dist/native-public-mcp.js");
+      const bytes = await readFile(artifact);
+      await writeFile(artifact, Buffer.concat([bytes, Buffer.from("\n// invalid candidate\n")]));
+      await assert.rejects(manager.registerRuntimePayload(fourth), /digest mismatch/);
+      assert.equal((await manager.status()).selectionRevision, before.selectionRevision);
+      assert.match(JSON.stringify(await call(clients[0], "note_read", { slug: "Entry" })), /Original business content/);
+      await writeFile(artifact, bytes);
+      const native = await joinCurrentCompatibilityGatewayPeer(f.root, host);
+      peers.push(native);
+      await native.registerRuntimePayload(fourth);
+      await native.close();
+      const standalone = { schema: "pkm.mcp.attribution/v1", source: "standalone", scope: "unknown" };
+      const external = await joinCurrentCompatibilityGatewayPeer(f.root, { ...host, relayRoles: ["workbench"],
+        externalPeer: { writable: false }, workbenchAttribution: standalone, chatAttribution: standalone });
+      peers.push(external);
+      await assert.rejects(external.registerRuntimePayload(fourth), /requires recovery/);
+      await assert.rejects(external.approveSwitch(await external.status(), fourth), /requires recovery/);
+      const externalClient = await connect(external, "workbench");
+      const observedBeforePeer = observedBusiness;
+      assert.match(JSON.stringify(await call(externalClient, "note_read", { slug: "Entry" })), /Original business content/);
+      assert(observedBusiness > observedBeforePeer, "Every external peer's business admission must run the original owner's observer.");
+      await externalClient.close();
+      await external.close();
+      await waitForOwnerOnly(manager);
+      await manager.approveSwitch(await manager.status(), fourth);
+      for (const client of clients) {
+        assert.equal(value(await call(client, "check_version")).version, "3.1.4");
+        assert.deepEqual(await client.listTools(), catalog);
+      }
+      await manager.approveSwitch(await manager.status(), releases[1]);
+      assert.throws(() => openCompatibilityRuntimeSelection(f.root, config.legacy, () => {}), /UNKNOWN/);
+      await Promise.all(clients.map(client => client.close()));
+      await manager.close(); managers.splice(managers.indexOf(manager), 1);
+      const restored = await start();
+      const restoredClients = await Promise.all(["workbench", "chat"].map(role => connect(restored, role)));
+      assert.equal((await restored.status()).generation, releases[1].generation);
+      assert.equal(value(await call(restoredClients[0], "check_version")).version, "3.1.2");
+      assert.match(JSON.stringify(await call(restoredClients[0], "note_read", { slug: "Entry" })), /Original business content/);
+      await Promise.all(restoredClients.map(client => client.close()));
+      await restored.close(); managers.splice(managers.indexOf(restored), 1);
+      const instances = await readdir(join(f.managed, "instances"));
+      await rename(releases[1].extensionPath, releases[1].extensionPath + ".missing");
+      await assert.rejects(start(), /restore failed.*no canonical or older runtime fallback/);
+      assert.deepEqual(await readdir(join(f.managed, "instances")), instances,
+        "Missing selected code must fail before launching any fallback business adapter.");
+      assert.equal(JSON.parse(await readFile(join(f.root, ".pkm/state/compatibility-gateway/runtime-selection.json"))).selected.generation,
+        releases[1].generation);
+    });
+test("PKM runtime generations retain connected relays, upgrade and rollback; UNKNOWN quarantines custody", { timeout: 120_000 }, async t => {
   const f = await fixture(t);
   const config = JSON.parse(await readFile(f.target.args[0], "utf8"));
   async function stage() {
@@ -38,6 +174,19 @@ test("Original ↔ bundled v5 on existing pkm relays; interrupted Original write
     } };
   }
   const bundled = await stage();
+  const upgrades = await Promise.all([
+    stageRuntimePayload(f.base, "runtime-release-2", "3.0.4"),
+    stageRuntimePayload(f.base, "runtime-release-3", "3.0.5"),
+  ]);
+  const incompatible = [
+    { ...upgrades[0], generation: randomUUID(), catalogVersion: 2 },
+    { ...upgrades[0], generation: randomUUID(), storageVersion: "original/v2" },
+  ];
+  const verifier = join(f.base, "next-payload-verifier.cjs");
+  await writeFile(verifier, await readFile(new URL("../legacy/dist/runtime/next-payload-verifier.js", import.meta.url)), { mode: 0o600 });
+  bundled.runtimePayloadHost = createCompatibilityRuntimePayloadHost({
+    path: verifier, sha256: hash(await readFile(verifier)),
+  }, [...upgrades, ...incompatible]);
   assert.notEqual(bundled.runtimeBuild, config.legacy.runtimeBuild);
   config.legacy.compatibleUpdates = false;
   config.managedRoot = bundled.managedRoot;
@@ -49,10 +198,12 @@ test("Original ↔ bundled v5 on existing pkm relays; interrupted Original write
   const chatAttribution = { ...workbenchAttribution, source: "pkm-chat", scope: "chat", chatId: randomUUID() };
   let confirm = true;
   let chatBusy = false, chatStartsDuringApproval = false;
+  const unknownBusiness = [];
   const host = { workbenchAttribution, chatAttribution, hasActiveChatWork: () => chatBusy, async confirm() {
     if (chatStartsDuringApproval) chatBusy = true;
     return confirm;
-  }, acquireLegacyFence(root) {
+  }, async observeBusinessWork(work) { return work(); },
+  onBusinessUncertain(reason) { unknownBusiness.push(reason); }, acquireLegacyFence(root) {
     assertLinuxRootStillLegacyWritable(root);
     const preflight = acquireLinuxRootWriterFence(root, "exclusive", 500);
     try { preflight.assertHeld(); } finally { preflight.release(); }
@@ -112,11 +263,11 @@ test("Original ↔ bundled v5 on existing pkm relays; interrupted Original write
     const versions = await Promise.all(clients.map(async ({ client, transport, pid }) => {
       const read = value(await call(client, "check_version"));
       assert.equal(authority.status().version, read.version);
-      assert.equal(authority.status().candidates.find(item => item.mode === mode).version, read.version);
+      assert.equal(authority.status().candidates.find(item => item.generation === target.generation).version, read.version);
       assert.equal(transport.pid, pid);
       assert.equal(read.runtime.generation, target.generation);
       assert.equal(read.runtime.runtimeBuild, target.runtimeBuild);
-      assert.equal(read.dispatchMode, mode);
+      assert.deepEqual(read.dispatchSelection, { generation: target.generation, runtimeBuild: target.runtimeBuild });
       assert.equal(read.routeRuntime.generation, authority.relay("workbench").serviceId);
       assert.notEqual(read.routeRuntime.generation, read.runtime.generation);
       if (mode === "original") {
@@ -228,8 +379,8 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
   assert.deepEqual(authority.status().selectionRevision, firstObservation.selectionRevision);
   const phases = [];
   const observeDrain = () => {
-    const { phase, mode, selectionRevision } = authority.status();
-    phases.push({ phase, mode, selectionRevision });
+    const { phase, generation, selectionRevision } = authority.status();
+    phases.push({ phase, generation, selectionRevision });
   };
   confirm = false;
   assert.equal((await authority.approveSwitch(firstObservation, "bundled-v5", observeDrain)).applied, false);
@@ -249,7 +400,7 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
   }), /acknowledgment required/);
   await sharedManagedRequest(offlineBinding, "/shared/ack", { clientId: offlineClientId, dispatchGeneration: oldGeneration });
   await authority.approveSwitch(firstObservation, "bundled-v5", observeDrain);
-  assert.deepEqual(phases, [{ phase: "draining", mode: "original", selectionRevision: firstObservation.selectionRevision }]);
+  assert.deepEqual(phases, [{ phase: "draining", generation: config.legacy.generation, selectionRevision: firstObservation.selectionRevision }]);
   assert.equal(authority.status().phase, "accepting");
   assert(authority.status().clients.every(client => client.phase === "quarantined"));
   await assert.rejects(sharedManagedRequest(offlineBinding, "/shared/call", {
@@ -269,6 +420,39 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
   assert.equal(authority.status().uncertain, false);
   await sharedManagedRequest(offlineBinding, "/shared/leave", { clientId: offlineClientId });
   const v5Version = await sharedVersion("bundled-v5");
+  const beforePreparation = authority.status();
+  for (const candidate of incompatible)
+    await assert.rejects(authority.prepareGeneration(candidate), /incompatible/);
+  assert.equal(authority.status().selectionRevision, beforePreparation.selectionRevision);
+  const candidateFile = join(upgrades[0].extensionPath, "next-runtime/server/dist/native-public-mcp.js");
+  const candidateBytes = await readFile(candidateFile);
+  await writeFile(candidateFile, Buffer.concat([candidateBytes, Buffer.from("\n// corrupted candidate\n")]));
+  await assert.rejects(authority.prepareGeneration(upgrades[0]), /digest mismatch/);
+  assert.equal(authority.status().selectionRevision, beforePreparation.selectionRevision);
+  await sharedVersion("bundled-v5");
+  await writeFile(candidateFile, candidateBytes);
+  chatBusy = true;
+  await assert.rejects(authority.prepareGeneration(upgrades[0]), /Outstanding work/);
+  chatBusy = false;
+  await assert.rejects(authority.prepareGeneration({ generation: randomUUID(), runtimeBuild: "0".repeat(64),
+    createFacade() { throw new Error("Untrusted factory must not execute"); }, authorized: true }), /host payload inventory/);
+  for (const candidate of upgrades) {
+    await authority.prepareGeneration(candidate);
+    await authority.approveSwitch(authority.status(), candidate);
+    for (const { client, transport, pid } of clients) {
+      const observed = value(await call(client, "check_version"));
+      assert.equal(observed.version, candidate.version);
+      assert.equal(observed.runtime.generation, candidate.generation);
+      assert.equal(observed.runtime.runtimeBuild, candidate.runtimeBuild);
+      assert.equal(transport.pid, pid);
+      assert.deepEqual(await client.listTools(), publicTools);
+      assert.match(JSON.stringify(await call(client, "note_read", { slug: "Entry" })), /Written through Original/);
+    }
+    assert.deepEqual(authority.status().originalConnections.map(item => item.runtime.instanceId), originalInstances);
+  }
+  assert.equal(authority.status().candidates.length, 4);
+  await authority.approveSwitch(authority.status(), bundled);
+  await sharedVersion("bundled-v5");
   assert(authority.status().clients.every(client => client.phase === "acknowledged"));
   await assert.rejects(browser.read(args), /no longer current/);
   const reboundBrowser = authority.bindBrowserReads();
@@ -316,6 +500,7 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
     assert.throws(() => process.kill(runtime.pid, 0), { code: "ESRCH" });
   }
   const reopened = await startCompatibilityGatewayAuthority(config, bundled, host, "original");
+  assert.deepEqual(unknownBusiness, [], "Refusals and preparation failures are not UNKNOWN Root effects.");
   let quarantined = false;
   f.retainCleanup(async () => { if (!quarantined) await reopened.close(); });
   const { client } = await connect("chat", reopened);
@@ -334,6 +519,7 @@ mcp.exports.ensureMcpRuntime(undefined).then(() => {
   } finally { if (stopped) process.kill(pid, "SIGCONT"); }
   assert.equal(reopened.status().phase, "action-required");
   assert.equal(reopened.status().uncertain, true);
+  assert.equal(unknownBusiness.length, 1, "Only the genuinely interrupted backend operation marks account work UNKNOWN.");
   await assert.rejects(reopened.approveSwitch(reopened.status(), "bundled-v5"), /outstanding work/);
   await client.close();
   const interrupted = reopened.status().originalConnections;

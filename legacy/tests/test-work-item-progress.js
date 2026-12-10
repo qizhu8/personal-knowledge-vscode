@@ -1,7 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const store = require("../dist/knowledge/filestore");
@@ -10,7 +9,7 @@ const task = (id, fields = {}) => ({ id, title: "Same title", goal: "Recorded co
   acceptance: ["Inspect exact records"], state: "Planning", evidence: [], ...fields });
 const user = { id: "user:local", role: "user" };
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-progress-"));
+  const root = fs.mkdtempSync(path.join(__dirname, ".pkm-progress-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   store.setStorePath(root);
   const create = (slug, items) => {
@@ -21,6 +20,25 @@ function fixture(t) {
   return { root, create };
 }
 const reference = record => ({ slug: record.slug, id: record.item.id, digest: record.digest, knowledgeId: record.knowledgeId });
+
+test("enrolled progress and inspection include every ancestor and descendant without rewriting source", t => {
+  const {root,create} = fixture(t);
+  create("Tree",["direction","feature","idea","task","task"].map((developmentKind,index)=>task(`node-${index}`,{
+    developmentKind,projectId:"project-one",...(index ? {parentId:`node-${index-1}`} : {})})));
+  const file=path.join(root,"notes/Tree.md"), before=fs.readFileSync(file,"utf8");
+  const progress=projectWorkItemProgress("project-one");
+  assert.equal(progress.records.length,5);
+  const leaf=progress.records.find(record=>record.item.id==="node-4");
+  assert.deepEqual(inspectWorkItem(reference(leaf)).related.map(record=>record.item.id),
+    ["node-0","node-1","node-2","node-3"]);
+  const rootItem=progress.records.find(record=>record.item.id==="node-0");
+  assert.deepEqual(inspectWorkItem(reference(rootItem)).related.map(record=>record.item.id),
+    ["node-1","node-2","node-3","node-4"]);
+  assert.equal(fs.readFileSync(file,"utf8"),before);
+  fs.writeFileSync(file,before.replace('"parentId": "node-3"','"parentId": "missing"'));
+  assert.throws(()=>projectWorkItemProgress("project-one"),/could not be read|missing/);
+  assert.throws(()=>inspectWorkItem(reference(leaf)),/could not be read|missing/);
+});
 
 test("timeline pins its read clock and labels long-lived, waiting, absent and inconsistent audit as unverified, never compute", () => {
   const context = { window: { addEventListener() {} }, esc: value => String(value ?? ""),

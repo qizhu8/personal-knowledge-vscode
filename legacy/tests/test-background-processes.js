@@ -52,6 +52,14 @@ const windows = describeBackgroundProcesses([{
 assert.equal(windows.length, 1);
 assert.equal(windows[0].entryPath, "C:\\Knowledge Root\\mcp-server\\server.py");
 assert.equal(windows[0].kind, "mcp");
+const accountProcesses = describeBackgroundProcesses([{
+  pid: 201, parentPid: 1, elapsedSeconds: 30, rssBytes: 4096,
+  command: "/usr/bin/node /home/user/.pkm-platform/backend/runtime-build/account-backend.js --account-backend /home/user/.pkm-platform/backend --token must-not-expose",
+}], () => ({}));
+assert.equal(accountProcesses.length, 1, "account-owned processes must remain visible outside extension installations");
+assert.equal(accountProcesses[0].kind, "service");
+assert.equal(accountProcesses[0].pid, 201);
+assert.doesNotMatch(JSON.stringify(accountProcesses), /must-not-expose|command|--token/);
 
 const observedAt = Date.parse("2026-10-22T18:40:00Z");
 const installedExtension = { version: "3.2.89", buildId: "a".repeat(64), builtAt: new Date(observedAt).toISOString() };
@@ -181,6 +189,9 @@ assert.equal(assessBackgroundProcess(currentMcp).state, "unverified", "missing i
     await refresh.click();
     assert(await page.getByRole("button", { name: "Refreshing…" }).isDisabled());
     assert.equal(await page.evaluate(() => window.__asks[0][0]), "backgroundProcesses");
+    await page.getByRole("button", { name: "Account Backend", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.__asks.at(-1)[0]), "accountBackend",
+      "shared Browser and VS Code use the guarded account-management command");
     await page.evaluate(() => backgroundTasksOnSnapshot({ tasks: [] }));
     assert.equal(await page.locator('details.background-process-group[open]').count(), 3, "task refresh preserves category expansion");
     await mcpGroup.locator(':scope > summary').click();

@@ -28,6 +28,9 @@ try {
   ({ ApiChatStore, apiChatStatus } = require("../dist/chat/api-chat-store"));
   ({ captureExecutionContext } = require("../dist/chat/execution-context"));
 } finally { Module._load = originalLoad; }
+ApiChatView = require("./fixtures/chat-controller-runtime").bindChatControllerRuntime(ApiChatView, host, {
+  knowledgeRoot: () => require("../dist/knowledge/filestore").getStorePath(),
+});
 
 async function until(predicate, label, diagnose, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs;
@@ -48,6 +51,8 @@ function tool(res, name, args) {
 
 async function harness(t, respond) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-worker-test-"));
+  const knowledge = require("../dist/knowledge/filestore"), previousRoot = knowledge.getStorePath();
+  knowledge.setStorePath(directory);
   const requests = [];
   const approvals = [];
   const errors = [];
@@ -84,9 +89,33 @@ async function harness(t, respond) {
     maximum = 10;
     automatic = 3;
     capabilityProfile = "legacy";
+    knowledge.setStorePath(previousRoot);
   });
   return { provider, root, requests, approvals, errors, privateDirectory, directory };
 }
+
+test("worker overview reuses unchanged histories and observes external revisions without inference", async t => {
+  const { provider, root, requests } = await harness(t, (_payload, res) => answer(res, "No model expected"));
+  const worker = fixtures.conversation({ title:"Overview fixture" });
+  provider.store.save(worker);
+  root.messages.push({ id:randomUUID(), role:"assistant", content:"Assigned", status:"complete", delegations:[
+    { id:randomUUID(), chatId:worker.id, chatUrl:`pkm://chats/${fixtures.namespace}/${worker.id}`, status:"complete" },
+  ] });
+  provider.store.save(root);
+  const entries = provider.store.list(true);
+  let reads = 0;
+  const load = provider.store.load.bind(provider.store);
+  t.mock.method(provider.store, "load", (...args) => { if (args[0] === worker.id) reads++; return load(...args); });
+  const overview = () => provider.workerOverview(root, entries);
+  overview(); overview(); overview();
+  assert.equal(reads, 1, "unchanged worker segments are unpacked only once, not on every state publish");
+  const peer = new ApiChatStore(provider.store.stateDirectory, fixtures.namespace);
+  const updated = peer.load(worker.id, false);
+  updated.title = "Updated external fixture"; peer.save(updated);
+  assert.equal(overview().nodes.find(node => node.chatId === worker.id).title, updated.title);
+  assert.equal(reads, 2, "an external revision invalidates the cached history");
+  assert.equal(requests.length, 0);
+});
 
 test("group-path Chat discovery filters before pagination and never dispatches work", async t => {
   const {provider, requests} = await harness(t, (_payload, res) => answer(res, "No model expected"));
@@ -227,6 +256,9 @@ test("overlapping declared worker ownership is rejected before any child dispatc
 
   await provider.send("Check conflicting assignments", root);
   assert.match(result.error, /overlap/);
+  assert.match(result.error, /task 2 conflicts with task 1 in this batch/);
+  assert.match(result.error, /writeScope "src\/shared.ts" \/ "src\/shared.ts"/);
+  assert.match(result.error, /rejected before reserving or dispatching any task/);
   assert.equal(requests.length, 2, "rejected ownership must not create worker inference requests");
   assert.equal(provider.store.load(root.id, false).messages.flatMap(message => message.delegations || []).length, 0);
 });
@@ -340,6 +372,59 @@ test("worker result identities fail explicitly and legacy assignments stay scope
   target.messages.splice(1, 1);
   assert.equal(provider.delegationReply(legacy, target), undefined, "missing legacy answer cannot borrow another input's response");
   assert.throws(() => provider.refreshDelegation({ ...legacy, archived:true }), /archive.*unavailable/i);
+});
+
+for (const temporary of [false, true]) test(`pre-inference failure can be inspected and resolved for a ${temporary ? "temporary" : "reusable"} worker`, async t => {
+  let receipt, diagnostic, resolved, rounds = 0;
+  const { provider, root, errors, requests } = await harness(t, (payload, res) => {
+    if (++rounds === 1) tool(res, "read_chat_result", { receiptId:receipt.id });
+    else if (rounds === 2) {
+      diagnostic = JSON.parse(payload.messages.at(-1).content);
+      tool(res, "resolve_worker", { receiptId:diagnostic.id, activityId:diagnostic.activityId, attemptId:diagnostic.attemptId });
+    } else {
+      resolved = JSON.parse(payload.messages.at(-1).content);
+      answer(res, "Failed dispatch acknowledged; no saved assistant evidence was accepted.");
+    }
+  });
+  provider.dispatchWorkerEvents = () => {};
+  const treeId = provider.store.workerTrees.create(root.id);
+  root.workerState = { treeId, executionContext:provider.captureExecution(root), sleeping:false, stopped:true, events:[] };
+  const existing = temporary ? undefined : randomUUID();
+  const [slot] = provider.store.workerTrees.reserve(treeId, root.id, ["Preflight failure"], workerLimits(3, 10),
+    undefined, existing ? [existing] : undefined);
+  const activityId = randomUUID();
+  receipt = { ...slot, id:slot.receiptId, chatUrl:`pkm://chats/${fixtures.namespace}/${slot.chatId}`, treeId,
+    activityId, status:"running", phase:"running", answer:"STALE_ANSWER" };
+  root.messages.push({ id:randomUUID(), role:"assistant", content:"Dispatched", status:"complete", delegations:[receipt] });
+  provider.store.save(root);
+  const worker = fixtures.conversation({ id:slot.chatId,
+    workerActivity:{ id:activityId, receiptId:slot.receiptId, managerChatId:root.id, treeId, temporary, state:"pending" },
+    messages:[] });
+  provider.store.save(worker);
+  provider.failWorker(root.id, receipt.id, new Error("Model discovery timed out before inference."));
+  const failedManager = provider.store.load(root.id, false);
+  const failedReceipt = failedManager.messages.at(-1).delegations[0];
+  assert.equal(failedReceipt.status, "failed");
+  assert.equal(failedReceipt.answer, undefined);
+  assert(failedReceipt.attemptId);
+  assert.equal(failedManager.workerState.events[0].attemptId, failedReceipt.attemptId);
+  await provider.send("Inspect and abandon the exact failed dispatch; do not retry.", failedManager);
+  assert.equal(diagnostic.resultAvailable, false);
+  assert.equal(diagnostic.ready, false);
+  assert.equal(diagnostic.effects, "unknown");
+  assert.equal(diagnostic.workerVersion, undefined);
+  assert.match(diagnostic.error, /Model discovery timed out/);
+  assert.equal(resolved.status, "resolved");
+  assert.equal(provider.store.workerTrees.count(treeId), 0);
+  assert.equal(requests.length, 3, "no worker inference or automatic replacement");
+  const saved = provider.store.load(root.id, false).messages.flatMap(message => message.delegations || [])[0];
+  provider.refreshDelegation(saved);
+  assert.equal(saved.status, "failed");
+  assert.match(saved.error, /Model discovery timed out/);
+  assert.equal(saved.unavailableAttemptId, failedReceipt.attemptId);
+  assert.equal(saved.archived, temporary ? true : undefined);
+  if (!temporary) assert.equal(provider.store.load(worker.id, false).workerActivity, undefined);
+  assert.deepEqual(errors, []);
 });
 
 test("unconfigured private Host Profiles preserve real manager/worker dispatch without creating cards or injecting persona context", async t => {
@@ -603,6 +688,48 @@ test("compact Chat discovers and dispatches its own worker without eagerly loadi
   assert.deepEqual(fixture.errors, []);
 });
 
+test("default-enabled compact manager exposes exact worker capabilities and recovers a multi-tool search", async t => {
+  let rounds = 0;
+  const fixture = await harness(t, (payload, res) => {
+    const prompt = payload.messages.at(-1).content;
+    if (++rounds === 1) {
+      assert(payload.messages.some(message => message.content.includes("search enabled capabilities")),
+        "Default-enabled workers need the same guidance as an explicit builtin selection");
+      tool(res, "session_info", {});
+    } else if (rounds === 2) {
+      const info = JSON.parse(prompt);
+      assert.deepEqual(info.workerCapabilities, {
+        list_chats: "native.tool.list_chats", spawn_workers: "native.tool.spawn_workers",
+        assign_workers: "native.tool.assign_workers", read_chat_result: "native.tool.read_chat_result",
+      });
+      assert(!info.tools.includes("assign_workers"), "Compact schemas remain deferred");
+      tool(res, "capabilities_search", { query: "list_chats assign_workers spawn_workers read_chat_result" });
+    } else if (rounds === 3) {
+      const catalog = JSON.parse(prompt);
+      assert.equal(catalog.total, 0);
+      assert(catalog.suggestedQueries.includes("assign_workers"));
+      tool(res, "capabilities_describe", { operation: "native.tool.list_chats" });
+    } else if (rounds === 4) {
+      const operation = JSON.parse(prompt);
+      assert.equal(operation.transportName, "list_chats");
+      tool(res, "capability_read", { operation: operation.id, version: 1, arguments: {} });
+    } else {
+      assert(JSON.parse(prompt).chats.some(chat => chat.current));
+      answer(res, "Enabled worker discovery recovered without a configuration question.");
+    }
+  });
+  capabilityProfile = "compact";
+  delete fixture.root.builtinTools;
+  fixture.root.toolSelection = { disabledTools: [], disabledSources: [] };
+  fixture.provider.store.save(fixture.root);
+  fixture.provider.agentControlledRequests.add(fixture.root.id);
+  try { await fixture.provider.send("Inspect available workers without dispatching.", fixture.root); }
+  finally { fixture.provider.agentControlledRequests.delete(fixture.root.id); }
+  assert.equal(rounds, 5);
+  assert.deepEqual(fixture.errors, []);
+  assert.equal(fixture.provider.store.load(fixture.root.id, false).messages.at(-1).status, "complete");
+});
+
 test("active Host work combines one exploration advisory with exact identity context without changing original evidence", async t => {
   const { provider, root, errors } = await harness(t, (_payload, res) => answer(res, "No provider expected"));
   const client = require("../dist/chat/api-chat-client"), original = client.streamApiChat;
@@ -642,6 +769,7 @@ test("active work dispatch yields without acceptance, partial results return to 
   const gates = new Map();
   let fixture, partialWake = false;
   const prompt = "Start a new task: Investigate two independent facts through read-only workers.";
+  const coordination = "Keep the existing workers; return their evidence before starting the next batch.";
   fixture = await harness(t, (payload, res) => {
     const input = payload.messages.findLast(message => message.role === "user");
     if (input?.content === prompt) {
@@ -649,7 +777,8 @@ test("active work dispatch yields without acceptance, partial results return to 
         { title:"A", question:"ACTIVE_WORKER_A", writeScope:[], resources:[] },
         { title:"B", question:"ACTIVE_WORKER_B", writeScope:[], resources:[] },
       ] });
-    } else if (/^ACTIVE_WORKER_/.test(input?.content || "")) gates.set(input.content.split("\n")[0], res);
+    } else if (input?.content === coordination) answer(res, "Coordination recorded; existing workers continue.");
+    else if (/^ACTIVE_WORKER_/.test(input?.content || "")) gates.set(input.content.split("\n")[0], res);
     else {
       const chat = fixture.provider.store.load(fixture.root.id, false);
       const records = chat.messages.flatMap(message => message.delegations || []);
@@ -681,6 +810,14 @@ test("active work dispatch yields without acceptance, partial results return to 
   assert.equal(saved.workerState.sleeping, true);
   assert.equal(saved.workerState.stopped, false);
   assert.equal(fixture.requests.length, 3, "No extra manager inference after dispatch");
+  await fixture.provider.send(coordination, fixture.root);
+  saved = fixture.provider.store.load(fixture.root.id, false);
+  assert.equal(saved.messages.at(-1).status, "complete", saved.messages.at(-1).error);
+  assert.equal(saved.workGoal.id, goalId);
+  assert.equal(saved.workGoal.status, "active", "Coordination does not accept the unfinished investigation");
+  assert.equal(saved.workerState.sleeping, true, "Ordinary follow-ups also yield to already-running workers");
+  assert.equal(saved.workerState.stopped, false, "Coordination must not disable later completion callbacks");
+  assert.equal(fixture.requests.length, 4, "No forced endings, repeated inference or duplicate worker dispatch");
   answer(gates.get("ACTIVE_WORKER_A"), "Fact A");
   await until(() => partialWake && !fixture.provider.running.has(fixture.root.id), "partial result yields instead of failing or polling");
   saved = fixture.provider.store.load(fixture.root.id, false);
@@ -1039,22 +1176,31 @@ test("recursive fourth worker requires explicit approval even with Allow All; de
   assert(rootResponse);
 });
 
-test("explicit peer messages queue while recipient is busy, then wake it without sharing history", async t => {
+for (const existing of [false, true]) test(`explicit peer messages queue while recipient is busy, then wake it without sharing history (${existing ? "existing" : "temporary"} Chats)`, async t => {
   const gates = new Map();
+  const targets = [];
   let sent = false;
   const fixture = await harness(t, (payload, res) => {
     const prompt = payload.messages.at(-1).content;
-    if (prompt === "ROOT_TASK") tool(res, "spawn_workers", { tasks: [{ title: "Sender", question: "SENDER_PRIVATE_TASK" }, { title: "Receiver", question: "RECEIVER_TASK" }] });
+    if (prompt === "ROOT_TASK") tool(res, existing ? "assign_workers" : "spawn_workers", {
+      tasks: [{ title: "Sender", question: "SENDER_PRIVATE_TASK" }, { title: "Receiver", question: "RECEIVER_TASK" }]
+        .map((task, index) => ({ ...task, ...(existing ? { chatUrl: `pkm://chats/${fixtures.namespace}/${targets[index].id}` } : {}) })),
+    });
     else if (prompt === "SENDER_PRIVATE_TASK" && !sent) gates.set("sender", res);
     else if (prompt === "RECEIVER_TASK") gates.set("receiver", res);
     else answer(res, "Handled explicit event");
   });
+  if (existing) for (let index = 0; index < 2; index++) {
+    const target = fixture.provider.store.create();
+    target.permissionMode = "allow-all"; target.builtinTools = ["spawn_workers"]; target.vscodeTools = [];
+    fixture.provider.store.save(target); targets.push(target);
+  }
   await fixture.provider.send("ROOT_TASK", fixture.root);
   await until(() => gates.size === 2, "peers ready");
   const records = fixture.provider.store.load(fixture.root.id, false).messages.flatMap(message => message.delegations || []);
   sent = true;
   tool(gates.get("sender"), "send_worker_message", { chatUrl: records[1].chatUrl, message: "EXPLICIT_METRIC: QPS=1250" });
-  await until(() => fixture.provider.chats.get(records[1].chatId).workerState.events.some(event => event.message), "message persisted in busy inbox");
+  await until(() => fixture.provider.chats.get(records[1].chatId).workerState?.events.some(event => event.message), "message persisted in busy inbox");
   assert(!fixture.requests.some(request => request.messages.at(-1).content.includes("EXPLICIT_METRIC")));
   answer(gates.get("receiver"), "Receiver initial work complete");
   await until(() => fixture.requests.some(request => request.messages.at(-1).content.includes("EXPLICIT_METRIC")) && fixture.provider.running.size === 0, "peer wake delivered");
@@ -1062,6 +1208,11 @@ test("explicit peer messages queue while recipient is busy, then wake it without
   assert(!JSON.stringify(delivery.messages).includes("SENDER_PRIVATE_TASK"));
   assert(delivery.messages.at(-1).content.includes(records[0].chatId));
   assert.equal(fixture.provider.store.workerTrees.count(fixture.root.workerState.treeId), 0);
+  if (existing) for (const target of targets) {
+    const saved = fixture.provider.store.load(target.id, false);
+    assert.equal(saved.workerActivity, undefined);
+    assert.equal(saved.workerState, undefined, "a completed assignment does not retain permanent inbox ownership");
+  }
 });
 
 test("busy manager queues concurrent completions and handles them once after its active decision", async t => {
@@ -1147,6 +1298,39 @@ test("ordinary lifecycle updates never wake; real permission episodes wake once 
   await until(() => fixture.provider.running.size === 0, "worker done");
 });
 
+test("existing-worker context rejection happens before any activity or scope reservation", async t => {
+  let target;
+  const fixture = await harness(t, (payload, res) => {
+    const prompt = payload.messages.at(-1).content;
+    if (prompt === "ASSIGN_FOREIGN_GOAL") {
+      tool(res, "assign_workers", { tasks: [{
+        chatUrl: `pkm://chats/${fixtures.namespace}/${target.id}`, title: "New work",
+        question: "Please fix the new isolated issue.", writeScope: ["src/isolated.ts"],
+      }] });
+    } else {
+      assert.match(JSON.parse(prompt).error, /unfinished goal belongs to another execution context/);
+      answer(res, "Original goal was not retargeted; no worker slot was reserved.");
+    }
+  });
+  target = fixture.provider.store.create();
+  target.includeHistory = true; target.permissionMode = "allow-all";
+  target.builtinTools = ["read_file"]; target.vscodeTools = [];
+  const inputId = randomUUID();
+  target.messages.push({ id: inputId, role: "user", content: "Start a new task: Original goal", status: "complete" });
+  require("../dist/chat/chat-work-goal").prepareWorkGoal(target, inputId, target.messages[0].content, "a".repeat(64));
+  fixture.provider.store.save(target);
+  const original = JSON.stringify(fixture.provider.store.load(target.id, false));
+  await fixture.provider.send("ASSIGN_FOREIGN_GOAL", fixture.root);
+  const manager = fixture.provider.store.load(fixture.root.id, false);
+  assert.equal(fixture.requests.length, 2, "No child inference or event wake was started");
+  assert.equal(manager.workerState, undefined, "No tree binding was created");
+  assert.equal(manager.messages.flatMap(message => message.delegations || []).length, 0,
+    "Admission failure must not create an unresolved delegation");
+  assert.equal(JSON.stringify(fixture.provider.store.load(target.id, false)), original,
+    "Preflight cannot alter the target's goal, history, activity or revision");
+  assert.deepEqual(fixture.errors, []);
+});
+
   test("existing Chat assignments retain history/group and release the activity binding for reuse", async t => {
     let target;
     const fixture = await harness(t, (payload, res) => {
@@ -1204,6 +1388,49 @@ test("ordinary lifecycle updates never wake; real permission episodes wake once 
     await until(() => fixture.requests.some(payload => payload.messages.some(message => message.role === "tool" && message.content === "Use dataset B")) && fixture.provider.running.size === 0, "worker resumed");
     assert.equal(fixture.provider.store.workerTrees.members(fixture.root.workerState.treeId).length, 1);
     assert.deepEqual(fixture.errors, []);
+  });
+
+  test("explicit terminal resolution retires only its exact queued callbacks across reload", async t => {
+    const { provider, root, errors, requests } = await harness(t, (_payload, res) => answer(res, "No model expected"));
+    root.paused = true;
+    const treeId = provider.store.workerTrees.create(root.id);
+    const [slot] = provider.store.workerTrees.reserve(treeId, root.id, ["Failed"], workerLimits(3, 10),
+      undefined, [randomUUID()]);
+    const activityId = randomUUID(), attemptId = randomUUID();
+    const record = { id:slot.receiptId, chatId:slot.chatId, chatUrl:`pkm://chats/${fixtures.namespace}/${slot.chatId}`, treeId, activityId, attemptId,
+      temporary:false, status:"failed", phase:"failed", error:"Saved failure" };
+    const exact = { receiptId:record.id, activityId, attemptId, phase:"failed" };
+    const events = [
+      { ...exact, id:randomUUID() },
+      { ...exact, id:randomUUID(), phase:"running", reason:"runtime-limit" },
+      { ...exact, id:randomUUID(), message:"Peer message is independent", senderChatId:randomUUID() },
+      { ...exact, id:randomUUID(), attemptId:randomUUID() },
+      { ...exact, id:randomUUID(), receiptId:randomUUID() },
+    ];
+    root.workerState = { treeId, executionContext:provider.captureExecution(root), sleeping:true, stopped:false, events };
+    root.messages.push({ id:randomUUID(), role:"assistant", content:"", status:"complete", delegations:[record] });
+    const worker = fixtures.conversation({ id:slot.chatId, workerActivity:{ id:activityId, attemptId,
+      managerChatId:root.id, receiptId:record.id, treeId, temporary:false, state:"failed" },
+      progress:{ attemptId, status:"failed", startedAt:1, model:"fixture", steps:[] },
+      messages:[{ id:randomUUID(), role:"assistant", content:"Partial saved evidence", status:"failed",
+        progress:{ attemptId, status:"failed", startedAt:1, model:"fixture", steps:[] } }] });
+    provider.store.save(root); provider.store.save(worker);
+    const release = provider.store.workerTrees.release.bind(provider.store.workerTrees);
+    provider.store.workerTrees.release = () => { throw Error("Injected crash before release"); };
+    assert.throws(() => provider.finalizeWorker(worker, true), /Injected crash/);
+    const saved = provider.store.load(root.id, false);
+    assert.deepEqual(saved.workerState.events.map(e => e.id), events.slice(2).map(e => e.id));
+    assert.equal(saved.messages.at(-1).delegations[0].acknowledgedAttemptId, attemptId);
+    assert.equal(saved.messages.at(-1).delegations[0].error, "Saved failure");
+    provider.store.workerTrees.release = release;
+    provider.reportWorkerState(provider.store.load(worker.id, false));
+    assert.deepEqual(provider.store.load(root.id, false).workerState.events.map(e => e.id), events.slice(2).map(e => e.id),
+      "restart reporting cannot redeliver an explicitly acknowledged attempt");
+    provider.finalizeWorker(provider.store.load(worker.id, false), true);
+    assert.equal(provider.store.workerTrees.count(treeId), 0);
+    assert.equal(provider.store.load(worker.id, false).messages.at(-1).content, "Partial saved evidence");
+    assert.equal(requests.length, 0);
+    assert.deepEqual(errors, []);
   });
 
   test("PKM reports dead-owner interruption once durably while manager is paused, then archives on resolution", async t => {
@@ -1297,6 +1524,54 @@ test("exact persisted stop cancels only the delegated attempt; stale reports and
   assert.match(archived.messages.at(-1).error, /Scoped stop.*effects may already/);
   answer(gates.get("WORKER_B"), "Unaffected sibling");
   await until(() => fixture.provider.running.size === 0, "sibling resolved");
+  assert.deepEqual(fixture.errors, []);
+});
+
+test("work reports use the exact Host-dispatched input scope without copying source identities", async t => {
+  let fixture;
+  fixture = await harness(t, (payload, res) => {
+    if (fixture.requests.length === 1) {
+      const schema = payload.tools.find(tool => tool.function.name === "report_work").function.parameters;
+      assert(!schema.required.includes("sourceInputIds"));
+      tool(res, "list_chats", {});
+    } else if (fixture.requests.length === 2) {
+      const evidence = [...payload.messages].reverse().find(message => message.role === "tool");
+      tool(res, "report_work", { status:"resolved", reason:"The synthetic scope check completed.",
+        acceptance:[{ criterion:rootWorkCriterion, verified:true, evidenceCallIds:[evidence.tool_call_id] }] });
+    } else answer(res, "Scope recorded.");
+  });
+  await fixture.provider.send("Please fix this synthetic report scope.", fixture.root);
+  assert.equal(fixture.root.progress.status, "complete");
+  assert.equal(fixture.root.workGoal.status, "resolved");
+  const call = fixture.root.messages.at(-1).toolCalls.find(call => call.name === "report_work");
+  assert.equal(JSON.parse(call.arguments).sourceInputIds, undefined);
+  assert.deepEqual(JSON.parse(call.result).sourceInputIds, workGoalInputs(fixture.root));
+  assert.deepEqual(fixture.errors, []);
+});
+
+for (const interval of [0, 20]) test(`timed review interval ${interval} preserves execution and explicit review policy beyond twenty minutes`, async t => {
+  let fixture;
+  fixture = await harness(t, (_payload, res) => {
+    if (fixture.requests.length === 1) {
+      const clock = fixture.provider.reviewClocks.get(fixture.root.id);
+      const now = clock.now;
+      t.mock.method(clock, "now", () => now() + 21 * 60_000);
+      tool(res, "list_chats", {});
+    } else answer(res, "Completed without changing budget policy.");
+  });
+  const prompts = [];
+  t.mock.method(host.window, "showWarningMessage", async title => {
+    prompts.push(title);
+    return `Continue for ${interval} more active minutes`;
+  });
+  const settings = fixture.provider.settings;
+  fixture.provider.settings = () => ({ ...settings(), activityReviewMs:interval * 60_000, activityCreditLimit:17 });
+  await fixture.provider.send("TIMED_REVIEW_TASK", fixture.root);
+  assert.equal(fixture.root.progress.status, "complete");
+  assert.equal(fixture.requests.length, 2);
+  assert.deepEqual(prompts, interval ? ["Activity review interval reached"] : []);
+  assert.equal(fixture.root.activityBudgetBypass, undefined, "Disabling timed reviews must not grant a credit bypass");
+  assert.equal(fixture.provider.settings().activityCreditLimit, 17);
   assert.deepEqual(fixture.errors, []);
 });
 

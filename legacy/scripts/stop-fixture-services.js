@@ -78,6 +78,27 @@ async function stopFixtureServices(options) {
     }
   }
   await stopFixturePkmService(options);
+  const previousHome = process.env.HOME, previousProfile = process.env.USERPROFILE;
+  try {
+    process.env.HOME = process.env.USERPROFILE = options.home;
+    const backend = require(path.join(options.extensionRoot, "dist/runtime/account-backend"));
+    const deadline = Date.now() + 10_000;
+    while (true) {
+      const state = await backend.inspectAccountBackend();
+      if (!state) break;
+      if (state.roots.every(record => record.state === "stopped")) {
+        await backend.inspectAccountBackend(true);
+        console.log("Fixture account Backend stopped.");
+        break;
+      }
+      if (Date.now() >= deadline) throw new Error(`Fixture account Backend still owns active or uncertain Root services: ${
+        JSON.stringify(state.roots.map(record => ({ subsystem: record.subsystem, state: record.state, pid: record.pid })))}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousProfile;
+  }
 }
 
 module.exports = { stopFixturePkmService, stopFixtureServices };

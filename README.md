@@ -1,7 +1,8 @@
 # PKM codebase
 
-PKM is one product: the Extension uses the 5.x series and Backend/MCP uses the
-3.x series. This repository root contains the current Backend/MCP sources. The
+PKM is one product with one release series, not parallel migration products.
+The Extension and Backend/MCP components report their own versions and ABI
+identities. This repository root contains the current Backend/MCP sources. The
 former `next-server/` sources now live directly in `src/`, `tests/`, `clients/`,
 `compat/` and `compute/`. No production Knowledge Root or service is switched
 by this source migration.
@@ -10,8 +11,8 @@ The consolidated checkout is `packages/personal-knowledge-vscode/`: Backend/MCP
 is built from its root and the current Extension is built from `legacy/`.
 Do not restore a second development copy under `next-server/`.
 
-The development branch is `pkm-v5`. The pre-rearchitecture implementation is
-preserved on `archive/pkm-before-rearchitecture-20261130`, not as another
+The pre-rearchitecture implementation is preserved on
+`archive/pkm-before-rearchitecture-20261130`, not as another
 maintained checkout. `legacy/` is temporary migration debt, not a permanent
 second architecture. Native-only completion requires replacing its runtime,
 build and packaging dependencies while preserving Chat, MCP and existing-data
@@ -21,21 +22,56 @@ completion. Historical VSIX copies do not belong in the source checkout.
 The production Extension identity remains `uone.personal-knowledge` and MCP
 identity is `pkm`; retained compatibility sources are not a second published
 product. Isolated qualification fixtures may use nonproduction identities.
+The side-by-side `pkm-nonproduction.pkm-v5` installation and its
+`pkm-v5 (shared isolated)` MCP entry are deprecated for normal development and
+user profiles. Remove their `pkm.nextHost.sharedServer` and standalone HTTP
+client configuration, then uninstall that extension; retain
+`uone.personal-knowledge` and `pkm`. This does not authorize stopping a shared
+backend or deleting its data. The host sources remain isolated qualification
+fixtures, not a separately maintained product or a production recovery path.
 Internal schemas, ownership markers and `pkm.next*` command/settings IDs are
 not renamed. Neither isolated installation nor product naming authorizes two
 writers on one Knowledge Root or performs credential migration or cutover.
 
-Current source versions are Extension 5.0.10 and Backend/MCP 3.0.3; source
-version numbers alone are not installed acceptance. Staging records the selected
-runtime and Extension package versions rather than historical hard-coded labels.
-Ownership loaders retain 0.1.0, 3.0.0, 3.0.1 and 3.0.2 manifest compatibility alongside 3.0.3;
-the unchanged 0.1.0 component/schema identifiers are not separate product releases.
+Current source versions are declared in [the Extension manifest](legacy/package.json)
+and [the Backend manifest](package.json); source version numbers alone are not
+installed acceptance. Staging records the selected runtime/package versions and
+builds, not migration labels. Historical manifest/schema readers preserve old
+ownership evidence; their identifiers are not separate product releases.
+
+The [unified Core and UX redesign draft](docs/unified-core-ux-redesign.md)
+records the Rust Core target, thin TypeScript bridge, enforced lifecycle
+callbacks and operational visualization plan. It is not a shipped-capability claim.
+
+The source-only **PKM: Open Shared Browser** entry serves the same main,
+Applications and selected Chat-plugin UI as VS Code through an authenticated
+full-host transport. It requires the extension host, does not widen existing
+restricted browser grants, and is not the future multi-machine Hub. See
+[shared browser usage and current native-only boundaries](legacy/README.md#shared-browser-ui).
+
+For Browser-first iteration, run `npm run dev:browser` from this root. It runs
+the canonical source UI and real backend in a private development profile,
+watching UI saves without building or installing a VSIX. Run
+`npm run test:browser:shared` before the final extension build/package gate.
+See the [development workflow and isolation boundaries](legacy/README.md#browser-first-development).
+
+Host extraction has started with the shared browser lifecycle, request-scoped UI
+ports, browser view implementation and canonical Chat HTML renderer. These
+components execute in plain Node without loading `vscode`; the current extension
+now adapts its native resources and authorization into those ports. This is not
+an independent business Host or a production ownership cutover: main-panel
+handlers, Chat execution and native integrations still need further extraction.
 
 ```sh
 npm ci --ignore-scripts
 npm run typecheck
 npm run build
 ```
+
+For stable VSIX packaging, also run `npm ci --prefix legacy` to restore the
+locked extension development tools, including local VSCE, then use
+`npm --prefix legacy run package` with the required test admissions. Packaging
+must not depend on an on-demand download of an undeclared CLI.
 
 `typecheck` checks Core, the standalone VS Code client and the VS Code
 extension host without emitting build files. CI runs the same command.
@@ -96,6 +132,49 @@ remain core. Chat always loads; the deprecated `apiChatEnabled` setting is ignor
 Chat selection actions use compact icon buttons, with localized descriptions in
 hover tooltips and accessible labels rather than persistent multiline button text.
 The selection bar keeps its own layout space above the group list.
+Applied-edit counters use a compact composer-aligned row with expandable file
+details and a hover/keyboard-accessible acknowledgement icon. Acknowledgement
+clears only the displayed snapshot, not files or history. The activity-history
+action stays on one line; missing reasoning produces no placeholder paragraph, and unattributed
+file-change information remains in the activity heading's tooltip and accessible
+description (or its existing disclosure for messages without a progress log).
+Activity nodes move along an arc as the list scrolls, while labels remain
+horizontal. New events follow the current item until the user browses manually;
+reduced-motion preferences disable smooth following. Future nodes come only
+from recorded plans, and the full event history and native disclosures remain
+available.
+MCP connection bookkeeping and normal automatic setup do not raise global
+banners or offer a connection-details detour. Developer lifecycle diagnostics
+remain in Debug. Actual uncertain operations still warn users to check affected
+files or records before resubmitting; missing setup inputs retain direct actions.
+The MCP switch view shows compact, keyboard-focusable status lights for Workbench,
+PKM Chat, tasks and switching instead of connection/safety paragraphs. Full reasons
+remain in accessible labels and tooltips; unverified status is never green.
+Reconnect affects only the current window and retains all existing safety gates.
+MCP action buttons use VS Code primary/secondary theme colors, a 32px minimum
+height and a visible 2px border. Disabled actions use neutral styling rather
+than a faded primary fill; keyboard focus remains distinct.
+MCP components use an Item / Status / Actions table. Expand a row for paths and
+configuration; expansion and unsaved input survive status refreshes. The
+introductory MCP explanation lives in a separate two-step Setup wizard, not the
+daily settings page. First-time setup offers the wizard; existing users can
+open it explicitly without restarting setup or changing configuration.
+Getting started, first-Note creation and optional MCP onboarding are also inside
+that wizard, available from the settings header rather than a permanent General
+Setting card. Opening or dismissing it does not create notes or start setup.
+VS Code definition previews, configuration snippets and account-level CLI
+registration instructions/actions are also available only inside the wizard.
+GitHub Sync prepares enabled targets' credentials while the VS Code credential
+channel is available and reuses successful, account-checked reads in the current
+extension host's memory. Periodic Sync does not re-read SecretStorage on every
+run. Secret changes, GitHub session changes, account changes, deletion and remote
+authentication rejection invalidate the cache; failed or late reads are never
+cached. No additional credential file is written. A cold/restarted host still
+requires a responsive SecretStorage channel before its first authenticated Sync.
+Local credential-channel failures keep Auto enabled and retry at the configured
+Sync interval, including after reload. Only explicit authentication failures use
+the 15-minute authentication backoff; the authentication phase alone is not
+evidence that GitHub rejected the token. Recovery does not require a manual Sync.
 Model discovery tolerates one catalog invalidation by repeating only the read
 within the original 30-second deadline. Repeated changes fail explicitly; no
 inference, tool call, or selected-model fallback is replayed.
@@ -108,6 +187,18 @@ Developer Tools, Knowledge Tools and Visualization. New profiles start with only
 core; existing configured profiles without explicit application selections preserve
 all optional applications once. Explicit selections win, and resetting Settings
 after migration does not re-enable the old defaults.
+
+Applications also manages independently developed local code plugins. The
+[Plugin SDK and architecture guide](legacy/resources/plugin-sdk/README.md) includes a runnable
+template, the versioned API 1 contract, trust model, limits and development loop.
+Installation verifies and copies a pinned package without executing it; new
+plugins are disabled until explicitly enabled and admitted by guarded reload.
+Commands run lazily in per-plugin processes with text views and namespaced state.
+Updates and package rollback are revision-fenced and preserve running generations
+and user data. Third-party code runs as the OS user, not in a security sandbox.
+Official cards distinguish Chat's existing independent engine/UI runtime,
+Retrieval's existing model/provider boundary and remaining bundled compatibility
+adapters. The cards do not claim all legacy features are already API 1 packages.
 
 Saving a selection does not stop tasks or unload a running service. Cards distinguish
 the saved selection from the selection admitted at activation; changes take effect
@@ -389,21 +480,54 @@ modal showing the service UUID, current generation, and exact target, and warn
 that all connected clients share the handoff and uncertain writes are not
 replayed. Do not send the binding or credentials to a Webview or browser.
 Without that binding, the control is read-only and reports live switching as
-unavailable. The Original storage compatibility gateway is not a shared manager
+unavailable. The storage compatibility gateway is not a shared manager
 binding and must not be offered as a compatible candidate.
 
 The [compatibility gateway authority](src/compatibility-gateway-authority.ts)
-is an Original-backed alternative, not an isolated shared-manager binding.
-It keeps two pinned Original adapters alive, one for each host-provisioned
-Workbench/Chat attribution, behind the existing `pkm` stdio relay transport.
-The exact modes are `original` (direct Original business dispatch) and
-`bundled-v5` (the verified v5 facade). Both use the same Original library;
-switching back changes protocol dispatch, not storage or prior writes.
+keeps the existing canonical business library behind the full `pkm` stdio
+contract, with separately pinned Workbench/Chat attribution. Its permanent
+lifecycle identifies candidates by runtime version/build rather than two
+migration-era dispatch classes. Historical wire aliases are compatibility
+inputs only. Selecting or rolling back an adapter does not migrate storage,
+undo prior writes, resolve UNKNOWN effects or replay failed calls.
+
+The Extension Settings view reports missing verified Workbench `pkm` and PKM Chat
+connections separately. **Connect / verify this window** explicitly uses the
+existing native provider and Chat gateway without starting model inference,
+granting tool permissions, or switching the backend. Status reads never launch
+backends. Checks cover every participating window, so another window can still
+block switching after local recovery. Both real channels must verify before
+**Review and Switch** becomes available; native confirmation remains mandatory.
+Successful relay recovery resets the bounded retry budget for the next outage,
+not the cumulative reconnect counter. Five consecutive failed attempts still
+block without replaying business operations.
+
+For an already admitted native account, the Extension supervises the MCP
+connection after startup. Missing Workbench relays and clean owner releases use
+the existing guarded startup path automatically; failures back off and repeated
+identical warnings are coalesced. A retained custody marker, uncertain work,
+changed account binding or revoked workspace trust never authorizes replacement
+or replay. Such cases still require reviewed recovery, not manual repeated Start
+clicks. Stopping the Extension disposes its supervision timer.
+
+External stdio peers complete relay departure before closing their participant
+authority. For an idle external peer, the manager durably accepts departure and
+owns the subsequent backend drain, independently of the client's short stdio
+shutdown deadline. The acknowledgement does not claim that cleanup is complete:
+custody and pending evidence remain until the owned backend has actually drained,
+and switching is blocked meanwhile. Native hosts and peers with in-flight or
+uncertain work retain the existing checks. Failed cleanup remains explicit and
+does not authorize replay or automatic custody release.
+
+The bundled Chat engine and UI are copied into an owner-private generation after
+checking every byte against the Extension build inventory. This avoids trusting
+group-writable directories created by VSIX extraction; external plugin
+permission checks remain unchanged.
 
 - **Install:** In a trusted Linux host, verify the staged executable payloads
-  and their separate private lifecycle directories. Call
-  `startCompatibilityGatewayAuthority(config, bundled, host, initialMode)`.
-  Supply the exact Original and bundled v5 pins, `compatibleUpdates: false`, normalized
+  and their separate private lifecycle directories. Configure the owner's
+  verified generation inventory and supply exact canonical/runtime pins,
+  `compatibleUpdates: false`, normalized
   Workbench and Chat descriptors from the existing attribution registry,
   the legacy `acquireLinuxRootWriterFence(root, "shared")` callback (after
   `assertLinuxRootStillLegacyWritable`), and a host-owned modal `confirm`.
@@ -412,23 +536,41 @@ switching back changes protocol dispatch, not storage or prior writes.
   only via `PKM_SHARED_ORIGIN`, `PKM_SHARED_SERVICE_ID`, and `PKM_SHARED_TOKEN`
   in the child environment. Never persist or send these values to a Webview.
   Verify `check_version.routeRuntime` against `authority.relayIdentity`, not
-  against either selected build. `check_version.runtime` is the actual mode's
-  observation; `originalConnection` reports Original's launch attribution.
-- **Approve and dispose:** Call `approveSwitch({ mode, selectionRevision },
-  targetMode)` with the reviewed `status()` and exact mode. No arbitrary
+  against the selected build. `check_version.runtime` is the selected runtime's
+  actual observation; retained compatibility fields describe upstream launch
+  attribution, not another product.
+- **Approve and dispose:** Prepare and verify an exact registered generation,
+  then call `approveSwitch(snapshot, identity)` with the reviewed `status()`.
+  Preparation failures leave the accepting generation unchanged. No arbitrary
   candidate path, token, or service endpoint is accepted. Close each owning relay after its local
   drain; await `authority.close()` before releasing the owning host. Busy,
   stale, or uncertain requests cannot switch. The root-scoped custody guard
   excludes a second authority; the pending marker survives unconfirmed
   effects or adapter exit. It is not a definitive operation receipt.
 
-Do not enable on the default installed route yet. The gate excludes competing
-authorities, not unmodified direct Original clients. Additional windows cannot
-attach to the owner's host-local credentials and must not silently launch an
-independent writer route. Launch attribution is pinned per role at start;
-different Chat IDs require a new upstream admission policy. Automatic
-post-crash recovery, independently detached descendants, alternate payload
-staging, same-entry activation and installed testing remain unqualified.
+Additional windows and external clients join the authenticated owner; they never
+copy its management credential or silently create an independent writer route.
+The owner's denial policy also applies to every peer's business admission.
+Launch attribution is pinned per role. Crash/UNKNOWN recovery and account-managed
+full-contract admission remain separate from version selection; a successful
+fixture test or a stable launcher cannot authorize either boundary.
+
+Reviewed Linux CLI registration freezes a private `pkm-mcp.cjs` entry and retains
+its selected verified runtime outside installed-extension directories. Client
+arguments do not contain extension versions or relay tokens. Qualified
+publication updates only the private runtime pointer; compatible owner changes
+use scoped rendezvous and actual catalog/generation acknowledgment without
+restarting the existing stdio session or resending business calls. Altered code,
+Root identity changes and unqualified candidates fail explicitly.
+
+New account payload reviews also retain the complete application runtime and its
+dependencies privately, rather than pinning executable paths inside an
+installation. The reviewed kernel ABI and content-addressed manifest select
+those exact bytes for both continued operation and a clean cold restart.
+Installing or removing an Extension does not select new account code. Kernel
+replacement still requires an explicit reviewed, genuinely drained boundary;
+missing or altered retained bytes never trigger an installed-code fallback.
+Historical payload manifests keep their original interpretation.
 
 The Extension's machine-scoped `pkm.nextHost.sharedServer` setting pins
 `origin`, `serviceId`, `backendKind` and optional staged `generation`. Its
@@ -448,7 +590,7 @@ Human approval remains a separate channel. Approved
 rebound across generations.
 
 The older experimental coordinator still requires reload for its own
-configuration changes. It is not the shared-manager path. Original/full151
+configuration changes. It is not the shared-manager path. Full-contract
 parity, unmanaged legacy writers and production same-root takeover remain
 separately gated; none is qualified by the managed Core workflow.
 
@@ -571,6 +713,12 @@ parent. Current Todo parent links support only User Story to Work Item, so a
 multi-level tree requires a compatible data model and UI migration; it is not
 provided by the existing two-level grouping.
 
+### Historical migration qualification
+
+The following dated records preserve migration-era names and artifact paths.
+They are historical evidence, not the current release taxonomy or an active
+side-by-side installation plan.
+
 Status date: 2026-11-23. **Not ready for production switching.** A passing
 build, fixture or test profile is not migration completion. Work is organized
 by the deliverables below, not by the number of compatibility tests repaired.
@@ -591,7 +739,7 @@ and real-account Auto availability are not yet qualified in the native candidate
 The accepted no-tracking Linux artifact below is a historical baseline; its
 full-suite and performance results are not transferred to later candidates.
 
-**Current verification lane: isolated Linux `pkm-v5` candidate.** This lane
+**Historical verification lane: isolated Linux `pkm-v5` candidate.** This lane
 requires applicable migration regressions, explicit current-version input
 qualification and an independently verified isolated installation. It is not
 the final multi-client product scope. Production old-profile takeover, Windows

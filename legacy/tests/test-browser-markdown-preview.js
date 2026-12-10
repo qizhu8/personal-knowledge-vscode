@@ -73,6 +73,7 @@ const paperFixtures = [
   {slug:"Public/Models/Dense", title:"Dense retrieval", content:"Research body"},
   {slug:"Secret/Research/Private", title:"Private research", content:"Private research body"},
 ];
+let researchAvailable = true;
 const navigationModule = {exports:{}};
 vm.runInNewContext(ts.transpile(fs.readFileSync(path.join(__dirname, "..", "src/ui/browser-navigation.ts"), "utf8"), {module:ts.ModuleKind.CommonJS}), {
   module:navigationModule, exports:navigationModule.exports,
@@ -82,6 +83,8 @@ vm.runInNewContext(ts.transpile(fs.readFileSync(path.join(__dirname, "..", "src/
   module:navigationPathModule, exports:navigationPathModule.exports,
 });
 const readerContext = {
+  applicationRuntimes: require("../dist/runtime/application-runtime").createKnowledgeApplicationRuntimes(
+    undefined, id => id === "research" && researchAvailable),
   navigationItemPath:navigationPathModule.exports.navigationItemPath,
   browserNoteTodo: require("../dist/ui/note-todo-browser").browserNoteTodo,
   vscode: { workspace: { isTrusted: true } },
@@ -148,6 +151,22 @@ assert.match(todoReader,/noteTodo\.readOnly=true/);
 assert.match(todoReader,/browser-task/);
 assert.doesNotMatch(todoReader,/Private note body|Private skill body/);
 noteFixtures[0].content=previousPublicContent;
+
+const originalPaperList = readerContext.paperList;
+const originalPaperGraph = readerContext.paperGraph;
+researchAvailable = false;
+readerContext.paperList = () => assert.fail("Disabled Research must not enumerate papers while rendering a core Note.");
+readerContext.paperGraph = () => assert.fail("Disabled Research must not load a citation graph while rendering a core Note.");
+try {
+  const coreReader = readerContext.liveMarkdownHtml("notes/Public/Visible", {});
+  assert.match(coreReader, /Public body/);
+  assert.match(coreReader, /href="\/skills\/Public\/Visible%20skill\.html"/);
+  assert.doesNotMatch(coreReader, /<h2>Research<\/h2>|href="\/papers\//);
+} finally {
+  researchAvailable = true;
+  readerContext.paperList = originalPaperList;
+  readerContext.paperGraph = originalPaperGraph;
+}
 
 async function testReaderNavigationNetwork() {
   const { startLiveMarkdownServer } = require("../dist/knowledge/live-note-server");

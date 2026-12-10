@@ -67,8 +67,7 @@ Module.prototype.require = function (id) {
   if (id === "vscode") return { workspace: { getConfiguration: () => ({ get: () => configuredLanguage }) }, env: { language: "en" }, extensions: { getExtension: () => undefined } };
   return originalRequire.apply(this, arguments);
 };
-const localization = require(path.join(root, "dist", "ui/localization.js"));
-Module.prototype.require = originalRequire;
+const localization = require(path.join(process.env.PKM_TEST_DIST || path.join(root, "dist"), "ui/localization.js"));
 const expectedAutoMappings = {
   "zh-CN": "zh-hans", "zh-SG": "zh-hans", "zh-Hans": "zh-hans", "zh-HK": "en", "zh-Hant": "en", ja: "ja", ko: "ko", "fr-CA": "fr",
   de: "de", "pt-PT": "pt-br", it: "it", ru: "ru", "ar-SA": "ar", unsupported: "en",
@@ -95,6 +94,9 @@ try {
     "loading a new manifest before its catalogs must not reuse another root's translations");
   assert.strictEqual(localization.localizedText(root, "tabs.servers"), catalogs.fr.strings["tabs.servers"],
     "returning to the original root must restore its own translations");
-} finally { fs.rmSync(alternateRoot, { recursive: true, force: true }); }
+} finally {
+  fs.rmSync(alternateRoot, { recursive: true, force: true });
+  Module.prototype.require = originalRequire;
+}
 
 console.log(`localization test: ${englishKeys.length} keys aligned across ${locales.length} locales (${manifest.locales.map(locale => locale.label).join(", ")})`);

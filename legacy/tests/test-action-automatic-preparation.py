@@ -18,6 +18,7 @@ from action_runtime import ActionRuntime, register_action_tools
 
 class AutomaticPreparationTests(unittest.TestCase):
     def fixture(self, directory):
+        (Path(directory) / "store").mkdir(mode=0o700)
         runtime = ModuleRuntime(Path(directory) / "store", proposal_mode=True)
         runtime.configure_workspace(str(Path(directory) / "workspace"))
         runtime.automatic_action_authority = lambda operation, *args, **kwargs: {
@@ -96,6 +97,7 @@ class AutomaticPreparationTests(unittest.TestCase):
         scratch.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
             store = Path(directory) / "store"
+            store.mkdir(mode=0o700)
             runtime = ActionRuntime(store)
             runtime.modules.configure_workspace(str(Path(directory) / "workspace"))
             class FakeMcp:

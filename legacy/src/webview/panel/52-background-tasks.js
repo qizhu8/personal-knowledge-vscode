@@ -102,6 +102,7 @@ function backgroundProcessesHtml() {
     <header class="background-tasks-head"><div><h2>Background Processes</h2>
       <p>Processes, not active tasks.</p></div>
       <button type="button" class="tbtn" id="background-process-refresh">Refresh</button></header>
+    <button type="button" class="tbtn" id="account-backend-management">${esc(helpText('Account Backend', '账户后端'))}</button>
     <button type="button" class="tbtn" id="migration-review">${migrationReviewOpen ? 'Refresh migration observations' : 'Review next-server migration blockers'}</button>
     ${migrationReviewOpen ? migrationReviewHtml(snapshot) : ''}
     ${!snapshot ? '<p role="status">Loading background processes…</p>' : snapshot.error
@@ -214,6 +215,8 @@ function renderBackgroundTasks() {
     ${backgroundProcessesHtml()}
   </section>`;
   const refresh = document.getElementById('background-process-refresh');
+  const accountBackend = document.getElementById('account-backend-management');
+  if (accountBackend) accountBackend.onclick = () => ask('accountBackend', {});
   if (refresh) refresh.onclick = () => {
     refresh.disabled = true;
     refresh.textContent = 'Refreshing…';

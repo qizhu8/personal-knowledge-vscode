@@ -6,8 +6,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
 const { spawn, spawnSync, fork } = require("node:child_process");
-const vm = require("node:vm");
-const ts = require("typescript");
 
 const root = path.resolve(__dirname, "..");
 const work = path.join(root, ".migration-test-work/root-upgrade-validation");
@@ -52,29 +50,12 @@ function generate(fixture, extensionOverride) {
   const directory = path.join(mcpRoot, "generations", generation);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const packaged = extensionOverride || process.env.PKM_TEST_PACKAGED_EXTENSION;
-  const source = fs.readFileSync(packaged ? path.join(packaged, "dist/mcp/mcp.js") : path.join(root, "src/mcp/mcp.ts"), "utf8");
-  const compiled = packaged ? source.slice(source.indexOf("function generateMcpServerFiles("))
-    : ts.transpileModule(source.slice(source.indexOf("export async function generateMcpServer(")), {
-      compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-    }).outputText;
-  const compiler = require(path.join(extensionOverride ? path.join(extensionOverride, "dist") : process.env.PKM_TEST_COMPILED_DIR,
-    "mcp/recipe-compiler.js")).ensureRecipeCompiler;
-  const scope = {
-    exports: { UNIFIED_MCP_VERSION: "1.0.0" }, fs, path, require, process, __dirname: path.join(process.env.PKM_TEST_COMPILED_DIR, "mcp"),
-    createHash: crypto.createHash, crypto_1: crypto,
-    ensureRecipeCompiler: compiler, recipe_compiler_1: { ensureRecipeCompiler: compiler },
-    getStorePath: () => store, filestore_1: { getStorePath: () => store }, managedMcpServerDirectory: () => mcpRoot,
-    mcpStatus: () => ({ newerThanExpected: false }),
-    configuredMcpFeatureDomains: () => ["knowledge", "automation", "skillRouter"],
-    writeMcpFeatureDomainConfig() {}, writeActionWorkspaceConfig() {},
-    resolveMcpPython: () => process.env.PKM_TEST_PYTHON,
-    mcpStdioCommand: (command, args) => ({ command, args }),
-    mcp_stdio_command_1: { mcpStdioCommand: (command, args) => ({ command, args }) },
-    UNIFIED_MCP_VERSION: "1.0.0", KNOWLEDGE_MCP_VERSION: "1.0.0", CHAT_MCP_VERSION: "1.0.0",
-    RECIPE_MCP_VERSION: "1.0.0", AGENT_SESSION_MCP_VERSION: "1.0.0",
-  };
-  vm.runInNewContext(compiled, scope);
-  scope.generateMcpServerFiles({ extensionPath: packaged || root, globalStorageUri: { fsPath: storage } }, directory);
+  const compiledRoot = packaged ? path.join(packaged, "dist") : process.env.PKM_TEST_COMPILED_DIR;
+  require(path.join(compiledRoot, "mcp/mcp-generation-files.js")).generateManagedMcpFiles({
+    extensionPath: packaged || root, knowledgeRoot: store, storageDirectory: storage, python: process.env.PKM_TEST_PYTHON,
+    features: { enabledFeatureDomains: ["knowledge", "automation", "skillRouter"],
+      enabledApplications: ["research", "retrieval", "skill-router"], installedApplications: ["research", "retrieval", "skill-router"] },
+  }, directory);
   const manifest = { schema: "pkm.mcp.lifecycle/v1", generation, managedRoot: mcpRoot,
     version: "1.0.0", components: { knowledge: "1.0.0", chat: "1.0.0", recipes: "1.0.0", agent_sessions: "1.0.0" },
     enabledFeatureDomains: ["knowledge", "automation", "skillRouter"] };

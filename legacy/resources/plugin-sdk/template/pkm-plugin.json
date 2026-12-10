@@ -1,0 +1,14 @@
+{
+  "schema": "pkm.plugin/v1",
+  "id": "example.hello",
+  "name": "Hello PKM",
+  "description": "An independently developed PKM plugin with a view and persistent state.",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "execution": "trusted-node",
+  "entry": "plugin.cjs",
+  "contributes": {
+    "commands": [{ "id": "hello", "title": "Say hello" }]
+  },
+  "files": {}
+}

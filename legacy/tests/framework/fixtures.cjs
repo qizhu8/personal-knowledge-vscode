@@ -30,6 +30,7 @@ function sourceEnvironment(root) {
       "PKM_TEST_COMPILED_DIR"].map(name => [name, dist]),
     ...[...NEXT_BUILDS].map(name => [name, next]),
     ["PKM_TEST_CODE_ROOT", root], ["PKM_TRIAL_PACKAGE_ROOT", root],
+    ["PKM_NODE_EXECUTABLE", process.execPath],
     ["PKM_TEST_RESOURCES", path.join(root, "resources")],
     ["PKM_TEST_COMPILED", path.join(dist, "retrieval", "retrieval-worker.js")],
   ]);

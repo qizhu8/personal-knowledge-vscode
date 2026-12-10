@@ -1,0 +1,12 @@
+{
+  "name": "@pkm/plugin-sdk",
+  "version": "1.0.0",
+  "description": "PKM plugin API types and dependency-free local package tooling",
+  "license": "MIT",
+  "types": "index.d.ts",
+  "bin": {
+    "pkm-plugin": "bin/pkm-plugin.cjs"
+  },
+  "files": ["index.d.ts", "bin/", "template/"],
+  "engines": { "node": ">=20" }
+}

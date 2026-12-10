@@ -10,7 +10,7 @@ const { GitHubSyncConflictError, GitHubSyncExtensionCompatibilityError, githubSy
 const { PkmServiceRecoveryPersistenceError } = require("../dist/runtime/pkm-service.js");
 const { sameKnowledgeRoot } = require("../dist/sync/github-sync-coordinator.js");
 const { GitHubSyncContentRepairError } = require("../dist/sync/github-sync-content-repair.js");
-const { GitHubSyncDeferredError, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure } = require("../dist/sync/github-sync-scheduler.js");
+const { GitHubSyncDeferredError, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure, isGitHubSyncRemoteAuthenticationFailure } = require("../dist/sync/github-sync-scheduler.js");
 const { HostWriterAdmission } = require("../dist/runtime/host-writer-admission.js");
 
 const admissionRoot = path.resolve(".migration-test-work", `sync-admission-${randomUUID()}`);
@@ -50,11 +50,13 @@ class FakeClient {
 }
 const context = vm.createContext({
   PkmServiceClient: FakeClient,
+  applicationEnabled: id => id === "github-sync",
+  applicationRuntimes: { retrievalScope: () => "full" },
   compatibilityRoute: undefined,
   githubSyncScheduler: undefined, githubSyncCoordinatorStatePath: undefined,
   githubSyncTasks: new Map(), githubSyncForceUpdateAudit: new Map(),
   path, os, randomUUID, createHash, sameKnowledgeRoot, githubSyncResultIsNoChange, GitHubSyncConflictError, GitHubSyncExtensionCompatibilityError, PkmServiceRecoveryPersistenceError,
-  GitHubSyncContentRepairError, GitHubSyncDeferredError, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure,
+  GitHubSyncContentRepairError, GitHubSyncDeferredError, githubSyncFailureDetails, isGitHubSyncAuthenticationFailure, isGitHubSyncRemoteAuthenticationFailure,
   readGitHubSyncContentRepair: (_directory, targetId) => repairRecords.get(targetId),
   clearGitHubSyncContentRepair: (_directory, targetId) => { calls.push(["clear-repair"]); repairRecords.delete(targetId); },
   storeGitHubSyncContentRepair: (_directory, error) => {
@@ -108,7 +110,7 @@ const context = vm.createContext({
   clearGitHubSyncConflict: () => calls.push(["clear-conflict"]),
   storeGitHubSyncConflict: () => calls.push(["store-conflict"]),
   refreshKnowledgeInventory: async () => calls.push(["refresh-inventory"]),
-  refreshRetrievalIndex: async () => calls.push(["refresh-retrieval"]),
+  runAutomaticRetrievalRefresh: async () => calls.push(["refresh-retrieval"]),
   scheduleRetrievalRefresh() {},
   updateGitHubSyncBackgroundTask() {},
 });

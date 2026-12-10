@@ -24,7 +24,7 @@ async function promptly(promise) {
   } finally { clearTimeout(timer); }
 }
 
-// Compile only the two changed modules in memory: these tests don't race a parent build's dist output.
+// Compile the adapters and their runtime boundary in memory without racing shared dist output.
 function adapters() {
   const originalLoad = Module._load;
   let tools;
@@ -35,7 +35,9 @@ function adapters() {
     };
     tools = require("../dist/chat/api-chat-tools");
   } finally { Module._load = originalLoad; }
+  const modules = new Map();
   const load = (name, sdk) => {
+    if (modules.has(name)) return modules.get(name);
     const filename = path.join(root, "src/chat", `${name}.ts`);
     const compiled = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
       compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
@@ -48,9 +50,13 @@ function adapters() {
       if (name === "vscode") return {};
       if (name === "./api-chat-copilot-sdk") return sdk;
       if (name === "./api-chat-tools") return tools;
+      if (name === "./chat-controller-runtime") return load("chat-controller-runtime");
+      if (name === "./chat-model-custody") return load("chat-model-custody");
+      if (name === "./chat-stopped-checkpoint") return load("chat-stopped-checkpoint");
       return name.startsWith(".") ? require(path.join(root, "dist/chat", name)) : require(name);
     };
     mod._compile(compiled, filename);
+    modules.set(name, mod.exports);
     return mod.exports;
   };
   const sdk = load("api-chat-copilot-sdk");
@@ -124,6 +130,24 @@ test("installed VS Code CLI/native packages are found without a process report",
   assert.deepEqual(sdk.locateCopilotSdkRuntime(undefined, path.join(serverRoot, "node")), { sdkDir: asarSdk, cliPath: wrapper });
   files.pop();
   assert.equal(sdk.locateCopilotSdkRuntime(undefined, path.join(serverRoot, "node")), undefined);
+});
+
+test("reviewed private SDK metadata forbids probing an unreviewed executable-adjacent runtime", async t => {
+  const { directory, sdk, state, host } = await fixture(t);
+  const approved = path.join(directory, "missing-reviewed-installation"), consulted = [];
+  const realAccess = fs.promises.access;
+  t.mock.method(fs.promises, "access", (filename, ...args) => {
+    consulted.push(filename);
+    return realAccess(filename, ...args);
+  });
+  const owned = sdk.createPrivateCopilotSdk({ ...host, sdkRuntime: {
+    appRoot: approved, assertCurrent() {}, onDidRevoke() { return { dispose() {} }; },
+  } }, path.join(directory, "independent"));
+  await assert.rejects(owned.client(), /runtime unavailable/);
+  assert(consulted.length);
+  assert(consulted.every(filename => filename.startsWith(approved + path.sep)));
+  assert.equal(state.constructed, 0);
+  await owned.dispose();
 });
 
 test("cold bootstrap yields during private transcript cleanup and shares one runtime", async t => {
@@ -345,7 +369,7 @@ for (const code of ["EACCES", "ENOSPC"]) test(`PKM-FAULT-021/${code}: SDK privat
   assert.equal(f.state.constructed, 0);
 });
 
-test("native and SDK model catalogs start concurrently and retain their actual identities", async () => {
+test("native and SDK model catalogs start concurrently and retain their actual identities with Auto first", async () => {
   const { sdk, native } = adapters();
   const raw = deferred(), agent = deferred(), starts = [];
   const rawModel = { id: "raw-fixture", vendor: "copilot" };
@@ -359,7 +383,7 @@ test("native and SDK model catalogs start concurrently and retain their actual i
   assert.deepEqual(starts.sort(), ["native", "sdk"]);
   agent.resolve([agentModel]);
   raw.resolve([{ id: "catalog-only", vendor: "copilotcli" }, rawModel]);
-  assert.deepEqual(await pending, [rawModel, agentModel]);
+  assert.deepEqual(await pending, [agentModel, rawModel]);
 });
 
 test("native model discovery cancels promptly and does not invoke providers when pre-cancelled", async () => {

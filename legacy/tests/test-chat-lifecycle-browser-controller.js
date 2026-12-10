@@ -96,7 +96,7 @@ module.exports = async function testChatLifecycle(ApiChatView, context, client, 
       }, groups));
     });
     await page.addStyleTag({ path:path.join(webview, "api-chat.css") });
-    for (const script of ["marked.umd.js", "purify.min.js", "api-chat-library.js", "agent-harness.js", "chat-visualization.js", "api-chat.js"]) {
+    for (const script of ["host-health.js", "marked.umd.js", "purify.min.js", "api-chat-library.js", "agent-harness.js", "chat-visualization.js", "api-chat.js"]) {
       await page.addScriptTag({ path:path.join(webview, script) });
     }
     await idle();
@@ -145,7 +145,7 @@ module.exports = async function testChatLifecycle(ApiChatView, context, client, 
     assert.deepEqual(provider.chat.messages.filter(message => message.role === "assistant").map(message => message.status), ["failed", "complete"]);
     assert.equal(await page.locator("#prompt").inputValue(), "Keep my newer draft");
     assert.equal(await page.getByRole("button", { name:/Retry response in place/ }).count(), 0);
-    assert.equal(await page.locator("#chat-status .wizard-sleeping").count(), 1);
+    await page.locator("#chat-status .wizard-sleeping").waitFor({ state:"visible" });
 
     await page.locator("#send").click();
     await wait(() => requests.length === 3, "cancellable request");

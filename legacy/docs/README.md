@@ -17,5 +17,6 @@
 - [Retrieval click evaluation and privacy](design/retrieval-click-evaluation.md)
 
 - [Chatroom work items](planning/CHATROOM_WORK_ITEMS.md)
+- [PKM Chat reliability cases and regression gaps](planning/CHAT_RELIABILITY_CASES.md)
 
 The Marketplace documentation remains the repository-root `README.md`.

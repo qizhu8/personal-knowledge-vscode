@@ -1,4 +1,6 @@
 node_modules/
+/.browser-development.lock
+/next-runtime/
 dist/
 *.vsix
 artifacts/

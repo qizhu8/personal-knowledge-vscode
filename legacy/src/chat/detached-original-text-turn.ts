@@ -68,6 +68,8 @@ function freezeTree<T>(value: T): T {
 
 function prepare(chat: ApiConversation, namespace: string, model: Provider, text: string,
   continuationAt = chat.messages.length, nativeSettings?: NativeConversationSettings): ApiChatMessage[] {
+  if (chat.managerSession?.mode === "manager")
+    throw Error("Manager mode requires the canonical account backend; detached execution is not authorized.");
   const toolFree = chat.toolSelection ? ["builtin", "vscode"].every(source => chat.toolSelection!.disabledSources.includes(source))
     : chat.builtinTools?.length === 0 && chat.vscodeTools?.length === 0;
   if (!chat.sessionId) throw Error("Start a Task in this Original Chat before authorizing a detached conversation.");

@@ -48,20 +48,17 @@ async function run() {
   assert.ok(commands.includes("personalKnowledge.openApplications"), "Applications center command was not registered");
   const { applicationEnabled, APPLICATION_IDS } = require(path.join(extension.extensionPath, "dist", "runtime", "application-policy.js"));
   const selected = portConfiguration.get("enabledApplications", []);
-  if (process.env.PKM_STARTUP_SCENARIO === "clean-install") assert.deepStrictEqual(selected, [], "New profiles must start core-only.");
+  if (process.env.PKM_STARTUP_SCENARIO === "clean-install") assert.deepStrictEqual(selected, [], "New profiles must include platform/system apps without enabling optional apps.");
   if (process.env.PKM_STARTUP_SCENARIO === "optional-applications") assert.deepStrictEqual(selected, [...APPLICATION_IDS], "Optional startup must preserve the explicit selection.");
-  const optional = selected.includes("automation");
   for (const id of APPLICATION_IDS) assert.strictEqual(applicationEnabled(id), selected.includes(id), `Unexpected activation policy for ${id}`);
+  for (const id of ["automation", "collaboration", "developer-tools"])
+    assert.strictEqual(applicationEnabled(id), true, `${id} must not be disabled by an optional application selection.`);
   const chatPlugin = await vscode.commands.executeCommand("personalKnowledge.chatPluginStatus");
   assert.match(chatPlugin.active.digest, /^[a-f0-9]{64}$/, "Core Chat must admit its verified bundled plugin independently of optional applications.");
   const automationModule = path.join(extension.extensionPath, "dist", "ui", "action-browser.js");
-  assert.strictEqual(!!require.cache[automationModule], optional, "Disabled Automation must not load its workbench module during core Chat activation.");
-  for (const command of ["personalKnowledge.openActions", "personalKnowledge.openActionsInBrowser", "personalKnowledge.answerActionChoice"]) {
-    if (optional) assert(commands.includes(command), `Action command was not registered: ${command}`);
-    else await assert.rejects(vscode.commands.executeCommand(command), /not found|disabled/i,
-      `Manifest activation stubs must not execute disabled Action commands: ${command}`);
-  }
-  assert.strictEqual(!!require.cache[automationModule], optional, "Refused disabled commands must not load the optional module.");
+  assert.strictEqual(!!require.cache[automationModule], true, "Preinstalled Automation must register independently of optional apps.");
+  for (const command of ["personalKnowledge.openActions", "personalKnowledge.openActionsInBrowser", "personalKnowledge.answerActionChoice"])
+    assert(commands.includes(command), `System Action command was not registered: ${command}`);
   assert.strictEqual(extension.packageJSON.contributes.chatParticipants, undefined,
     "Packaged extension must not declare deprecated Chat Participants");
   assert(extension.packageJSON.contributes.mcpServerDefinitionProviders.some(provider => provider.id === "personalKnowledge.pkm"),

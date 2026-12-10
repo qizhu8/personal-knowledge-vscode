@@ -191,6 +191,16 @@ process.on("message", async value => {
       if (!loop || typeof loop.beforeRound !== "function" || typeof loop.record !== "function"
         || typeof loop.summarizing !== "boolean" || !Number.isSafeInteger(loop.limit) || loop.limit < 1)
         throw new Error("Chat plugin loop ABI is incompatible.");
+      if (config.continuation !== undefined) {
+        try {
+          if (!loop.restoreCheckpoint) throw new Error("Selected Chat plugin does not support exact loop restore.");
+          await loop.restoreCheckpoint(config.continuation);
+        } catch (error) {
+          controller.abort();
+          await loop.close?.();
+          throw error;
+        }
+      }
       loops.set(value.loopId, { loop, controller });
       reply({ id: value.id, result: { summarizing: loop.summarizing } });
       return;
@@ -211,6 +221,12 @@ process.on("message", async value => {
       if (!Number.isSafeInteger(value.args) || typeof value.args !== "number" || value.args < 0)
         throw new Error("Invalid Chat plugin inference round.");
       await active.loop.beforeRound(value.args, active.controller.signal);
+    } else if (value.operation === "checkpoint") {
+      if (active.controller.signal.aborted) throw new Error("Cancelled Chat plugin loop cannot checkpoint.");
+      if (!active.loop.checkpoint) throw new Error("Selected Chat plugin does not support exact loop checkpoints.");
+      const checkpoint = await active.loop.checkpoint();
+      reply({ id: value.id, result: { summarizing: active.loop.summarizing, value: checkpoint } });
+      return;
     } else if (value.operation === "close") {
       active.controller.abort();
       loops.delete(value.loopId);

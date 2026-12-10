@@ -140,4 +140,49 @@ async function main() {
   }
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+async function startupDoesNotWaitForInventory() {
+  const background = ts.transpileModule(`${helper("initializeStoreBackground")}
+    globalThis.initialize = initializeStoreBackground;`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+  for (const failStartup of [false, true]) {
+    let releaseIntegration, releaseInventory;
+    const integration = new Promise(resolve => { releaseIntegration = resolve; });
+    const inventory = new Promise(resolve => { releaseInventory = resolve; });
+    let observed = false, starts = 0;
+    const sandbox = vm.createContext({
+      path, Date, Promise,
+      fs: { existsSync: () => true },
+      getStorePath: () => "/fixture",
+      activePanel: () => undefined,
+      observeHostWriter: async (domain, work) => {
+        assert.equal(domain, "ui");
+        observed = true;
+        try { return await work(); } finally { observed = false; }
+      },
+      schedulePublishedShareRefresh() {}, scheduleRetrievalRefresh() {},
+      maintainPkmIntegration: () => integration,
+      refreshKnowledgeInventory: () => inventory,
+      scopedSyncRefreshState: () => undefined,
+      performanceStateDir: "",
+    });
+    vm.runInContext(background, sandbox);
+    const startupError = new Error("fixture native startup failed");
+    const running = sandbox.initialize({}, false, async () => {
+      starts++;
+      if (failStartup) throw startupError;
+    });
+    const completion = failStartup ? assert.rejects(running, error => error === startupError) : running;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(starts, 0, "native startup must await integration verification");
+    releaseIntegration();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(starts, 1, "verified native startup must not wait for the full inventory scan");
+    assert.equal(observed, true, "background inventory must retain writer observation even when startup fails");
+    releaseInventory();
+    await completion;
+    assert.equal(observed, false);
+  }
+  console.log("Background startup: verified integration starts MCP before inventory completes; errors propagate after observed work drains");
+}
+
+main().then(startupDoesNotWaitForInventory).catch(error => { console.error(error); process.exitCode = 1; });

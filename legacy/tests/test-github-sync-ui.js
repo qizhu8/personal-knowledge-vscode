@@ -243,11 +243,11 @@ assert.doesNotMatch(source, /'merge':'Merge'|'up-to-date':'Up to date'/,
   "target cards do not expose internal reconciliation or a terminal state instead of Scheduled");
 assert.match(extensionSource, /const report = \(phase:[\s\S]*githubSyncScheduler\?\.report\(targetId, phase, detail\)[\s\S]*report\(targetId, "authenticating"[\s\S]*syncGitHubTarget\([\s\S]*\n\s+report,[\s\S]*report\(targetId, "refresh-index"[\s\S]*report\(targetId, githubSyncResultIsNoChange\(result\) \? "no-change" : "scheduled"/,
   "the extension reports Git phases from the execution path through index refresh");
-assert.match(extensionSource, /const credentials = await readGitHubSyncCredentials\(context, target\);\s*report\("fetch", [^\n]+\);\s*invalidateSharedContentCatalog\(\);\s*const catalog = await githubSyncCatalog\(\);/,
+assert.match(extensionSource, /const credentials = await readGitHubSyncCredentials\(context, target\);\s*report\("fetch", [^\n]+\);\s*invalidateSharedContentCatalog\(\);\s*const catalog = await buildGitHubSyncCatalog\(target\);/,
   "Authentication ends before catalog loading; each Sync attempt refreshes stale source paths even when a watcher missed a rename");
 assert.match(extensionSource, /await finalizeGitHubSyncServiceResult\(context, targetId, reason, result,[\s\S]*report\(targetId, "refresh-index"[\s\S]*report\(targetId, githubSyncResultIsNoChange\(result\) \? "no-change" : "scheduled"/,
   "Scheduled is reached only after materialization, inventory refresh, and retrieval refresh complete");
-assert.match(extensionSource, /async function finalizeGitHubSyncServiceResult[\s\S]*reportRefresh\?\.\(\)[\s\S]*await refreshKnowledgeInventory\(context\)[\s\S]*await refreshRetrievalIndex\(context\)/,
+assert.match(extensionSource, /async function finalizeGitHubSyncServiceResult[\s\S]*reportRefresh\?\.\(\)[\s\S]*await refreshKnowledgeInventory\(context\)[\s\S]*await runAutomaticRetrievalRefresh\(context\)/,
   "normal and recovered completion share guarded inventory/retrieval postprocessing");
 const noChangeDiagram = vm.runInContext("githubSyncPhaseDiagram('no-change','scheduled')", context);
 assert.match(noChangeDiagram, /github-sync-no-change current" data-phase="no-change"/);
@@ -583,7 +583,7 @@ assert.strictEqual(vm.runInContext("githubSyncData.conflicts.shared.files[1].can
 vm.runInContext("githubSyncOnRuntimeState({targetId:'shared',state:{status:'conflicts',phase:'resolve-conflicts',lastAttemptAt:'2026-10-13T04:40:00Z'}})", context);
 assert.match(vm.runInContext('githubSyncCards()', context), /github-sync-conflict-actions/,
   "a new attempt that really finds conflicts displays resolution choices again");
-assert.match(extensionSource, /reason !== "force-local-authority" && reason !== "manual" && readGitHubSyncConflict/,
+assert.match(extensionSource, /if \(reason !== "force-local-authority" && reason !== "manual"\) \{\s*const conflict = readGitHubSyncConflict/,
   "manual Sync bypasses the stored-conflict auto-sync gate and executes a fresh reconciliation");
 const skillConflictPanel = vm.runInContext(`githubSyncConflictPanel('shared', { files: [{
   path: 'skills/Shared/One.md', type: 'skills', hasBase: true, hasLocal: true, hasRemote: true,
@@ -772,6 +772,8 @@ async function verifyRetryHost() {
     requireGitHubSyncManualMode: target => { if (target.automation.enabled) throw new Error('Turn off Auto Sync'); },
     githubSyncScheduler:{request:(id, reason) => { queued.push({id,reason}); return true; }},
     githubSyncStateData: async () => ({}), respond:() => {}, migration:undefined,
+    isSkillsOnlyGitHubSync: () => false,
+    observeHostWriter: (_kind, work) => work(),
   });
   const execute = () => vm.runInContext(`(async () => { switch ('githubSyncRun') { ${retryHandler} } })()`, host);
   await assert.rejects(execute(), /Turn off Auto Sync/, 'ordinary direct requests still honor the Auto/manual boundary');

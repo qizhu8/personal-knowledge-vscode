@@ -165,8 +165,12 @@ class LanguagePipelines(unittest.TestCase):
         directory = Path(self.temporary.name)
         (directory / "workspace").mkdir()
         (directory / "workspace" / "data.txt").write_text("x")
+        (directory / "store").mkdir(mode=0o700)
         self.runtime = ModuleRuntime(directory / "store")
         self.runtime.configure_workspace(str(directory / "workspace"))
+        self.runtime.automatic_action_authority = lambda operation, *args, **kwargs: {
+            "ok": True, "trusted": True, "trustEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            **({"consented": True} if operation == "effect_consent" else {})}
 
     def test_graph_selects_language_per_block_and_catalog_reports_languages(self):
         components = {item["action_id"]: item for item in self.runtime.components()}

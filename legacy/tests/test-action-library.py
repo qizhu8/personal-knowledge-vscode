@@ -738,6 +738,7 @@ window.acquireVsCodeApi=()=>({getState:()=>null,setState:()=>{},postMessage:mess
                     browser.close()
 
     def create_runtime(self, directory):
+        (Path(directory) / "store").mkdir(mode=0o700)
         runtime = ModuleRuntime(Path(directory) / "store")
         runtime.configure_workspace(str(Path(directory) / "workspace"))
         definition = runtime.register({

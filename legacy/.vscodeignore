@@ -9,8 +9,13 @@ tsconfig.json
 .vscode/**
 .env*
 .migration-test-work/**
+.*-fixture-*/**
+.account-installed-*
+.account-installed-*/**
+.account-panel-source-proof.json
 *.log
 *.vsix
+!dist/pkm-caffeinate.vsix
 dist/**/*.map
 dist/webview/_demo*
 resources/screenshots/**

@@ -2,7 +2,7 @@
   "name": "personal-knowledge",
   "displayName": "Personal Knowledge Manager",
   "description": "%extension.description%",
-  "version": "5.0.10",
+  "version": "5.0.50",
   "publisher": "Uone",
   "author": {
     "name": "Yu Wang"
@@ -48,13 +48,52 @@
       },
       {
         "id": "personalKnowledge.nextPrivate",
-        "label": "Personal Knowledge Manager (private Next experiment)"
+        "label": "Personal Knowledge Manager (private runtime qualification)"
       }
     ],
     "commands": [
       {
+        "command": "personalKnowledge.caffeinate",
+        "title": "PKM: Caffeinate"
+      },
+      {
+        "command": "personalKnowledge.accountBackend",
+        "title": "PKM: Account Backend",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.accountApplicationHost",
+        "title": "PKM: Account Application Host",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.accountNativeCapabilities",
+        "title": "PKM: Review Account Native Capabilities",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.openSharedBrowser",
+        "title": "PKM: Open Shared Browser",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "personalKnowledge.openApplications",
         "title": "PKM: Open Applications"
+      },
+      {
+        "command": "personalKnowledge.createPlugin",
+        "title": "PKM: Create Plugin Project",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.installPlugin",
+        "title": "PKM: Install Plugin from Directory",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "personalKnowledge.runPluginCommand",
+        "title": "PKM: Run Plugin Command",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "personalKnowledge.chatPluginStatus",
@@ -85,7 +124,7 @@
       },
       {
         "command": "personalKnowledge.legacyRootUpgradeStatus",
-        "title": "PKM: Check Original-Root Upgrade Status"
+        "title": "PKM: Check Root Upgrade Status"
       },
       {
         "command": "personalKnowledge.upgradeCollaboration",
@@ -267,7 +306,7 @@
       },
       {
         "command": "personalKnowledge.checkManagedOriginalEnvironmentsExperimental",
-        "title": "PKM: Check Managed Original Environments (Experimental)",
+        "title": "PKM: Check Managed Environments (Experimental)",
         "enablement": "isLinux"
       },
       {
@@ -1005,13 +1044,12 @@
           "items": {
             "type": "string",
             "enum": [
-              "automation",
               "projects",
-              "collaboration",
               "subscriptions",
               "github-sync",
               "skill-router",
-              "developer-tools",
+              "research",
+              "retrieval",
               "knowledge-tools",
               "visualization"
             ]
@@ -1019,7 +1057,7 @@
           "uniqueItems": true,
           "default": [],
           "scope": "machine",
-          "description": "Optional PKM applications enabled in this profile. New profiles start with Knowledge, basic knowledge MCP and Chat only. Existing profiles preserve their features on first migration. Changes take effect after a guarded window reload; they do not cancel work, delete data or grant permissions. Some application libraries still share Host code."
+          "description": "Optional PKM applications enabled in this profile, including Research and full Retrieval. Platform connections, Portal, servers and preinstalled Skill, Note, Script, Env, Automation and Chat are not controlled by this list. Core proactive Skill/Note recall does not require full Retrieval. Existing profiles preserve previously available Research/Retrieval through a one-time migration. Changes take effect after a guarded window reload; they do not cancel work, delete data or grant permissions. Some application libraries and packaged dependencies still share Host code."
         },
         "personalKnowledge.apiChatEnabled": {
           "type": "boolean",
@@ -1356,10 +1394,10 @@
         },
         "personalKnowledge.apiChatActivityReviewMinutes": {
           "type": "integer",
-          "default": 20,
-          "minimum": 1,
+          "default": 0,
+          "minimum": 0,
           "maximum": 1440,
-          "description": "Active-minute review interval for one Chat message response. At the next inference boundary, PKM asks whether to continue for another interval, make this response or the whole Chat session unlimited, pause or cancel. Tracked user waits and detached background-process lifetime are excluded."
+          "description": "Optional active-minute review interval for one Chat message response. Default 0 disables periodic time-review prompts without disabling credit limits, permissions or loop guards. Set 1-1440 to explicitly request a review at the next inference boundary. Tracked user waits and detached background-process lifetime are excluded."
         },
         "personalKnowledge.chatMemoryModel": {
           "type": "string",
@@ -1525,6 +1563,15 @@
     }
   },
   "scripts": {
+    "dev:browser": "node scripts/browser-development.js",
+    "package:base": "node scripts/package-application-distribution.js",
+    "test:application-distribution": "node --test tests/test-application-distribution.js tests/test-application-runtime.js tests/test-application-runtime-composition.js",
+    "test:application-distribution:installed": "node scripts/qualify-application-distribution.js",
+    "test:account-application:installed": "node scripts/qualify-account-application-installed.cjs",
+    "start:backend": "node dist/runtime/account-application-cli.js",
+    "test:account-native-client": "node --test tests/test-account-native-client.js",
+    "test:browser:shared": "npm run build && npm run test:browser:shared:run",
+    "test:browser:shared:run": "node --test --test-concurrency=1 tests/test-host-presentation.js tests/test-browser-development.js tests/test-shared-browser.js tests/test-shared-browser-ui.js tests/test-chat-view-lifecycle.js tests/test-browser-development-host.js tests/test-portable-chat-browser.js tests/test-account-application-host.js tests/test-account-application-panel-browser.js tests/test-application-center.js tests/test-application-distribution.js tests/test-application-runtime.js tests/test-application-runtime-composition.js tests/test-feature-plugins.js",
     "test": "node tests/framework/run.cjs",
     "test:list": "node tests/framework/run.cjs --list",
     "test:framework": "node tests/framework/run.cjs --suite framework",
@@ -1735,6 +1782,7 @@
     "openai": "^7.28.0",
     "rate-limiter-flexible": "^11.2.0",
     "sql.js": "^1.12.0",
+    "vscode-uri": "^3.2.0",
     "ws": "^8.21.1"
   },
   "overrides": {
@@ -1745,6 +1793,7 @@
     "@types/vscode": "1.90.0",
     "@types/ws": "^8.18.1",
     "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
     "c8": "^12.0.0",
     "d3-sankey": "^0.12.3",
     "esbuild": "^0.28.1",

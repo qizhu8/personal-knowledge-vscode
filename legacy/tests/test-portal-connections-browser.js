@@ -18,8 +18,9 @@ const root = process.env.PKM_PORTAL_TEST_EXTENSION_ROOT || path.resolve(__dirnam
     const core = fs.readFileSync(path.join(root, "src/webview/panel/00-core.js"), "utf8");
     const esc = core.match(/^const esc = .*$/m)[0];
     await page.addScriptTag({ content:`${esc}
-      const state={tab:'portalConnections'};const requests=[];
+      const state={tab:'portalConnections'};const requests=[];const uiI18n={resolved:'en'};
       function ask(command, payload) { requests.push({ command, payload }); }` });
+    await page.addScriptTag({ content:fs.readFileSync(path.join(root, "src/webview/panel/06-help.js"), "utf8") });
     // Match the actual shared esc helper: it escapes text, not HTML attribute quotes.
     await page.evaluate(() => {
       document.getElementById("detail").innerHTML = `<button id="legacy" onclick="ask('portalConnectionForget', { pairId:${esc(JSON.stringify('fixture-pair'))} })">Remove</button>`;

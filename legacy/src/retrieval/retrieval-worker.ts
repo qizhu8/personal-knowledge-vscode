@@ -1026,10 +1026,6 @@ export class RetrievalWorkerManager {
 
   private async syncUnlocked(snapshot: RetrievalSnapshot): Promise<{ mode: "full" | "delta" | "reused"; upserts: number; deletes: number }> {
     const manifestPath = path.join(this.stateDir, "client-index.json");
-    const normalizedDocuments = snapshot.documents.map(indexedRetrievalDocument);
-    const normalizedSnapshot = { ...snapshot, documents: normalizedDocuments };
-    const hashes = Object.fromEntries(normalizedDocuments.map(document => [document.skill_id,
-      createHash("sha256").update(JSON.stringify(document)).digest("hex")]));
     let previous: {
       corpus_revision?: string;
       hashes?: Record<string, string>;
@@ -1039,22 +1035,30 @@ export class RetrievalWorkerManager {
     } = {};
     try { previous = JSON.parse(fs.readFileSync(manifestPath, "utf8")); } catch { /* first full submission */ }
     const endpoint = await this.ensure(snapshot.documents.length);
-    let retryGeneration: number | undefined;
+    const status = await this.request<RetrievalWorkerStatus>(endpoint, "/status");
+    const eventStore = new RetrievalIndexEventStore(path.join(this.stateDir, "index-events.json"));
+    const previousGeneration = Number(previous.generation || 0);
+    const latestGeneration = Math.max(previousGeneration, eventStore.generation,
+      Number(status.ready_generation || 0), Number(status.building_generation || 0));
+    let retryFullSnapshot = latestGeneration > previousGeneration;
     if (previous.corpus_revision === snapshot.corpus_revision) {
-      const status = await this.request<RetrievalWorkerStatus>(endpoint, "/status");
       if (status.ready && status.corpus_revision === snapshot.corpus_revision) {
         return { mode: "reused", upserts: 0, deletes: 0 };
       }
       if (status.building_revision === snapshot.corpus_revision) {
         return { mode: "reused", upserts: 0, deletes: 0 };
       }
-      retryGeneration = Number(previous.generation || 1);
+      retryFullSnapshot = true;
     }
+    const normalizedDocuments = snapshot.documents.map(indexedRetrievalDocument);
+    const normalizedSnapshot = { ...snapshot, documents: normalizedDocuments };
+    const hashes = Object.fromEntries(normalizedDocuments.map(document => [document.skill_id,
+      createHash("sha256").update(JSON.stringify(document)).digest("hex")]));
     const previousHashes = previous.hashes || {};
     const upserts = normalizedDocuments.filter(document => previousHashes[document.skill_id] !== hashes[document.skill_id]);
     const deletes = Object.keys(previousHashes).filter(skillId => hashes[skillId] === undefined);
-    const mode = retryGeneration !== undefined || !Object.keys(previousHashes).length ? "full" : "delta";
-    const generation = retryGeneration ?? Number(previous.generation || 0) + 1;
+    const mode = retryFullSnapshot || !Object.keys(previousHashes).length ? "full" : "delta";
+    const generation = latestGeneration + 1;
     const events: RetrievalIndexEventV1[] = upserts.map(document => ({
       schema: "pkm.retrieval.index-event/v1",
       kind: "upsert",
@@ -1095,7 +1099,7 @@ export class RetrievalWorkerManager {
       sourceRevision: String(generation),
       generation,
     });
-    new RetrievalIndexEventStore(path.join(this.stateDir, "index-events.json")).apply(events);
+    eventStore.apply(events);
     const submitted = { ...normalizedSnapshot, generation };
     if (mode === "full") await this.request(endpoint, "/index", "POST", submitted);
     else await this.request(endpoint, "/update", "POST", { corpus_revision: snapshot.corpus_revision, generation, upserts, deletes });

@@ -34,19 +34,19 @@ module.exports = async function testMemoryController(ApiChatView, context, nativ
   nativeClient.streamVscodeChat = async (_model, request, onText) => {
     if (request.purpose !== "memory") {
       if (verifyDiscoveryReuse) assert.equal(discoveries, memoryDiscoveries, "the main request reuses the model catalog checked during Memory preparation");
-      const dispatch = () => {
-        request.beforeRound?.(request.messages,request.maxOutputTokens);
+      const dispatch = async () => {
+        await request.beforeRound?.(request.messages,request.maxOutputTokens);
         const transport=require("../dist/chat/api-chat-client").chatTransportReceipt("vscode",request.messages,request.tools || []);
         request.onTransportPrepared?.(transport);request.onTransportSent?.(transport);
         payloads.push(structuredClone(request.messages));
       };
-      dispatch();
+      await dispatch();
       if (steerRequirement) {
         steerRequirement=false;
         const chat=provider.chat;
         (chat.queuedInputs ||= []).push({id:randomUUID(),text:"Test PKM instead.",mode:"steer",
           attemptId:chat.progress.attemptId,executionContext:chat.progress.executionContext});
-        provider.persist(chat);dispatch();
+        provider.persist(chat);await dispatch();
       }
       onText(payloads.length === 1 ? answer : "Fixture response.");
       return;

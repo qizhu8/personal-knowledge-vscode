@@ -1533,7 +1533,7 @@ export function updateRecipe(state: ProjectModelState, recipeId: string, update:
   const next: RecipeRecord = {
     ...current,
     name,
-    category: update.category.trim() || undefined,
+    category: update.category.trim(),
     description: update.description.trim(),
     metadata: normalizeRecipeMetadata(update.metadata || current.metadata),
     ...(methodology?.ok ? { methodology: methodology.model, methodologyDigest: methodology.methodologyDigest } : {}),
@@ -1543,6 +1543,7 @@ export function updateRecipe(state: ProjectModelState, recipeId: string, update:
     executableDigest: compiled.executableDigest,
     revision: current.revision + 1
   };
+  if (!next.category) delete next.category;
   if (!nodeBindings.length) delete next.nodeBindings;
   return {
     ...state,

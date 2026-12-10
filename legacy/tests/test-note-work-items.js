@@ -46,6 +46,7 @@ test("Only explicit body blocks are updated and all terminal outcomes remain dis
   const first = upsertNoteWorkItem(header, readNoteWorkItems(header).digest, {
     ...item, title:"Keep ```backticks``` and ~~~ tildes\non a new line",
   });
+
   const both = upsertNoteWorkItem(first, readNoteWorkItems(first).digest, { ...item, id:"second" });
   for (const outcome of ["Success", "Failed", "Unsure"]) {
     const updated = upsertNoteWorkItem(both, readNoteWorkItems(both).digest, {
@@ -62,6 +63,25 @@ test("Only explicit body blocks are updated and all terminal outcomes remain dis
   assert.throws(() => upsertNoteWorkItem(first.replace("description:", "summary:"), readNoteWorkItems(first).digest, item), /changed/);
   const backtick = "````pkm-work-item\n" + JSON.stringify(item) + "\n````\n";
   assert.deepEqual(readNoteWorkItems(backtick).items, [item]);
+});
+
+test("development hierarchy is explicit, strictly typed and leaves legacy kinds and prose untouched", () => {
+  const prose = "# Manual plan\r\n\r\nDo not rewrite this text.\r\n";
+  let markdown = prose;
+  for (const [index, developmentKind] of ["direction", "feature", "idea", "task", "task"].entries()) {
+    const enrolled = { ...item, id:`node-${index}`, kind:index === 1 ? "UserStory" : "Task",
+      developmentKind, projectId:"project-one", ...(index ? {parentId:`node-${index-1}`} : {}) };
+    markdown = upsertNoteWorkItem(markdown, readNoteWorkItems(markdown).digest, enrolled);
+  }
+  assert(markdown.startsWith(prose));
+  assert(!/(?<!\r)\n/.test(markdown));
+  assert.deepEqual(readNoteWorkItems(markdown).items.map(value => value.developmentKind),
+    ["direction", "feature", "idea", "task", "task"]);
+  for (const change of [{developmentKind:"epic"}, {developmentKind:{}}, {projectId:undefined},
+    {projectId:"not a stable project"}, {developmentKind:"task", hierarchy:{autoAccept:true}}]) {
+    assert.throws(() => validateNoteWorkItem({...item, developmentKind:"task",projectId:"project-one",...change}));
+  }
+  assert.throws(() => validateNoteWorkItem({...item,kind:"UserStory",parentId:"legacy"}), /cannot have a parent/);
 });
 
 function bridge(root, request) {

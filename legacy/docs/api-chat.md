@@ -1,9 +1,1432 @@
-# Independent API Chat
+#  Independent API Chat
+
+## Explicit Manager role
+
+Send `/manager` or `/normal` as a standalone local control command. These
+commands persist the role without starting a model, discovering credentials or
+changing Chat/Plan/Execute state. They require an idle Chat: queued, running,
+delegated and remote-controlled work is never cancelled or adopted to change a
+role. Unknown standalone slash commands fail explicitly; quote literal single
+segment paths or command examples as code.
+Role-aware submissions and project binding carry the displayed policy revision;
+late commands cannot overwrite a newer role selection. Exact acknowledged
+submissions are idempotent.
+
+Manager mode requires the canonical account backend, an explicitly selected,
+already enabled Project Tree, a scoped durable session checkpoint, and the real
+canonical subagent runtime. Missing requirements block execution; there is no
+ordinary, native or detached fallback. Binding creates a real coordination
+Work Item in an ordinary Note, registers it through the existing ledger, and
+never enables enforcement or resolves unknown writers. Another project needs
+another Chat so that existing attempts and memory cannot be retargeted.
+
+Manager user turns enter the same canonical Queue and original Harness as
+other development work. Project allocation reads the complete source census;
+`manager_tree` can register existing source items and explicitly transition
+planning/todo/blocked/need-input with current revision/version checks. It
+cannot accept work, ignore unknown outcomes or change its own active
+coordination item. Actual development must use `spawn_workers` with exact ready
+Work Item identities. Planning and clarification need not start a worker.
+Direct edits, commands and alternate MCP/native effect aliases are denied at
+the actual tool boundary, not just omitted from the advertised schema.
+
+`manager_memory` reads the scoped checkpoint; `manager_checkpoint` saves
+coordination decisions together with current pending/review items and genuine
+ledger receipt references. Turn completion also checkpoints the actual reply
+as explicitly untrusted narrative, retaining prior context across follow-ups.
+Bounded excerpts reference the complete saved Chat rather than presenting
+truncation as a complete history. Narrative is never acceptance evidence.
+Exiting with `/normal` retains the binding and memory and does not cancel
+workers, disable the project tree, approve a Plan or bypass existing gates.
+Existing canonical workflow restrictions still apply; selecting a role does
+not make an unsupported execution path available.
+
+The composer shows command candidates, the current role/project, and backend
+Tree/memory/subagent readiness. Role commands remain usable without a selected
+model; ordinary messages retain model and budget validation. Source-level
+policy and real HTTP Queue/Harness tests are separate from installation/live
+cutover qualification.
+
+### Audited offline native recovery
+
+Manager commands cannot recover or abandon native writers. A separate Linux
+operator channel provides `native-writer-recovery-cli.js inspect ROOT` in the
+Core payload. Inspection does not fence admission or change journal records.
+
+`archive ROOT --confirm REVIEW_SHA256 --decision PRIVATE_DECISION_JSON`
+requires a separately approved offline maintenance window, already fenced
+admission, exact session/unresolved operation identities, an explicit reason,
+and true `acknowledgeUnknownEffects`, `acknowledgeNotDrained` and
+`acknowledgeSeparateCutoverReview` acknowledgements. The decision must declare
+`archive-unknown-without-replay`. Live unresolved profiles, replaced,
+unverifiable or differently namespaced producer pins, unfamiliar journals, changed reviews and
+active/uninspectable legacy writers refuse archival. Unpinned non-profile
+operations are refused by default. They require a separate exact
+`unattributedOperations` entry for each operation, matching its ID and kind,
+with `acknowledgeProducerIdentityUnavailable=true` and an individual risk-review
+reason. This accepts the lack of producer identity for archival only; it is not
+producer-closure evidence and cannot override live pins or offline inventory.
+Private decision JSON is bounded to 4 MiB. Run the operator outside the Knowledge Root after normal service
+closure; stopping a process is not proof that its effects completed.
+
+A live process with an identical original pending/completion pair does not by
+itself make that completed native profile unresolved. Other incomplete profiles
+in the same process still block, and replaced or unverifiable process pins still
+refuse review. This journal distinction does not exempt any process from the
+separate Linux offline inventory or prove that unrelated writers are drained.
+
+The channel uses the original admission lock and an exclusive kernel writer
+fence, durably records the decision before atomically moving the intact journal
+to its audit archive, and never creates completion certificates. Effects remain
+`UNKNOWN`, `registeredWritersDrained=false`, `automaticReplay=false` and
+`cutoverAuthorized=false`. Existing account owners require separate explicit
+reconfiguration; compatibility custody recovery and installed/live acceptance
+remain independent gates. Cold component qualification uses only newly created,
+identity-bound private fixtures and is never live inventory authority.
+
+Implementation and isolated qualification do **not** authorize processing real
+unknown work. Review the concrete maintenance plan, affected services and risks
+with the user before creating a decision file or executing archival.
+
+#### Explicit session-metadata-only repair
+
+The default maintenance boundary remains full Root offline inventory. A
+separately approved decision can instead declare
+`maintenanceScope="session-metadata-only"` together with
+`acknowledgeNotRootQuiescent=true`; either field alone is refused. This narrowly
+repairs the old admission namespace, not knowledge files or a Root migration.
+The original persistent admission fence, exact journal/session/SHA review,
+incomplete pinned-producer checks, individual unpinned UNKNOWN risk reviews,
+exclusive kernel writer fence, original admission lock, repeated validation and
+durable atomic archive remain mandatory. No PID allowlist or process-name
+exception is used.
+
+Long-lived sessions may contain up to 32,768 journal records and 1,024 explicitly
+reviewed unresolved operations. Completed pairs are still fully validated and
+preserved, not pruned to fit a limit. The operator CLI accepts private decisions
+up to 4 MiB; archives are refused before publication if their receipt would
+exceed the same 8 MiB limit used for readback. None of these bounds permit
+omitting individual UNKNOWN reviews or bypassing live-producer checks.
+
+This mode does not require unrelated terminals, language services or completed
+native hosts to exit. Its receipt explicitly records
+`rootQuiescenceEstablished=false`; it does not establish that legacy writers
+stopped, infer historical completion, replay work, enable a tree or authorize
+cutover. The UNKNOWN journal remains intact in its audit archive. Original
+custody disposition and actual knowledge-owner startup remain separate gates.
+
+Rebinding an account from such an archive requires explicit matching
+`--session-metadata-only --acknowledge-not-root-quiescent` on
+`account-application-cli.js rebind-native-session`. The programmatic review
+requires the matching decision fields. A default full-offline rebind cannot
+silently consume a metadata-only archive. By default old account completion and
+clean owner exit are still required. A separately reviewed, archived dead
+owner's UNKNOWN can instead be explicitly abandoned with
+`--acknowledge-abandoned-owner-unknown` (programmatic
+`acknowledgeAbandonedOwnerUnknown=true`), only with metadata-only scope.
+The exact archived account profile must be unresolved, all its unresolved
+process pins must be dead, and any coordinator owner record must be stopped
+and match an abandoned profile PID. This is not completion or drain evidence:
+the inspection, rebind result and audit record
+`originalProfileCompletionRecorded=false` and
+`profileUnknownExplicitlyAbandoned=true`. No completion record is generated.
+Distinct accepting new session, genuinely completed new profiles, secret review
+and enabled-tree guards remain mandatory; unresolved business lifecycle receipts
+still block startup.
+
+Rebind preserves an existing Root-matching Browser endpoint verbatim beside its
+audit, then removes the obsolete endpoint hint before changing the binding.
+It never retargets the old session/port to the successor; a new owner publishes
+its own endpoint. Invalid or changing endpoint state refuses rebind. Startup
+validates endpoint/session consistency before registering a native profile so
+this configuration error cannot itself leave another incomplete profile.
+
+On Linux, run the official VS Code installation CLI with `umask 077` and
+verify the actual installed Chat artifact with `verifyChatRuntimePlugin`
+before starting an owner. An installer inherited `umask 002` can create
+group-writable runtime directories; the controller correctly refuses them.
+Reinstall the same verified VSIX with private permissions rather than weakening
+artifact ownership checks. Package validation alone does not qualify the
+permissions created by the real installer.
+
+#### Restricted process inspection
+
+The Core diagnostic entry `linux-legacy-writer-quiescence-cli.js inspect ROOT`
+is read-only and never requests privilege by default. Its explicit
+`--privileged-read-only` option uses `sudo -A` for a separate, fixed-source
+observer, not for the application or archive operation. Run it as the non-root
+Root owner. It requires administrator-owned system executables under `/usr/bin`;
+user-installed Node executables are not elevated.
+An askpass provider must already be configured. A missing or cancelled provider
+refuses inspection rather than falling back to an insecure password channel.
+
+The observer only reads process metadata for that Root owner's UID. Every
+request pins the PID/start identity and canonical Root device/inode. Actual
+spawned-sudo ancestry and root credentials are checked before accepting replies.
+The same bounded descriptor/cwd reader runs normally and in the observer.
+Only permission-denied metadata reads can use this fallback: active services,
+extension hosts, rooted working directories, writable handles, changed
+identities and unreadable process records still block. Requests, responses and
+observer lifetime are bounded; closure uses the observer's own stdin, never
+termination of other processes. Cancellation or any failed check refuses
+inspection, without automatic sudo retry.
+
+Programmatic operators can explicitly wrap their checks with
+`withLinuxPrivilegedProcessInspection(ROOT, async () => ...)` from the Core
+module of the same name. The live scope stays private to that asynchronous
+operation and cannot be supplied as a JSON report, PID allowlist or completion
+certificate. The diagnostic CLI cannot archive, replay, start owners or grant
+cutover. Native/Original recovery still needs its separate exact review and
+authorization; existing recovery CLIs and frozen operator bundles do not opt in
+automatically. Source/component tests are not a successful privileged-host
+qualification.
+
+After archival and separate Original-custody disposition, normal native activation
+must establish a **distinct** accepting session whose profiles then genuinely
+complete. No old session ID is reused. The account operator can explicitly run
+`account-application-cli.js rebind-native-session --root ROOT --review-account-host
+--archive ARCHIVE --review-sha256 REVIEW_SHA256 --session FRESH_SESSION_ID`.
+This verifies the packaged Core, original archived account-profile completion,
+unchanged Root/archive bytes and process identities, actual offline inventory,
+clean owner exit and all fresh-profile completions. A dead or archived UNKNOWN
+account profile cannot replace original completion evidence. An absent/empty
+fresh fleet, enabled development tree, existing secret-provider review or uncertain
+secret intent refuses rebinding and needs separate explicit resolution.
+
+The operator persists a private review before replacing only the account's
+session/payload review. It preserves Source, history, session memory and old
+credentials without copying their execution or secret-store authority. It does
+not start an owner, restore MCP, replay work, enable a tree or authorize cutover.
+Existing `configure` still refuses overwriting a binding. Fixed-source cold
+qualification accepts only factory-branded fixtures and their own private account
+directory; it is not exposed as an operator CLI option.
+
+## Development task-tree authority
+
+The development tree is a Work Item model, not an inference from Chat titles,
+elapsed time or the session's development checklist. Its shared backend contract
+distinguishes direction/feature/idea/task, parent decomposition from execution
+dependencies, and planning/todo/working/blocked/need-input/failed/ignored/done.
+Completion requires explicit evidence review; a green child does not complete
+its parent. Historical failed attempts remain distinct from the current status.
+
+The owner-private execution ledger persists claims before dispatch, fences exact
+revisions/versions and attempt identities under a cross-process lock, and keeps
+unknown attempts reserved across restart. A complete source census is required
+for leaf admission and explicit aggregate acceptance. Dependencies, descendants
+and their current specifications are revalidated rather than inferred from
+counts. Completion records are submissions awaiting review, not acceptance.
+An owner-authorized stopped continuation uses a new attempt linked by
+`previousAttemptId`, never reopens the old attempt or changes its outcome.
+The ledger requires the latest attempt to be known-cancelled and preserves the
+exact Work Item, Chat, agent, specification and input binding. The link alone
+is not checkpoint authority; producer closure and owner-private restoration
+validation are still required. Unknown attempts cannot take this path.
+The first store is bounded to 100 projects, 500 registered items per project,
+64 attempts per item, 2,000 events and 1 MiB; exhaustion refuses explicitly.
+
+The Note-backed definition adapter reuses existing Work Items rather than
+copying goals and acceptance into a second planning store. Stable Note identity
+plus local item identity survives Note rename; same-name replacements cannot
+inherit the original task. Scope, objective, ownership/review policy and source
+lifecycle changes invalidate the specification digest. Unrelated sibling
+comments do not. Complete project discovery, exact Root ownership and explicit
+project membership are required; corrupt, duplicate, unversioned, deleted,
+projectless-parent or cross-project dependency sources fail explicitly.
+The optional `developmentKind` field enrolls direction/feature/idea/task
+definitions in an arbitrary-depth, same-project Note hierarchy. Named Board
+create/update/move APIs preserve this metadata and existing worker protections.
+Unenrolled UserStory/Task items retain their legacy behavior. Definitions remain
+in Notes; the execution ledger never becomes a second planning document.
+
+Backend projections support All, Active+Todo, Failed and Planning, retaining
+ancestors as context without rewriting their actual status. Failed also exposes
+historical failed attempts. Unregistered definitions and changed specifications
+are labeled separately from current execution facts; missing source census
+fails instead of presenting a partial tree as complete. The approved Projects
+**Development map** displays this account-owned projection with Cytoscape, four
+filters, ancestor context, search, keyboard selection and receipt/review details.
+Unregistered definitions are neutral, not invented execution state. An open
+working attempt is explicitly receipt-pending, not proof of a running process.
+Errors discard the previous execution view rather than reviving a stale graph.
+
+Account startup discovers persisted opt-in rather than forgetting it on reload.
+The exact owner-private Harness passes through the independently built Chat
+artifact; copied JSON bindings are not execution grants. Changing mode after
+startup denies new business admission pending an explicit owner restart.
+Legacy artifacts without the execution protocol must not silently ignore the
+gate. The account Manager selects authoritative ready Work Items and uses the
+real canonical Queue, exact Chat/attempt binding and private actual-settlement
+receipts. Stale input, copied bindings and serialized receipt objects cannot
+authorize execution or completion.
+
+Child custody enrolls before effects start, survives public cancellation, waits
+for nested raw settlements and propagates failed/unknown descendants to both
+their immediate parent and the durable task outcome. Finite filesystem tools
+and separately claimed canonical worker Work Items use this boundary; legacy
+worker sends are not a substitute. Producer-specific adapters also cover
+captured native/SDK requests, qualified native processes and account Portal
+execution. These require their private owner capabilities, not a tool name,
+serialized binding or a caller's assertion that a checkpoint is safe.
+Unsupported legacy/opaque execution remains refused. Disabled owners retain
+their existing behavior. Actual local adapter settlement is not certification
+of arbitrary external effects, and neither is user acceptance.
+
+Stopped HTTP/native producers expose a one-use, original in-process witness
+only after raw transport settlement and successful whole-loop cleanup.
+The stable owner consumes that witness, waits for all transitive child effects,
+and issues a nonpersisted restore seal only after known cancellation is durable.
+Copied receipts, cancellation alone, failed cleanup, lost ownership and unknown
+children cannot produce a seal. Current source, history, grants and execution
+context must still pass canonical restoration admission before any new effects.
+
+Optional browser notifications check that a decision surface exists before
+enrolling a callback. An unavailable surface is explicitly reported without
+inventing an uncertain effect; failures after callback admission retain their
+original lifecycle uncertainty.
+
+Account Portal execution separates the public reply from the authenticated
+receiver's actual terminal receipt. Cancellation/deadline ends the public wait,
+not custody. Receipts bind the reviewed receiver context, request, exact arguments
+digest and original task attempt. The receiver persists a peer-bound claim before
+effects and a terminal receipt digest afterwards. Unconfirmed claims remain busy
+across restart; connection loss cannot clear a reservation or resend effects.
+An attributed request is provenance, not permission: independent sender sharing
+review and receiver tool/program authority still apply. Existing controller
+Plan, activity and approval envelopes are preserved around the private observer.
+Remote catalogs contain only the selected target's reviewed tools; a receiver
+need not implement every controller-local tool, and missing tools never fall back
+to the controller.
+
+Qualified Linux native process custody uses an admitted kernel subreaper and
+waits through descendant-domain exhaustion and actual supervisor close.
+Process-group scans, a parent PID disappearing, cancellation acceptance or a
+marker file are not settlement proof. Durable jobs may outlive their caller;
+lost supervisor/IPC/restart witnesses remain unknown. The standalone Chat
+artifact includes the process worker in its reviewed, freshness-checked inventory.
+
+Registry corruption, registry-directory replacement and a mode change after
+startup refuse before writer enrollment; account status reports the explicit
+task-tree error instead of presenting the configured mode as healthy.
+An unresolved attempt stays reserved through owner restart. If a definition
+changes while HTTP is in flight, late completion cannot publish acceptance;
+the original unresolved reservation remains and no automatic replay is allowed.
+
+There is no hot JSON enable switch. The standalone operator CLI supports
+reviewed persistent opt-in only after the account owner has stopped cleanly
+and every registered writer has independent domain-drain evidence:
+
+```sh
+node dist/runtime/account-application-cli.js development-tree-enable \
+  --root /canonical/KnowledgeRoot --project PROJECT_ID --revision 0 \
+  --review-development-tree
+node dist/runtime/account-application-cli.js start --root /canonical/KnowledgeRoot
+node dist/runtime/account-application-cli.js development-tree \
+  --root /canonical/KnowledgeRoot --request /path/to/owner-operation.json
+```
+
+Activation requires an existing project, the exact reviewed payload/Root/session,
+and the current project ledger revision. Unresolved attempts in any project
+block activation; no running work, unknown receipt or old history is silently
+migrated, cleared or replayed. A normal stop refuses busy or uncertain work.
+
+An operation file contains `operation` and `arguments`, for example:
+
+```json
+{"operation":"project","arguments":{"projectId":"PROJECT_ID","view":"all"}}
+```
+
+Supported owner operations are `project`, `register`, `transition`, `review`,
+`ready`, `enqueue`, `dispatch`, `prepareModel`, `requestCheckpoint` and `restore`. Registration uses the projection's stable
+`definition.workItemId` and `expectedRevision`; transition/review also require
+`expectedVersion`. Ready returns current definitions and eligible leaves.
+Enqueue/dispatch accept `projectId`, `expectedRevision`, optional `chatId` and
+`workItemId`;
+the Manager, not request-supplied bindings, chooses and revalidates the task.
+`dispatch` enqueues and starts a new canonical input in one operation; do not
+precede it with `enqueue` for the same intent. `enqueue` alone leaves that input
+for canonical Queue dispatch controls.
+`prepareModel` requires `projectId`, `expectedRevision`, `chatId` and an exact
+reviewed native `modelId` (`vscode:copilot:…` or `vscode:copilot-sdk:…`) before
+enqueue. It stores selection only: no catalog, authentication or model request
+runs before a claim. The existing browser model action also accepts this exact
+identifier; its tree-mode chooser asks for the reviewed identifier rather than
+discovering an unclaimed native catalog.
+
+`requestCheckpoint` and `restore` require `projectId`, `expectedRevision`,
+`chatId`, `workItemId` and `attemptId`, checked against the current private
+canonical frame. Checkpoint requests stop only at a genuinely supported provider
+boundary. Restore consumes the original owner-private seal in a linked new
+attempt; JSON checkpoint data grants nothing, and restart adoption remains
+unsupported. Browser/controller `requestCheckpoint` and `restoreTask` actions
+require the exact `chatId`, task `id` and `params.attemptId`; tree-mode
+`runQueued` uses canonical admission, never legacy drain. Opaque SDK running
+checkpoint/restore and retained live/paused-child migration remain unsupported.
+An explicit settled-attempt retry/continuation additionally supplies
+`execution: {kind: "retry" | "continue", previousAttemptId, replyId, inputId}`.
+These are exact selectors, not grants; the owner revalidates the prior terminal
+attempt, authoritative source, captured history and current execution context.
+Unknown work cannot be retried, and this route cannot adopt an in-flight task.
+The owner's bounded IPC wait may expire while the canonical task remains active.
+Inspect its projection and receipts rather than replaying an unconfirmed dispatch.
+Only planning/todo/blocked/need-input/ignored may be assigned by transition.
+Working requires a real claim; done requires explicit acceptance with independent
+evidence. Neither arbitrary `execute` nor enable is exposed through this route.
+
+Each ledger boundary shares one synchronous Note census under the existing Markdown lock
+through persistence. Exact item reads still cross-check that census; the scope
+is discarded afterwards, no timestamp cache survives, and no lock spans model
+dispatch. Tests at 1, 8 and 32 source items verify one complete enumeration plus
+N exact reads per boundary instead of N+1 complete enumerations.
+The payload guard caches only immutable logical-path resolution, not freshness:
+every existing file/directory identity and byte-integrity check remains.
+
+Full-channel qualification combines source/Harness/ledger tests with genuine
+account-owner execution, ordinary worker/history/portable compatibility,
+production-account CLI controls, payload integrity and strict Core TLS receipts.
+It covers captured HTTP/native/SDK requests, settled-history admission, linked
+HTTP/native restoration, real local process descendants and authenticated Portal
+file/process execution. Unknown transport outcomes remain reserved instead of
+being retried or treated as complete.
+The real Chromium test covers four hierarchy levels, all status filters, neutral
+unregistered nodes, keyboard selection, accepted/failed evidence, HTML escaping
+and fresh source drift. Actual operator qualification covers reviewed activation,
+refusal while writers are active, authenticated Manager dispatch, real loopback
+HTTP settlement, bounded operation-file forwarding, explicit review and clean
+restart. Genuine account checkpoint controls stop the original producer, preserve
+completed file effects and restore a linked attempt without replay. Genuine tool tests exercise
+read/stage/save with exact file bytes and separately claimed canonical worker
+batches with independent reviews. Local and remote process cases verify actual
+output, independent acceptance, durable completion and no restart replay.
+Fault cases retain registry replacement/corruption,
+mode changes, unknown restart and in-flight source drift, including already-saved
+effects that must not be rolled back or replayed after lost authority.
+
+Exact unpacked VSIX qualification is a separate gate using the archived runtime
+and original Unix file modes, not a substitute source build. Private runtime
+qualification does not imply an installed VS Code Host or live-user rollout.
+Installation and persistent enablement require the reviewed payload and actual
+writer drain; no stopped process or JSON checkpoint supplies that authority.
+
+With 128 real definitions, a measured run took 98-118 ms per projection, 1.4 s
+to start/restart, and 10.6 s for a fresh loopback HTTP execution through actual
+settlement. This is observed fixture latency, not a production SLA or throughput
+claim. Opaque SDK or retained running/paused-process migration and live rollout
+are not implied by these tests.
+
+## Full Chat plugin hot-update boundary
+
+This workstream is now part of platform-wide PKM hot-plugin extraction, not a
+Chat-only architecture. The confirmed non-plugin core is limited to:
+
+- Plugin loading, dependency/ABI negotiation, capability routing and lifecycle.
+- Account/Root ownership, authority, credentials and audit.
+- Storage transactions, locking, integrity and recovery primitives.
+- Generic VS Code/OS capability bridges and the minimal application shell.
+
+All business behavior and application UI must move to independently versioned
+first-party plugins, including Skills/Notes, Connections/Portal/SSH, Chat,
+Research/Retrieval, Scripts/Environments/Automation, Projects, Sync/Subscriptions,
+Skill Router and visualization. A current "system" or "core application" label
+does not exempt business implementation from extraction. This is a target
+boundary, not a claim that the current application-center labels or runtime
+composition have already been migrated.
+
+One shared platform contract must own staging, validation, activation,
+dependency compatibility, draining/migration, rollback and diagnostics.
+Plugins use current capability grants rather than private copies of authority
+or storage locks. Compatibility is negotiated against supported Host/data ABI,
+not an exact extension version. Dependencies must be checked before activation
+and incompatible groups must not be partially switched. Versioned routing must
+fence stale calls and events across migration; unknown effects remain blocked.
+Business schemas, indexing, domain APIs and presentation are plugin-owned;
+the storage kernel provides safe migration transactions, not all domain logic.
+
+Chat is the first complete runtime extraction and running-task migration
+acceptance case. Queue/Harness and task-local working-memory backend work now
+proceed alongside platform qualification. Chat-specific lifecycle safeguards must feed the shared mechanism
+rather than becoming a separate, permanent plugin framework.
+
+Full runtime extraction is the current infrastructure target. Chat controller,
+queue/collaboration, persistence and migrations, model dispatch, Harness and UI
+must be independently versioned behind stable owner authorization, credential,
+native/OS and knowledge capability bridges. Acceptance requires a Chat-only
+update without a VSIX update or extension/account Host reload. Incompatible
+Host ABI changes still require a Host upgrade.
+
+Running tasks must migrate only at a verified durable safe boundary with exact
+continuation, settled model/tool/effect work, compatible state and current
+grants. Missing evidence blocks migration; cancellation or replay is not a
+substitute. Rollback changes code selection, not external effects or history.
+
+The current plugin remains engine/context/summary/convergence/UI only. Status
+reports that coverage and marks running-task migration unsupported. Activation,
+rollback and isolated development refresh now request `drained` activation:
+the selection-lock commit rejects live attempts (including gaps between model
+calls), inference requests and engine resources, leaving selection unchanged.
+The explicit `pinned-attempts` policy remains the default for existing internal
+callers. This local drain gate is not proof of full Chat/effect quiescence and
+is not the running-task migration implementation.
+
+The shared `plugin-lifecycle` kernel now fences explicitly enrolled admission
+against activation, rechecks current authority and rejects known uncertainty.
+Chat consumes an owner-bound durable receipt journal: pending evidence is
+published before admission; unknown settlement denies in memory before
+persistence. Restart, corrupt state, failed publication or replaced scope
+cannot silently authorize drained activation. Selection commit rechecks the
+journal under its lock. Pinned selection compatibility remains unchanged.
+The kernel does not observe unenrolled writers. No automatic uncertainty clear
+or owner receipt-reconciliation API is implemented, so this is durable denial,
+not proof of global effect settlement or a successful migration.
+
+Loop checkpoints preserve repetition/failure and read-reuse evidence, novelty,
+round counters, summary state and configured limits. Restore validates the
+schema and configuration into a fresh guard; rounds cannot move backwards.
+The remote engine flushes queued observations before exporting and rejects
+unsupported checkpoint/restore rather than silently resetting loop state.
+
+The HTTP transport also exposes a bounded `httpContinuation` and
+`onContinuationBoundary`. It retains exact messages, consumed tool identities,
+the next inference round and loop state, without retaining credentials.
+Boundaries occur between awaited complete batches; suspension throws
+`ChatContinuationSuspendedError`, never an ordinary completion. Changed
+model/input/tool/budget bindings and unfinished batches reject before inference.
+Native/SDK adapters explicitly reject HTTP continuation. The native Language
+Model API now has a separate public-context continuation slice retaining exact
+messages, images/counters, consumed call identities, loop/round limits and
+model/Auto routing bindings. It verifies restored loop state before inference
+and suspends only between completed batches. Shared dispatch requires the
+branded binding from `createVscodeContinuationAdapter(model, host)`, not an
+arbitrary stream callback. The shared dispatcher and engine remain Host-free;
+the binding is routing evidence, not a permission grant.
+SDK-managed session continuation remains unsupported and rejects before
+provider effects. The transport snapshot is not a grant, durable task fence,
+restored budget ledger or proof of external effect settlement.
+The account scheduler must supply and persist those proofs before migration.
+
+The portable/account path now constructs its controller inside a separately
+versioned, verified `chat-runtime-plugin/controller.cjs` artifact with its own
+four Chat UI assets and explicit kernel capability ABI. The Host factory no
+longer loads `api-chat-view` to construct that controller. Existing engine/UI
+plugin manifests remain supported separately. Native account presentation maps
+the exact runtime-plugin UI root as well as shared assets, without admitting
+arbitrary plugin directories.
+
+This is a same-process first-party artifact pilot, not an OS sandbox or complete
+thin-core extraction. The bundled artifact remains covered by the account's whole
+payload pin; replacing bundled bytes requires the reviewed, drained payload switch.
+Separately approved external generations support reload-free idle activation with
+all presentations detached, without replacing that bundled payload. The direct
+native-extension controller path, attached handoff and durable running-task
+migration remain unimplemented gates. Standard build and private package
+qualification pass; 400 related runtime/lifecycle/account/native/SDK/browser/health/restoration/queue/context tests,
+HTTP/native/SDK transports and explicit native completion/continuation selectors
+pass. No installed working Host was switched to this pilot.
+
+The private singleton plain-browser path also qualifies repeated handoff,
+clean reload followed by another handoff, and clean account restart with the
+selected generation and canonical history. Reload does not promise preservation
+of caret, focus or scroll; unknown custody still denies activation after restart.
+Native, multiple-view, busy-task and SDK-managed migration remain unsupported.
+
+Canonical queue controls now have admitted owner-port forwarding and
+revision/version authorization tests. Scheduler claims, suspension and restore
+transitions fence the pre-authorization Chat revision under the canonical
+storage lock. Pause and input changes require fresh admission rather than
+dispatching an authorized stale snapshot. Claimed/attempted canonical inputs
+cannot be edited, including while suspended or waiting for review.
+The admission follow-up passes the standard build and 153 targeted
+store/worker/controller/Harness/account-port regression tests.
+Production mutation remains disabled:
+there is no attached production execution runtime, and a Harness snapshot is
+not execution authority.
+
+Task-local working memory is integrated into normal and final-summary context
+preparation. Bounded summaries retain source bindings and original evidence;
+protected messages and the newest tool group remain exact. Native auxiliary
+work retains lifecycle custody until actual settlement even after caller
+cancellation, and callbacks revalidate ownership before persistence. This is
+derived request context, not accepted long-term Memory, a Profile or an execution
+continuation.
+
+UI changes require a separate browser-based proposal and user approval before
+production implementation. Existing unapproved Harness UI changes remain
+proposals, not accepted rollout. Qualification does not install or reload the
+working Host.
+
+An artifact-backed idle probe found that a pending completion notification can
+survive `isBusy === false`, zero enrolled writer/receipt counters and
+`drainManagedWriter()`, then execute an old-controller native command. These
+signals therefore cannot authorize a controller cutover. Draining the authority
+owner instead makes same-owner replacement fail its current-and-accepting check;
+that protection must not be weakened or the retired owner reopened. A separate
+controller-generation retirement ABI must settle notifications, queued callbacks,
+timers, admissions and resources while retaining the stable authority owner.
+`prepareRetirement()` now provides reversible admission fencing and synchronous
+retirement for the verified supported boundary, without draining or reopening
+that owner. Pending completion callbacks block retirement until settlement.
+Managed MCP/Memory lifetime, background-process reconciliation
+(including historical handles) and SDK managed-session lifetime still block
+unsupported retirement.
+
+Idle external-generation publication now runs through the existing account
+`chat` RPC (`operation: "runtime-plugin"`) and operator CLI, with atomic canonical
+queue rebinding and current-generation browser asset routing. Activation requires
+all presentations detached and the supported verified retirement boundary.
+Private staging verifies the exact approved manifest digest, inventory, bytes,
+ABI and capabilities without executing candidate code. Content-addressed storage
+is verification-enforced, not an OS sandbox or publisher-signature guarantee.
+Browser delivery uses verified captured buffers rather than reopening unchecked
+files. Stale or unreviewed generation paths reject. Pre-publication failures
+restore old admission; post-publication uncertainty persists and fences admission
+and restart instead of pretending rollback succeeded.
+
+From the extension package, target an already configured, running owner:
+
+```bash
+node dist/runtime/account-application-cli.js chat-plugin-status --root /canonical/knowledge-root
+node dist/runtime/account-application-cli.js chat-plugin-stage --root /canonical/knowledge-root --review-chat-runtime --runtime-directory /canonical/reviewed-generation --digest <approved-manifest-sha256>
+node dist/runtime/account-application-cli.js chat-plugin-activate --root /canonical/knowledge-root --review-chat-runtime --digest <staged-manifest-sha256> --revision <current-revision>
+```
+
+The review acknowledgment is not a safety-proof flag; activation independently
+checks authority, admission, retirement and pins. Isolated acceptance launches the
+production account Node entry and exercises CLI V1-to-V2 publication, preserving
+the account PID, accepting owner, history, bundled controller hash and package
+identity. It is not installed VS Code Host qualification; no literal VSIX archive
+hash invariance was asserted. Active-presentation rebinding and running-task
+migration remain unsupported.
+
+After verified idle publication, external-generation native presentation now
+attaches through the existing `native-surface` RPC returning `{html}`. The owner
+uses the four approved UI buffers: captured HTML and scripts/styles decoded into
+nonce-bound DOM elements. There is no unchecked filesystem fallback, data/blob
+script URL, eval or expanded resource root. Existing bundled/shared routing and
+restrictive script policy remain intact. Invalid nonce policies, stylesheet
+URL/import dependencies, mutated assets and unreviewed inventories reject.
+Pending as well as attached presentations block activation. Close blocks pending
+presentations and active/uncertain work, but retains existing clean-close disposal
+of idle attached views. Owner and generation are checked across asynchronous render/registration, and the native
+client rechecks its pinned binding after awaiting HTML. Detach/reattach retains
+the accepting controller, history and canonical queue without inference replay.
+The persistent account acceptance test executes the RPC-delivered HTML in
+headless Chromium, verifying both scripts, computed CSS, real `ready`/`new` UI
+events and rejection of injected unnonced code. It mocks `acquireVsCodeApi`;
+this is not installed VS Code execution.
+
+Attached-presentation handoff remains explicitly unsupported. Browser HTTP
+`202` proves command admission, not completion; native delivery acknowledgment
+does not prove the UI applied a frame. Negotiated frame epochs, authenticated
+command-settlement/application receipts and complete UI capture/restore are
+prerequisites, not caller-supplied safety or acknowledgment flags. Two-view
+refusal tests retain draft, selection, caret and paused scroll without changing
+the owner PID, generation revision or pins.
+
+Opt-in `pkm.presentation.receipts/v1` now supplies owner-issued document epochs
+and nonces bound to generation/revision, ordered command-handler settlement
+receipts and tracked native delivery promises. Handler settlement follows awaited
+dispatch and is not spawned-task completion. Exact authenticated receipt schemas
+reject stale/cross-frame identities and caller-supplied high-water claims.
+Outstanding work and delivery uncertainty reuse the controller lifecycle journal;
+missing application receipts do not disappear on detach or restart. Older UI/ABI
+remains usable without mandatory negotiation.
+
+Positive application covers `modelPickerClosed` and owner-approved finite
+state/delta producers, not paint, permanent layout stability or task quiescence.
+Host controls and uncovered branches remain pending/unsupported. Attached
+activation is still disabled; full frame settlement and later UI
+freeze/capture/restore remain separate gates.
+
+State/delta now enroll publication/document-bound finite rich-render work,
+coalesced delta batches, activity RAF, initial ResizeObserver delivery and follow
+RAF. Negotiated KaTeX waits for both script and stylesheet loading; Mermaid waits
+through render, insertion and cleanup. Content versions prevent stale writes, and
+unchanged cached content adopts its real pending work. Persistent Chromium tests
+hold and release those producers and exercise failures.
+Version-bound final-layout work now includes actual relevant font loads/readiness,
+image decode, retrieval observers, layout revisions and trusted native
+`scrollend` at the connected target's completed position. Missing APIs, failures,
+interrupted scrolling and obsolete content cannot produce positive application.
+
+The optional declaration below is read from already hash-verified captured
+artifact HTML; duplicates/incompatible declarations reject:
+
+```html
+<meta name="pkm-application-producers" content="pkm.presentation.application-sources/v1:state,delta">
+```
+
+Only the canonical owner grants these verified kinds to its frame and injects
+the approved application metadata. Older artifacts without the declaration remain
+loadable; the UI/caller cannot self-authorize state/delta.
+
+Optional `pkm.presentation.state-replacement/v1` now resolves eligible replaced
+state projections without claiming their original work applied. Its hash-pinned
+declaration is:
+
+```html
+<meta name="pkm-state-projection-producer" content="pkm.presentation.state-replacement/v1">
+```
+
+Only the internal business full-state producer supplies projection identity and
+increasing revision; generic `type: "state"` grants no authority. The owner binds
+at most 32 exact older publications to a particular replacement. Authenticated
+finite-work settlement, only clean superseded-unperformed outcomes, and actual
+replacement application are all required. Replacement final layout waits for
+old callbacks, including Mermaid global DOM/cleanup. `resolvedThrough` advances
+separately from `appliedThrough`; historical unsupported outcomes remain visible.
+Completed relations/audit are process-local; the existing journal durably
+preserves pending/unknown admission, not a new completed-supersession history.
+
+Current replacement eligibility requires complete bounded history and no deferred
+diagnostics. Presentation ordinarily limits history to 20 messages/512 KiB and
+defers diagnostics above 64,000 characters. Partial/deferred histories and
+null-chat snapshots remain usable but have no replacement authority. Failed or
+otherwise unsupported work remains unresolved. Unknown/closed/stale frames
+cannot reconcile, and commands, host effects and unproven delta kinds remain
+nonreplaceable. General streaming and attached handoff are still incomplete.
+
+Optional `pkm.presentation.text-coverage/v1` adds narrowly proven canonical
+public-text append coverage:
+
+```html
+<meta name="pkm-text-append-producer" content="pkm.presentation.text-coverage/v1">
+```
+
+It requires the preceding application/state-producer declarations. Only the
+business canonical append consumer supplies producer/attempt/chat/message/section
+identity, lineage revision, policy/metadata and exact before/after cursor hashes.
+Offsets count UTF-16 code units; SHA-256 hashes exact UTF-16LE without BOM,
+normalization or replacement-character conversion. Split surrogate halves remain
+lossless cursors; final inline coverage requires well-formed text.
+
+Coverage requires a negotiated selected view, complete nondeferred history and
+matching inline text in one visible literal paragraph. The owner verifies actual
+prefixes and issues bounded relations; real old-work settlement and replacement
+DOM/resource/layout application are still required. It advances `resolvedThrough`,
+not original `appliedThrough`, and cannot cover generic, metadata/reasoning/image,
+multi-section or unowned append events.
+
+Uncertified status/progress/budget/credit metadata updates invalidate the tracker;
+a later authoritative full state without matching coverage invalidates unresolved
+chat cursors. Already resolved records are not revoked.
+
+Optional sealed successful-text checkpoints now bind fresh final coverage after
+verified canonical HTTP finalization:
+
+```html
+<meta name="pkm-terminal-text-producer" content="pkm.presentation.terminal-text/v1">
+```
+
+The owner verifies exact origin cursor/text/policy and final metadata against the
+actual authoritative final publication. Certification requires HTTP normal stop,
+awaited round/finish hooks and canonical handler settlement, excluding aborts,
+truncation, limits, tool calls and convergence notices. Owner acceptance and known
+journal settlement precede Source confirmation. Old relations remain stale;
+fresh coverage still waits for old finite work and actual replacement rendering.
+
+Persistent Chromium holds Mermaid cleanup and real RAF delivery across final
+state; releasing only one cannot resolve coverage. Production actor issuance and
+Chromium application are separate proofs, not one end-to-end model/browser test.
+Native/SDK, later uncertified metadata, partial/deferred/multisection data,
+host-control application and independent task/resource migration remain excluded.
+Full UI handoff freeze/capture/restore is not implemented; attached activation stays
+disabled.
+
+Optional finite host-dialog application is implemented for selection/message
+dismissal, not generic host quiescence:
+
+```html
+<meta name="pkm-host-dialog-producer" content="pkm.presentation.host-dialog/v1">
+```
+
+Owner-issued nonreplaceable controls bind document epoch, request ID, exact
+publication sequence/hash and issued choices to existing pending-dialog leases.
+Native completion requires the tracked VS Code interaction, a private platform
+proof that is never exposed to webview JavaScript, and known owner reply-handler
+settlement. Browser completion requires the actual dialog `close` callback, DOM
+cleanup and known owner reply-handler settlement, not HTTP `202`.
+Receipt-only replies during business fencing accept only previously issued
+dialogs under unchanged Root/trust/client/epoch/resource authority. Generic
+application or forged webview replies cannot apply native dialogs. Duplicate,
+stale, wrong-choice, delivery, timeout and detach uncertainty remain denied.
+Owner metadata precedes the parser-executed browser bridge so optional negotiation
+actually runs.
+
+The production-account response-completion fixture now proves known dialog
+reply-handler settlement, but has no actual dismissal proof; its application and
+frame readiness deliberately remain false. Persistent native/client and Chromium
+tests separately exercise real interaction/close production. Standard combined
+build, regression and private package qualification pass. Input/editor loops, reveal/navigation/reload, other
+controls, business continuations and managed/model/task resources remain separate
+gates. Attached activation stays disabled.
+
+An optional same-document UI-state prerequisite is implemented:
+
+```html
+<meta name="pkm-ui-state-producer" content="pkm.presentation.ui-state/v1">
+```
+
+Owner-issued `freeze`/`capture`/`resume` challenges bind exact frame identity,
+publication sequence/hash and the currently applied Chat presentation source.
+Captures remain in a bounded private owner map, not journal, status or ordinary
+acknowledgments. They include drafts, UTF-16 caret/direction, focus and paused
+reading/scroll anchors. Actual Chromium typing and DOM comparisons verify
+unchanged same-document resume, including one-pixel geometry checks. Native
+results additionally require matching actual platform delivery and owner
+settlement, not a buffered control. Pending commands, FileReader/IME/render
+callbacks and uncovered rich/local/host workflow slices refuse capture.
+
+Snapshot/result/recovery enums now require exact primitive strings. Optional
+`pkm.presentation.ui-input-recovery/v1` pre-reserves one-use, document/control-bound
+input-unlock custody before freeze. Rejected results, lost authority/identity,
+uncertain transport and lost acknowledgments can release the responsive local
+input gate under current policy without rewriting changed drafts/caret/reading.
+Native control and resume-ack delivery are actually awaited. Business remains
+fenced until successful same-document resume and authenticated recovery retirement;
+recovery is not a grant. The ten-second renderer cleanup is scheduling-dependent
+local usability recovery, not task/frame quiescence or unknown reconciliation.
+Original pending/unknown leases remain denied, including after late observation.
+Complete UI-source coverage, all-view task/effect quiescence, controller/queue
+publication and attached activation remain unsupported.
+
+Optional `pkm.presentation.ui-transfer/v1` now supports same-generation,
+settled plain-text fresh-document staging. Source and independently authenticated
+destination must share the exact private owner authority, reviewed generation and
+revision. The owner consumes a bounded private capture once, before restore
+delivery; failures cannot revive it. The original source recovery remains usable.
+Destination restore requires its own current applied canonical Chat source,
+frozen gate, no prior user interaction/drafts and settled supported local work.
+Only UI drafts/caret/direction/focus/paused reading are imported, never model,
+task, permission or history authority. Partial writes are not falsely rolled back.
+Input recovery preserves current policy; destination business stays fenced.
+
+Persistent Chromium exercises five real authenticated documents with distinct
+frame identities, exact draft/backward caret/focus/anchor checks and at most one
+CSS pixel of geometry difference. Controlled native delivery tests are not
+installed VS Code qualification. Transfer-result acceptance does not prove the
+subsequent resume/retirement chain complete. Rich content, cross-generation
+candidate custody and transactional controller/queue publication remain separate
+gates; attached activation is disabled.
+
+An in-process owner-only `stagePresentations()` prerequisite now provides a
+closed-world `pkm.presentation.ui-staging/v1` barrier. It synchronously fences
+attachment/business admission and reversibly prepares controller retirement
+before sampling all registrations, including loading and legacy clients.
+Unsupported membership, pending work or missing applied sources refuse staging.
+Its private handle aggregates exact native/browser document custody and actual
+freeze/capture receipts for 1–128 frames; `take()` is one-use and revalidates
+current authority, pins, membership, sources and live capture custody.
+No aggregate staging operation is exposed through production RPC/HTTP/CLI.
+
+Release awaits real resume and recovery retirement for every touched document;
+only clean, unchanged release reopens business admission. Drift, detach, timeout
+or partial recovery retains denial, even if local editing recovers. Deadlines
+establish uncertainty, never readiness. Zero-view staging refuses and restores
+its reversible fence. A mixed two-real-browser-document/controlled-native test
+verifies racing admission refusal and retirement ordering, not installed Host
+or global Root/task/effect quiescence. Optional reviewed
+`pkm-ui-staging-producer` metadata enables finite `showChat` application evidence;
+negotiated browser commands order HTTP admissions without replaying failures.
+Candidate-generation rendering and transactional publication are not implemented
+by this barrier itself.
+
+An owner-private `stageCandidatePresentation(barrier, digest, sourceFrame)`
+provides a narrower `pkm.presentation.candidate-readonly/v1` plain-text producer
+bridge. It runs exact approved `api-chat.js` bytes in an opaque-origin Worker and
+approved CSS in a trusted minimal document; it does not instantiate candidate
+HTML, execute the library script or exercise the original Chat DOM renderer.
+Application evidence covers candidate producer participation and the trusted
+plain-text DOM/layout only, not original candidate UI compatibility.
+The candidate receives canonical source, not private draft snapshots, and no
+controller/business facade. Bounds are one candidate, 8 MiB captured artifact,
+4 MiB UI subset and 256 KiB source. Unsupported resource CSS refuses.
+Independent loopback authentication, exact source/pin/authority checks and
+one-use handles preserve the old selected controller/queue.
+
+Clean discard requires observed application and document cleanup; abrupt detach,
+errors, mutation and deadlines retain journal denial. `whenClosed()` is transport
+teardown, not proof of Worker termination or readiness. Native candidate support,
+genuine editor/reading compatibility, cross-generation UI custody restoration and
+transactional activation remain unimplemented. This limited producer bridge must
+not substitute for those requirements.
+
+A separate controlled feasibility probe executed the original reviewed HTML,
+main and library scripts with real nonce/CSP and listeners. With unavailable
+business/persistence ports explicitly refusing, startup health/visibility and
+state-time draft persistence prevented genuine rendering: finite work reported
+`supported:false` / `render-failed`, with no message articles. This is a concrete
+boot/render capability coupling, not proof that browser isolation is impossible.
+Reusable presentation-only capability separation now addresses those couplings.
+Reviewed `pkm.presentation.render-only/v1:plain-text` support plus explicit owner
+`renderChatPage({presentationOnly:true})` selects a frozen guarded API before
+scripts execute. Local draft calculation and genuine HTML/main/library DOM
+rendering no longer require persistence, automatic read/visibility/history/library
+notifications or business startup dispatch. Forbidden operations explicitly throw
+`PKM_PRESENTATION_ONLY`; unexpected errors still fail finite application. Default
+live behavior is unchanged.
+
+Persistent Chromium proves genuine message/library DOM and held-layout blocking,
+not merely script markers. This mode alone does not authenticate canonical source,
+enforce one-use initialization, acknowledge error reporting or provide a candidate
+transport. It supports idle plain-text content, not rich/busy/workflow state.
+Browser CSP/opaque origin and guarded APIs are not a hostile-code sandbox or a
+guarantee against arbitrary iframe self-navigation.
+
+Owner-private `stageCandidateDomPresentation(barrier, digest, sourceFrame)` now
+integrates genuine reviewed HTML/main/library/CSS through
+`pkm.presentation.candidate-dom/v1:plain-text`. It binds a distinct approved
+generation and authenticated document to the original barrier/source, initializes
+once and requires actual finite DOM application. Candidate loopback uses
+`127.0.0.2`, distinct from the ordinary `127.0.0.1` cookie host; origin/host checks
+are exact, with no alias/fallback. Different ports alone would not isolate cookies.
+Source/pins/Root/custody are rechecked; errors and deadlines retain uncertainty.
+Challenged discard observes original DOM-context removal, not a caller boolean.
+
+Persistent Chromium exercises genuine message/library DOM, held layout and denied
+business/persistence ports while the original queue/controller and draft/caret/
+reading state remain unchanged. Candidate controls stay disabled/read-only.
+There are no general UI-state/transfer/recovery ports, despite static template
+producer declarations. This is reviewed first-party code trust, not
+hostile-JavaScript isolation or guaranteed navigation prevention.
+
+Optional reviewed `pkm.presentation.candidate-ui-custody/v1:plain-text` adds a
+distinct receive-only port. Candidate-handle `restoreUi()` closes over the original
+private capture, consumes its export once before delivery and restores only
+ephemeral UI state through actual candidate helpers/finite work. It checks draft,
+caret/direction, focus and paused anchor offset within one pixel (or unpaused bottom
+position); cross-generation viewport dimensions need not match. Current read-only/
+disabled/inert policy is never relaxed, and intervening edits/focus/policy work
+refuse restoration. Partial writes and held/detached application retain uncertainty;
+source recovery remains usable. No snapshot enters status, journal or error payloads.
+
+The original barrier currently supports only one candidate destination, and that
+destination cannot acquire a business role. Native candidates, an all-destination
+replacement map and transactional controller/queue/transport adoption remain
+unimplemented. Reversible `prepareRetirement()` fencing permits attached staging;
+the host activation path still refuses attached publication. Genuine cutover needs
+an authenticated production-role destination and durable asynchronous adoption
+finalization, not replay of the consumed snapshot or relabeling read-only custody.
+
+The generation store now separates durable publication from one-use finalization
+through `publishPending()`. Selection and synchronous controller/queue commit
+remain denied until finalization; failure retains uncertainty without rolling back
+selection. Restart restores denial, not a resumable adoption capability. Detached
+publication uses immediate finalization for compatibility. This primitive does
+not implement singleton attached cutover: private ownership transfer of the
+already-held retirement permit and authenticated final production-document
+adoption remain absent.
+
+A retained resume test exposed a receipt-chain evidence gap: zero reported local
+pending work could precede consumption of the resume HTTP acknowledgment and
+recovery-retirement acknowledgment while business remained correctly fenced.
+The gap is now fixed with a renderer ticket spanning result acknowledgment,
+validated recovery-retirement acknowledgment and local fence transition, plus
+separately balanced transport tickets. `presentationLocalWork().uiControl`
+reports pending/phase/readiness; held acknowledgments remain retiring and not ready.
+Persistent Chromium holds both boundaries, proves commands refuse without queuing,
+then verifies one authorized send after real completion. Invalid acknowledgments
+retain denial while input recovery remains separate. These are local UI-control
+retirement proofs, not business-task quiescence. Production destination adoption
+and live frozen-source integration of the held retirement permit remain unimplemented.
+
+Private exact-object held-permit transfer is now implemented without a
+release/reacquire gap, but live frozen-source adoption still refuses outstanding
+UI recovery resources in historical business-controller journals. Those resources
+cannot be silently settled/reparented or exempted by count. New UI control/recovery
+leases now enroll from creation in stable-owner `presentation-custody/`, with a
+Root/directory-bound owner marker. Overall startup/admission includes its durable
+pending/unknown state; current receipts use an independent settlement lane, not
+business admission. Historical business-journal uncertainty remains denied.
+Ordinary old-generation receipt routes still reject after selection changes.
+Freeze/capture controls are also serialized through their actual acknowledgment
+chains so capture cannot overtake freeze-result consumption. No production
+destination or attached-publication coordinator is enabled by these changes.
+
+Private `preparePresentationRetirement(barrier)` now binds a one-use cleanup-only
+authority to the exact held permit, source capture/recovery, authenticated browser
+document and stable Root transaction. Abort genuinely resumes the source before
+releasing admission. Committed cleanup navigates the original document to a fresh
+restricted tombstone and requires exact fresh-document proof plus observed old
+SSE closure. It grants no old-generation business, general resume or publication.
+Timeout, detach, drift and failed settlement retain denial across restart.
+
+This source-retirement primitive can explicitly retire a source without a
+successor; it is not a cutover coordinator. Its retirement records are not yet
+bound to generation publication. A genuine held-production destination, once-only
+restore at that final document, receiver adoption without rerender, and durable
+publication/finalization integration remain required. Native/multiple/running
+migration and attached activation remain unsupported.
+
+The owner-private account method `startSingletonBrowserCutover(digest, revision)`
+now implements a first real attached slice: one idle, fully negotiated plain-text
+browser source to a separately authenticated final production document. It returns
+a staged connection and `complete()`; the caller must open that destination before
+awaiting completion. It is not exposed through production RPC/CLI, whose default
+attached-activation guard remains unchanged.
+
+The reviewed `pkm.presentation.production-adoption/v1:plain-text` contract restores
+the original capture once at that final document, without rerendering it away or
+promoting the immutable read-only candidate API. A durable cutover record binds
+source, retirement transaction, destination and target digest/revision. Under the
+exact held permit, selection/controller/canonical queue publish synchronously;
+publication stays pending until actual destination role/UI acknowledgment, source
+DOM/transport retirement and new receiver health/admission acknowledgment.
+Prepublication known failure resumes the source; postpublication failure keeps
+the new selection and durable denial. Finalization occurs last.
+
+Actual account-entry/Chromium acceptance covers success and held/fault/replay
+boundaries, unchanged PID/owner/history/bundled hashes, preserved draft/backward
+caret/reading geometry, and one real authorized `history:false` command dispatched
+exactly once through the new controller. It does not qualify inference, tools,
+notifications or SDK/task migration after cutover.
+
+This private destination currently has single-document custody: reload/repeated
+attached handoff and finalized cutover followed by clean account restart/default
+endpoint reconnect are not yet qualified. Tokens/ephemeral UI snapshots are not
+durable restart restoration. Native/multiple/legacy/rich/busy/resource/unknown
+cases refuse. General attached handoff and live installed-Host acceptance remain
+incomplete; this private supported slice is not full product rollout.
+
+Native public request-end evidence is also independently verified. An optional
+`nativeCompletionScope` binds owner/chat/attempt/message routing labels.
+`startNativeChatModelDispatch().completion` provides an opaque, nonserializable
+token only after natural final public stream exhaustion and associated awaited
+work. `consumeNativePublicRequestCompletion` requires the exact genuine native
+adapter, original dispatch request, unchanged bindings/scope/signal and this
+invocation's exact primary text/images; successful consumption is once-only.
+Cancellation, failures, suspension, known caps/truncation and substituted,
+cloned, proxied, mismatched or reused claims fail closed. Caller completion and
+underlying settlement alone do not certify this evidence.
+
+The proof is process/bundle/issuer-local. Existing JSON/IPC/account/native-client
+bridges cannot transport it; a serialized receipt is descriptive data, not
+authority. Native public iterator exhaustion is not an HTTP provider stop reason
+or a hidden nontruncation guarantee. Native therefore remains unsupported by the
+existing successful HTTP terminal-text schema. Enclosing canonical handler,
+frame, current owner/grants/effects and task migration require separate proofs;
+no actor/UI integration or live native Host qualification is claimed.
+
+## Existing Chat lifecycle and presentation
+
+Plugin attempts own their engine resources through cleanup. A delayed owning
+Host gives already-queued IPC replies a poll turn before declaring a timeout;
+a genuinely unresponsive engine still fails explicitly. Failed pinned requests
+are never replayed. A new explicit attempt can start a fresh verified engine,
+while detached follow-up work cannot reuse an already-closed attempt.
+Each dispatched Chat owns a separate attempt: its manager finishing does not
+close the worker's resources. Nested inference for that same Chat remains pinned.
+Native provider metadata is limited per response (128 parts, 64 KiB per part),
+not accumulated across all tool rounds into an unrelated task-length limit.
+Native and browser health probes reply to their originating view before writer
+admission; business actions still require that admission. A missing pong reports
+unresponsiveness, not a confirmed network failure. This cannot keep a blocked
+event loop or disk-stalled Host responsive, and does not change health timeouts.
+
+Workers default to a collapsed, one-line status summary. Expanding it shows
+compact worker rows without a duplicate current-manager card; expand a row for
+the full assignment, blocker and actions. Delegated results in the conversation
+also default to a one-line disclosure. Status refreshes retain expanded worker
+rows and keyboard focus. Activity refreshes retain event nodes and reading
+anchors, including expanded tool output. Selecting another Chat changes the
+title immediately and clears the old history while the correlated response
+loads; unchanged worker histories are reused until their backing files change.
+Initial history rendering is limited to the latest 40 loaded messages. The
+existing older-history control reveals local records in batches before
+requesting more from the Host; switching retains drafts and reading position.
+Large saved retrieval timelines and budgeting manifests are deferred from the
+Chat presentation rather than sent in every state update. The Memory inspector
+offers **Load full saved diagnostics**, using current-hash-pinned 64,000-character
+pages. Full stored records, model context and tool effects are unchanged; stale
+detail revisions fail explicitly instead of being combined.
+Assigned existing worker Chats have a durable peer-message inbox for the
+assignment, just like temporary workers. Busy recipients consume messages after
+their current turn. Queued messages drain before the assignment-owned binding is
+released; completion does not permanently attach the Chat to the tree.
+
+## Local Caffeinate
+
+The optional [local companion](../../clients/caffeinate-host/README.md) provides
+off, working, infinite-within-VS-Code and selected-Chat modes. Selected Chat
+protection cascades through current controlled descendants, not historical
+delegations. It stays active while any covered Chat works, including an active
+attempt waiting for input. Stopped/failed and merely queued work do not hold it.
+The native Chat publisher sends bounded identity/title/status/parent snapshots,
+not conversation bodies. Missing local installation does not claim protection;
+the companion owns settings, status and platform errors on the desktop UI host.
+
+Queue persistence uses the canonical Chat store: Root-scoped Agent/task identity,
+priority 0 highest (default 2), FIFO sequence, fenced task versions, linked safe
+checkpoints and deduplicated inbox/outbox events. Claims recheck the first ready
+task under the same lock that saves the claim. Terminal outcome and pending
+callback share one source save. Storage validity is not execution permission,
+proof of quiescence, callback acceptance or headless provider availability;
+scheduling and UI integration must enforce those boundaries separately.
+The account application exposes an in-process `canonicalQueue` owner port:
+`attach(runtime)`, `projection`, `advance`, `recoverOutbox`, `apply`,
+`reconcileAndApply` and `finish`. It constructs one existing controller and
+allows idempotent attachment of the same runtime, not runtime replacement.
+Calls and runtime callbacks recheck current custody/trust; calls enter the
+owner's writer admission and recheck after a wait. Browser detach leaves the
+account owner intact; closing rejects further use. This private port is not
+added to browser/native RPC and its full projection is not a sanitized UI
+payload. An absent runtime fails explicitly. The port alone does not implement
+exact model continuation, verified checkpoint/restore or production scheduling.
+
+## Reviewed account application Host (Linux)
+
+`personalKnowledge.accountApplicationHost` is the installed-facing management
+command. Its reviewed start launches `dist/runtime/account-application-entry.js`
+under the account Backend, not under a hidden VS Code extension Host. It requires
+an **existing accepting managed-owner session** for the canonical Knowledge Root.
+It never provisions/adopts a Root, replaces a live owner, or retries an uncertain
+launch. Other platforms remain gated on equivalent managed-owner admission.
+
+The Node process owns the canonical Chat controller/browser, shared workspace
+panel presentation, Skill/Note recall, canonical Note/Skill/Script read-write
+APIs, Recipe storage APIs, its own environment registry, canonical Action
+authoring/query transport, and its own private configuration and
+application state in `~/.pkm-platform/applications/<Root hash>/`. Public settings
+are copied once after review; subsequent changes belong to that account Host.
+Credentials and credential-bearing endpoint URLs are rejected from public
+configuration. Chats use a separate stable owner namespace: existing native
+Chats are not silently adopted or concurrently driven by this Host.
+
+The separately reviewed SecretStorage adapter preserves the existing API key:
+it supplies the key to Host memory, and acknowledges credential changes only
+after the existing SecretStorage API persists them. No key is placed in launch
+arguments, environment variables, account configuration, journals or logs.
+Accepted inference continues when every browser and native client detaches.
+Credential changes need the attached reviewed adapter; loss/timeout never falls
+back to plaintext or automatic replay. The coordinator reports the exact
+credential client's socket closure, so another explicitly reviewed client can
+attach without taking over a live adapter. Already imported keys remain in
+Host memory until shutdown. Busy or uncertain work refuses shutdown.
+Process-exit reconciliation is not proof of business completion.
+Notification failures are logged without re-entering the Knowledge Root. A
+fenced configuration or unavailable dialog cannot terminate the owner or turn
+uncertain work into a clean drain.
+
+For explicitly authorized application adapters,
+`account-application-client.accountApplicationRequest` exposes `status`, `chat`
+(the canonical controller operations), and `knowledge`. Knowledge operations are
+`note-list`, `skill-list`, `note-get`, `skill-get`, `note-upsert`, and
+`skill-upsert`. Lists accept `offset` and `limit` (1–1,000, default 100) and
+return `items`, `total`, and `nextOffset`; listings are not a cross-call
+transaction snapshot. Individual get responses include canonical content and
+a digest. Upserts require `key`, `content`, and the reviewed `expectedDigest`
+(`"absent"` for creation). This is a preflight conflict check, not an external
+writer transaction guarantee. Todo Boards require their structured application
+APIs and cannot be overwritten through this adapter.
+
+“Open account-owned workspace panel” opens `/pkm/panel` on the same authenticated
+browser owner. It reuses the native panel's HTML/resources/localization and Action
+documents, not a second implementation. Skills, Notes and Scripts list/detail
+and reviewed editor saves run inside the Node owner. Each view retains its own
+editor digest baseline; another writer's changes require reopening before save.
+Folder refresh uses the owner's canonical inventory, including empty folders,
+and scopes Note metadata invalidation to that folder. It remains a read-only
+admission; refreshing does not grant write authority or bypass stale-save checks.
+Unsupported tabs are disabled; unavailable operations report an explicit error
+instead of invoking a native extension or fabricating an empty successful result.
+The account panel uses inline Note/Skill editing; native presentation remains
+the default elsewhere. Automatic provider discovery reports account-configured
+HTTP providers without credentials or native-provider fallback. Summary discovery
+is cache-only and reports unavailable execution honestly. Startup/library timing
+uses bounded Root-independent diagnostics; Todo previews are read-only snapshots.
+Authenticated font resources accept the bundled bare hexadecimal cache fingerprint;
+credential/key-value queries remain rejected. Browser dialogs size their text
+buttons independently of Chat's compact icon-button styles.
+The browser workspace uses persistent PKM, Chat and Applications tabs. Each view
+loads lazily into its own same-origin frame and remains attached while hidden;
+switching tabs never reloads a view or replays work. Drafts, selections, scroll
+positions and Chat streaming survive switches. Public surface URLs open the
+workspace; `/pkm/view/<surface>` is its authenticated embedded renderer. Only these
+renderers allow same-origin framing; the workspace itself rejects framing.
+Browser setup offers **Local Access** (this machine only) and **Local Network
+Access**. Network access first asks which connection to use (Wi-Fi, Ethernet or
+VPN), then suggests an HTTPS address using the machine's hostname. That name must
+resolve to a current address on the selected adapter; PKM binds only that address,
+never all adapters. Other devices need name resolution and a trusted matching
+certificate. Certificate/key selection remains required; setup does not configure
+DNS, certificates or firewall rules automatically. Local Access on a remote
+extension host refers to that host; access from the client still needs forwarding.
+
+Native MCP discovery publishes a relay definition only after the Workbench Host
+has produced its verified relay grant. Merely enumerating definitions never
+starts an owner or publishes a credential-free, non-launchable relay. An inherited
+Agent Hub definition must come from this ready state, not an unresolved placeholder.
+If an agent reports `Verified host relay launch required.`, it received an
+incomplete or stale launch definition, not permission to supply its own grant.
+In the workspace's VS Code window, run **PKM: Start PKM MCP**.
+**Developer: Reload Window** loads newly installed native-adapter code; an
+already retained MCP transport and account kernel do not depend on that
+installation surviving. When replacing an old installation-bound registration,
+reconnect the MCP server after successful admission; start a new agent session if
+it retains the old definition.
+Separately configured Copilot CLI clients should use **PKM: Register Copilot CLI
+MCP (User)** rather than invoking the internal relay directly. Verify with
+`check_version`. If startup fails, retain the PKM diagnostic log and report it
+instead of repeatedly retrying. Never synthesize/copy private tokens, remove
+custody or lock files, or bypass verification.
+
+The permanent runtime lifecycle uses one PKM version series. Runtime builds and
+generation identities distinguish upgrade and rollback targets; migration-era
+labels are not separate products. Historical custody and UNKNOWN records retain
+their original schemas and identities.
+
+New reviewed Linux CLI registrations use a frozen private `pkm-mcp.cjs` entry,
+not an installed extension version's path or private relay credentials. Its
+private `current.json` selects a fully verified, content-addressed runtime copy
+outside the extension installation. Removing an installed extension therefore
+does not remove the currently published MCP transport code. The launcher remains
+unchanged across runtime publications; replacing its code requires explicit
+launcher review. A changed Root inode, altered payload or altered launcher fails
+explicitly rather than starting an older or unverified runtime.
+
+This entry only joins an authenticated, already-admitted full MCP owner. It does
+not acquire business custody, migrate a Root, start an alternative owner, or turn
+the account's private in-memory catalog into the full external MCP contract.
+Compatible owner replacement can update the same stdio session through a
+same-account/Root/role publication, actual catalog verification and generation
+acknowledgment. Reconnection is bounded and never resends a business request;
+lost-response receipts remain UNKNOWN. Runtime rollback is not data rollback and
+does not resolve prior effects. An account-managed Root still needs its genuine
+full-contract owner admission; launcher registration cannot bypass that boundary.
+
+New account reviews write `pkm.account-application-payload/v2`, with
+`pkm.account-application-kernel/v1` and a private content-addressed copy of the
+complete application and dependencies. The owner executes from that copy, not
+from the Extension installation. A clean restart uses the last reviewed kernel
+even after the installation disappears; it does not silently select a newer
+installed build. Missing or altered artifacts and unsupported kernel ABIs fail
+explicitly. Reviewing replacement kernel code still requires an actual clean
+owner stop and domain-drain evidence. Historical v1 manifests remain
+installation-bound; reading them does not automatically migrate their authority.
+
+Full account MCP requires separate native review of access, the exact prepared
+managed generation and the independently reviewed account Python. The real
+account profile and host admission cover MCP calls; the private Chat catalog is
+not substituted for the full public contract. Active or queued native work also
+prevents unsafe runtime publication. Connected external peers prevent clean owner
+shutdown without making an ordinary busy refusal UNKNOWN. Status
+`publicMcp.configured` and `access` describe reviewed policy, not observed MCP
+health or a client's loaded version. Enabled development trees remain refused
+until the full adapter can provide canonical task-attempt admission.
+
+Existing owner, cold or historical Original custody markers are rejected during
+public-MCP preflight, before registering an account profile or starting business
+services. Startup diagnostics identify `UNRESOLVED_MCP_CUSTODY`; marker bytes
+remain untouched. This read-only rejection is not admission authority: actual
+ownership still repeats the check under the custody guard.
+
+With the owner cleanly stopped and all native profiles independently drained,
+use `account-application-cli.js public-mcp-prepare --root <canonical-root>
+--review-public-mcp --mcp-runtime-directory <canonical-directory>` before
+`public-mcp-review --mcp-access read-only|writable` with the same Root, review flag
+and directory. Preparation generates actual server code, manifests and launchers
+and validates the reviewed Python; it does not install dependencies, change Root
+action settings, start a service, grant public access or edit client registration.
+All feature domains are prepared with the account's selected, actually installed
+optional applications. An empty directory is not a prepared generation. Startup
+still verifies the complete runtime before profile registration; a preparation
+result is not live MCP qualification.
+
+Chat presents custody-admission failures as backend connection failures, retaining
+the original error in expandable diagnostic details. These failures do not suggest
+changing models/accounts or claim that earlier tools ran; other execution errors
+retain their existing outcome warning.
+
+The `system` RPC exposes `script-list`, `script-get`, `script-save`,
+`environment-list`, `environment-packages`, reviewed `environment-add/update/remove`,
+`recipe-list`, reviewed `recipe-save`, `runtime-status`, `configure-python`, and
+`action`. Script writes require `path`, `content`, `expectedDigest`, and
+`create:true` for a new file. Recipe writes require `reviewed:true`, a canonical
+`recipe`, and its prior serialized-content SHA256 (`"absent"` for creation).
+Environment registration does not grant interpreter execution; package queries
+are genuinely cache-only, including cache misses. Physical creation, refresh,
+package changes and deletion require independent exact reviews and the account
+supervisor; registration alone never grants these effects. Conda creation remains
+unavailable without exact-prefix authority.
+
+“Review Python runtime for canonical Action authoring” pins an independently
+reviewed existing Python 3.10+ executable, probes its version, and enables the
+canonical Python engine's bounded catalog/graph/definition/source-authoring APIs.
+It installs nothing, inherits no native Python fallback, disables bytecode writes
+to the application payload, and alone grants no Action run/test/trust authority.
+Canonical Action qualification, exact-revision trust and invocation require their
+separate reviews; effectful invocations additionally bind consent to the exact
+inputs/key. Project/Recipe presentation reuses the canonical stores, detects stale
+displayed versions and requires explicit execution of a saved revision. Recipe
+command and registered-environment Script steps use supervised account sessions,
+explicit advancement/human gates and actual output, not synthetic completions.
+Accepted children and inherited descendants participate in busy/drain; unknown
+outcomes block new admission and clean shutdown without automatic replay.
+MCP-dependent Actions and Recipe native/agent/subflow/autonomous adapters and Chat
+association remain unavailable.
+
+Explicitly reviewed Python also enables canonical account-private SQLite Memory;
+status reports `memory.available` and runtime `explicitly-reviewed-python`.
+Canonical MCP discovery/invocation uses an actual SDK gateway over reviewed
+private in-memory transport, not an externally accessible MCP listener. Its
+status includes generation, phase, in-flight work, connections and operations;
+canonical writes retain their CAS checks and shutdown waits for real drain.
+Optional retrieval uses its canonical worker; account recall can include Scripts,
+Research and Recipes without claiming a model invocation.
+
+This is **not the full business-host cutover**: subscription cache, arbitrary
+native commands/DAP, non-Linux physical supervision, real Windows/OS-vault and
+distinct-machine debugging qualification are not provided by these local tests.
+
+### Normal native clients and standalone startup
+
+The management command can select **Use the account Backend for normal VS Code
+clients after drain**. This requires actual independent drain receipts from every
+registered native business profile, not merely stopped processes. After explicit
+review and reload, normal panel/Chat commands attach native webviews to the same
+account-owned controllers as browsers. Native windows supply presentation,
+reviewed dialogs and resources; they do not activate the legacy business owner.
+A changed Root, review, trust state or payload refuses attachment without falling
+back to a second owner. Existing native Chat history is never implicitly adopted.
+Accepted work survives closing every presentation client.
+
+**PKM: Review Account Native Capabilities** separately reviews model access,
+workspace-scoped editor context and/or debugger metadata for one native client.
+Model output crosses the reviewed IPC connection incrementally with bounded
+parts and backpressure. Debug inspection is metadata only: it does not grant
+debug launch, evaluation, stepping or arbitrary Debug Adapter Protocol requests.
+Opening another workspace does not expand the owner's reviewed workspace scope.
+
+An independently reviewed existing managed Root can also be configured and
+started without VS Code:
+
+```sh
+npm run start:backend -- configure --root /canonical/knowledge --review-account-host
+npm run start:backend -- start --root /canonical/knowledge
+npm run start:backend -- status --root /canonical/knowledge
+```
+
+`configure --settings /path/to/public.json` accepts only supported public account
+settings; it rejects credentials and a native-only initial provider. It does not
+create a Root/session or overwrite an existing review. `status` and `stop` do not
+start a stopped owner. `access-token` explicitly prints the private browser
+token; ordinary status never includes it. `review-payload` requires actual clean
+process/domain drain. Use `--help` for the exact command contract.
+
+Standalone credential storage requires a separate exact Root/session/OS-account
+review, drained writers and the OS provider's actual prerequisites:
+
+```sh
+npm run start:backend -- secret-provider --root /canonical/knowledge
+npm run start:backend -- secrets-review --root /canonical/knowledge --review-os-secret-store
+```
+
+Linux uses Secret Service through a verified system `secret-tool`; Windows
+storage uses CurrentUser DPAPI with private ACL checks. Prerequisite availability
+is not persistence qualification. No plaintext fallback exists. Explicit
+`secret-store --key personalKnowledge.aiApiKey --read-secret-stdin
+--review-os-secret-store` accepts exact bounded stdin bytes from a trusted secret
+source as valid UTF-8, never a secret argument/environment variable. Do not pipe a trailing
+newline unless it belongs to the credential. Mutations require real readback
+acknowledgement; uncertain effects are durably fenced without automatic replay.
+The existing VS Code SecretStorage adapter and standalone OS store are distinct;
+no live, implicit cross-store migration is performed.
+An explicitly selected OS store is exclusive: it rejects native bridge overrides
+and fails closed on unavailable protection, binding mismatch or uncertainty.
+
+### Installed qualification
+
+Startup diagnostics distinguish `startup.activation_ms` (including application
+setup before shell registration), `startup.prelude_ms`, runtime verification
+(`startup.integration_ms`), and each panel's `panel.open_to_content_ms`.
+The older activation-to-first-content metric includes time spent waiting for a
+user to open the panel; it is not a panel latency measurement.
+Verified MCP startup does not wait for unrelated inventory scanning or example
+seeding. Those jobs still retain writer observation until completion, and startup
+errors remain explicit.
+Retrieval snapshot construction resolves Skill details and canonical paths from
+one fresh per-call inventory instead of rescanning all Skills twice per item.
+Duplicate-name selection, source identities and referenced-asset digests retain
+their canonical semantics; there is no cross-call freshness cache. Unchanged
+worker snapshots still verify live index/revision state before skipping expensive
+document normalization.
+
+Before packaging, run `npm run test:account-panel-browser` at the repository root.
+It source-compiles an isolated owner and exercises the canonical panel from
+startup through Note/Skill/Script navigation, refresh and save while observing
+the automatic message protocol for errors. The shared-browser release gate also
+includes this regression.
+
+After the complete package gate produces a verified VSIX, run from `legacy/`:
+
+```sh
+npm run test:account-application:installed -- /absolute/path/to/verified.vsix
+```
+
+The qualifier uses isolated native VS Code profiles and a private Linux PID
+namespace. It exercises actual payload and credential reviews, canonical
+knowledge access, browser Script saves and Chat, owner survival after VS Code
+exit, same-owner reconnection, and cold-owner credential recovery without replay.
+It then reviews and persists normal-client routing after actual profile drain,
+reloads into the native thin-client path, saves a Script and sends a fourth Chat
+turn from the native UI, and verifies that a browser sees the same canonical
+write/history and owner PID. It rejects native business-profile registration,
+client errors, panel warnings and reconnect inference replay.
+It does not replace the active installation or adopt its Knowledge Root.
+Its isolated VS Code basic password store is a test fixture, not qualification
+of a production OS keyring or a standalone account secret store.
+Passing this test does not enable full business-host cutover, qualify Windows or
+remote-machine debugging, or prove that unsupported panel operations are migrated.
+
+### Reviewed application payload switching
+
+Initial opt-in records `binding.payloadBuild` and a private
+`payload-<SHA256>.json` manifest. The entry validates that review before loading
+the business Host. Application code/assets and directory contents are pinned;
+subsequent CommonJS module loads and browser dependency assets are hash-checked.
+An in-place application change fences new business admissions, while status
+and clean idle shutdown remain available. This is a content-integrity pin,
+not a claim that the installation directory is a physically immutable snapshot.
+
+After a clean owner exit **and actual managed domain drain**, reload the native
+launcher and select “Review payload upgrade after a clean owner drain”.
+`reviewAccountApplicationUpgrade(directory, extensionPath)` reviews the new exact
+payload and updates the binding, but starts/replays nothing. An old loaded
+launcher cannot approve changed bytes. Abnormal exits or missing domain-drain
+evidence block both payload switching and owner restart; process termination
+alone is never upgraded into a successful drain.
+
+The same management command exposes the separate reviewed execution-target
+service. It starts with no filesystem/process authority. Enabling its Node
+backend requires existing private TLS credentials, an explicit Root/workspace
+scope, tool/program allowlists, independent inbound peer grants, and an
+eight-hour authority lease. Root admission or pairing alone grants none of
+these permissions. A remote selection requires inspecting and confirming the
+receiver-issued context; disconnect/restart leaves that selection unavailable
+until reviewed reconnect, never silently local. Its canonical runtime payload
+must be packaged as `dist/portal-execution-runtime.cjs`; ordinary Chat remains
+available without it when execution targets are unconfigured. Native debugger
+capability and external-host platform qualification remain separate gates.
 
 ## Chat navigation and header actions
 
-The Chat selector follows Chat List group order and the same active-first ordering
-within each group. Worker Chats are indented beneath their parent, even when their
+The Chat view omits an empty Workers bar. Dispatch in progress, worker-status
+warnings and actual workers reveal it automatically; capacity remains in the
+heading tooltip. Routine Activity diagnostics use an accessible information
+disclosure rather than a persistent status paragraph. Pending approvals/input,
+failed or interrupted execution, and unconfirmed historical runs open those
+details automatically. Inspecting details does not approve, retry or execute
+anything. The Workflow selector retains its accessible name without a duplicate
+visible label, and Profiles uses a labelled icon in the header action tray.
+
+The Chat selector follows Chat List group order. Within groups, ordering is
+active-first until a manual reorder is made. Drag a Chat before or after a sibling;
+the insertion line previews its position. Hover a collapsed destination group for
+550 ms to expand it, including empty groups. Dropping on another group moves the
+Chat there; dropping on Trash keeps its existing confirmation. **Move up** and
+**Move down** in a Chat's actions menu offer keyboard-accessible ordering.
+Manual order and expanded groups survive reopening in the same VS Code view
+state; manual order is not a shared cross-window library setting.
+Worker Chats are indented beneath their parent, even when their
 own placement is Ungroup. Hover an option or the selected name for its full group /
 parent path and status. Collapsed groups remain available; Trash is excluded.
 
@@ -75,8 +1498,62 @@ Worker ancestry and descendant activity are indexed once per library snapshot.
 Picker traversal and visible-row construction use explicit stacks rather than
 recursive calls. Collapsed groups and collapsed Workers do not construct hidden
 descendant DOM; expansion restores the rows, while every non-trashed Chat remains
-available in the grouped picker. Active descendants still promote their manager.
+available in the grouped picker. Before manual reordering, active descendants
+still promote their manager.
 The model/header picker builds wizard SVG only for the selected Chat.
+
+## Message senders, edit acknowledgement and approvals
+
+The model protocol's `user` role does not identify a human sender. Messages marked
+as local human input display **You**; agent-originated inputs display **Agent**,
+with their source Chat's name and existing manager link when available. They use
+a separate theme-aware background and accent border. Portal messages retain their
+controller identity. Historical messages without reliable provenance display
+**Sender unknown** rather than attributing them to the human.
+
+The applied-edits panel uses green additions and red deletions. Hover or focus
+the panel to **Acknowledge** its current counters. This hides the acknowledged
+snapshot without changing files, edit evidence, tool history or Git state.
+Later changes in the same response display only their additional counts; a new
+response starts fresh. Acknowledgements survive reopening in the same view state.
+These are successful edit-operation counts, not a net Git diff.
+
+Pending approvals always have a warning notification and a persistent in-Chat
+notice with **Jump to approval**. Clicking a decision immediately displays a
+submitting status. Approval save waits asynchronously for the history lock and
+revalidates execution ownership and workspace trust after acquiring it. Only a
+correlated saved confirmation removes the card; errors leave a retryable decision.
+An older state snapshot cannot redisplay an already confirmed approval in the
+same webview. Diagnostic logs record approval save duration.
+
+**Allow All** does not bypass explicit per-batch durable-background safeguards.
+These explain that the process can survive a reload; native VS Code confirmations
+remain independent. Reusing the exact background-process key and inputs recovers
+the original receipt before asking for launch approval, without launching again.
+Different inputs with an existing key fail explicitly.
+
+## Credit usage and cacheable inference history
+
+Credits are provider-reported nano-AIU totals converted once, not token estimates
+or a charge assigned to every tool. Repeated usage frames replace the same round's
+snapshot; distinct inference rounds accumulate. Missing usage remains partial or
+unknown. Input totals include context resent across rounds, not just the latest
+human message; local UTF-8 byte upper bounds are not provider-billed token counts.
+
+Native VS Code and HTTP adapters append round-budget reminders instead of
+rewriting an earlier message on every call. Earlier sent message prefixes remain
+stable as tool history grows, removing one cause of lost prefix-cache reuse.
+Context pruning and provider caching rules can still change cache reuse; this
+does not promise a particular hit rate or savings, alter credit caps, or validate
+the external account invoice.
+
+Each transport receipt also records local serialized UTF-8 message and tool-schema
+sizes, without copying prompt text into diagnostics. The existing budget ledger
+and recorded-plan view expose these as **bytes**, not billed tokens. Prefix
+observations compare message hashes only with the latest confirmed-sent round
+from the same provider. A prepared-but-unsent request is never the baseline.
+SDK-managed continuation has unknown provider context and no prefix-reuse claim.
+Unchanged local messages or schemas do not establish a provider cache hit.
 
 Isolated Chromium reproduced a synchronous stall of about 38 seconds for a
 2,000-Chat Worker chain in the previous renderer. Regression cases require the
@@ -216,6 +1693,23 @@ zero. Todo/Memory retain their canonical identities; other native leaves use
   default (at most ten). It does not invoke a model.
 - `capabilities_describe`: exact operation schema, version and policy.
 - `capability_read` / `capability_call`: separate read and mutation dispatch.
+
+Search terms are combined with AND, not treated as alternative tool names. Search
+one exact tool name at a time without a path, for example
+`{"query":"assign_workers"}`. An empty multi-name search can return bounded
+`suggestedQueries` for separately searching exact enabled names in the requested
+scope; it does not broaden the original match or enable tools. Follow
+`nextOffset` before treating a listing as complete. Native worker operations use
+`native.tool`, not the external MCP `mcp.tool` namespace.
+`session_info.workerCapabilities` reports exact enabled worker operation IDs from
+the current request, including deferred schemas. Default-enabled workers receive
+the same usage guidance as explicitly selected workers. A failed search is not
+evidence that the user needs to reconfigure tools or create another Chat.
+Assigning a distinct new task to an existing worker uses a question beginning
+`Start a new task:`; its earlier goal remains in history, rather than being
+silently resumed in another execution context. Existing-goal admission is checked
+before reserving a worker activity or write scope and again after approval waits.
+An incompatible continuation is rejected without creating a failed delegation.
 
 Calls provide `operation`, `version: 1` and `arguments` matching the discovered
 leaf schema. A read dispatcher rejects mutations. Disabled leaves are not
@@ -499,6 +1993,18 @@ can require `requireReady: true` and pin `expectedSha256` from the earlier
 handoff. Running, failed, unresolved or changed results are rejected. Wait for
 completion events instead of polling or replaying a worker. A ready reply hash
 does not validate workspace bytes or replace artifact/test acceptance.
+With `requireReady` omitted or false, a matching `expectedSha256` also permits
+a diagnostic read of a blocked result, returning `ready: false`. An unchanged
+blocked handoff is not a changed version. Its identity pin does not make it
+ready or verify its acceptance criteria. Require readiness before final
+validation; changed hashes still fail even for diagnostic reads.
+If an exact terminal failed activity has no saved assistant response (for
+example, model discovery failed before inference), the diagnostic read returns
+`resultAvailable: false`, `ready: false`, `effects: "unknown"` and no
+`workerVersion`. Its dispatch error and unavailable-attempt identity remain
+durable after resolution. This is not proof that no tool effects occurred;
+review the failure before resolving it. Other attempts' replies are never
+substituted, and readiness/hash checks still reject the missing result.
 
 Controlled transport, storage and Harness tests cover these mechanisms. They do
 not establish real-model speed/cost improvement or certify Memory write/reload/
@@ -547,6 +2053,54 @@ Scrolling up pauses following without pulling the reader out of history;
 returning to the bottom resumes it. Loading older messages preserves the viewport.
 
 ## Portal connection overview
+
+**Selected execution target (native embedding increment).** The canonical
+`createChatTurnToolPort` accepts `selectedExecution`; independent Chat hosts can
+bind their final ordinary leaves with `bindPortalExecutionTools` through
+`ChatControllerRuntime.bindExecutionTools`, before capability aliases.
+Call `beginRemoteSelection()` before connecting, then explicitly select the exact
+receiver-issued backend/machine/account/Root/cwd/environment/session/authority
+context. Environment values, local permission grants and secrets are not copied.
+Native sender disclosure approval and separate receiver approval of selection and
+each operation are required. TLS certificates are pinned to backend/account
+identities established by native pairing. Every result includes the execution
+context receipt. Missing tools (including a debugger not advertised by that
+backend), changed contexts and disconnected targets fail closed, never locally;
+interrupted effects are unknown and original request IDs are not resent.
+Local selection is explicit and invalidates the old turn's executors.
+The account application management command now includes **Manage reviewed
+execution targets and receiver authority**. Provision an existing private PEM key
+and matching certificate; review the explicit existing cwd, tool/program allowlist,
+8-hour authority and receiving peer list. Export/import only receiver-generated
+public endpoint identities and independently verify certificate fingerprints.
+Pairing does not grant incoming or local execution. Inspect a target to obtain its
+real account-backend/Root/session/authority handshake, then separately confirm that
+exact context and the selected Chat's outgoing tool allowlist. The picker persists
+remote-unavailable immediately: cancellation, failure, revocation and restart
+cannot silently restore local execution. Explicit **local** selection is separate.
+Remote target tool settings are independent of the old local Chat tool list;
+the existing Chat read-only/Plan/activity guards remain in force. `session_info`
+preserves Chat evidence identities while exposing the actual remote execution
+context; the source process is labelled only as `controllerHost`.
+
+Two actual isolated account coordinators/application processes and the canonical
+Chat/model tool loop qualify production read/edit/save/process routing, reverse
+selection, receiver busy-close fencing, revocation and restart without replay.
+Interrupted receiver work cannot mint a clean managed-Root drain; the acceptance
+fixture explicitly verifies that fence before stopping its isolated uncertain
+process, rather than calling an abnormal exit a successful handoff.
+This does **not** qualify separate native remote machines or Windows execution.
+The existing canonical `finish_debug` is evidence bookkeeping, not a registered
+debug adapter. Diagnostic reads/processes route to the selected backend, but no
+native DebugAdapter/DAP or `startDebugging` provider exists in the account Node
+backend. Debugger launch is explicitly refused rather than run on the controller.
+Existing pairing, saved-endpoint reconnection and `portal command` alone do not
+activate this mode or confer its authority.
+Run `node scripts/test-portal-execution.mjs` at the repository root for isolated
+typechecking and the two-host transport qualification; it does not rebuild shared
+`dist` or modify installed extensions.
+Run `node scripts/test-portal-account-host.mjs` for the concrete production
+account-backend/Chat/persisted-authority/selection qualification in isolated output.
 
 Projects > Portal Connections has **Saved endpoints** and temporary live Portals.
 Create a named endpoint on each machine, optionally bind an existing PKM Chat,
@@ -1181,10 +2735,31 @@ are not guaranteed to start autonomous work.
 The work record separates the stable original objective from the current
 attempt and retains acceptance criteria across follow-ups with History enabled.
 `session_info.workGoal` supplies the original objective, ordered source input
-IDs and acceptance state. The model uses `report_work` to record `continue`,
+IDs and acceptance state when the complete diagnostic response fits within
+12,000 JavaScript characters. Larger responses explicitly return a bounded
+summary and `details` descriptors rather than failing the 16,000-character tool
+limit. Read `detail:"workGoal"` (or another advertised section) for a preview,
+or use `detailStart`/`detailEnd` half-open UTF-16 ranges up to 4,000 characters
+with the descriptor's `detailHash`. Reassemble the returned `content` before
+interpreting JSON. A changed hash rejects the read; refresh the descriptor
+instead of combining different revisions. Omitted details remain stored and
+are not acceptance evidence. `checkpointAfter` requires an existing
+`taskCheckpoint`; it is not general goal pagination.
+The model uses `report_work` to record `continue`,
 `resolved`, `blocked` or `needs_input`. Reports must account for every ordered
 source input and cannot remove previously recorded criteria, including the
 original-objective criterion.
+The Host may capture the attempt's complete ordered input identities before
+dispatch and pass that snapshot to the report validator. With this binding,
+the model can omit `sourceInputIds`; the report receipt records the exact bound
+list. Explicitly supplied identities must still match, and any newer user input
+invalidates the captured snapshot, even if the report supplies refreshed IDs.
+Omission without a Host snapshot is rejected. This does not relax acceptance
+criteria or current-attempt execution-evidence checks.
+The binding advances only after a prepared full-context transport is sent.
+An SDK-managed continuation does not prove that newly prepared Host inputs
+reached the model, so it cannot expand the binding; changed requirements need
+a fresh full-context request before reporting.
 The tool schema and work context explicitly require copying the existing
 criteria verbatim. A rejected replacement report names the missing criteria
 and leaves the work state unchanged so the agent can submit a corrected list;
@@ -1235,8 +2810,12 @@ or interrupted work requires an explicit Continue/Resume or execution
 delegation. Explicit requests such as “你做完啊” and “全部做完” also
 resume an existing unfinished objective; questions such as “做完了吗” do not.
 The model must reconcile recorded and uncertain effects before
-repeating operations. Changed execution contexts are rejected, not silently
-retargeted; History off does not resume a hidden earlier objective. None of
+repeating operations. An explicit Continue/Resume after a Host reload can preserve
+the objective when its recorded old and new execution contexts both validate
+and their account, Root, workspace, trust and permission mode are unchanged.
+This only rebinds the Host and clears acceptance evidence; callbacks and delegated
+messages cannot perform that rebind. Other changed execution contexts are rejected,
+not silently retargeted; History off does not resume a hidden earlier objective. None of
 this grants permissions or authorizes service restarts or side-effect replay.
 Live-model autonomy acceptance remains separate from controller regressions.
 
@@ -1385,6 +2964,9 @@ records and does not imply a recorded output-segment count.
 Native VS Code notifications announce permission requests, questions/decisions
 waiting for input, completed replies, explicitly completed Tasks, and failures.
 Each notification belongs to its originating Chat, even after switching Chats.
+Identical operation errors in the same Chat, attempt and action notify once;
+every occurrence still reaches inline diagnostics and logging. New errors or
+new attempts remain separately observable.
 Completion of a reply does not mean the managed Task is complete. Cancelling a
 request is not reported as a failure. Background memory-organization failures
 are reported separately and do not change a successfully saved reply to failed.
@@ -1469,6 +3051,10 @@ switches provider sources. Choose one of two connection paths:
   Cancelling either selection or SDK connection preserves the selected/default
   model and does not send a model request. Discovery failures are reported
   explicitly instead of displaying a misleading empty model list.
+
+  Auto-first ordering also applies to the real-acceptance model pickers and
+  shared model discovery. Other models retain their provider order; sorting
+  never changes the selected model.
 2. **OpenAI-compatible** or **Azure OpenAI**: provide a base endpoint, model
   ID/deployment name and API key as described below.
 
@@ -1487,6 +3073,16 @@ model does not silently fall back to another model. Hosts without this public AP
 show an explicit error. PKM still owns the conversation, Session and tool runner;
 this path does not reuse Copilot's Agent Host or history. Registered VS Code
 tools can be controlled in the Tools tree, as described below.
+
+For native **Copilot Models > Auto**, PKM adds a transport-only continuation
+message after completed tool results when needed. Auto routes using the last
+user message's text, which a structured tool result alone does not provide.
+The continuation identifies the existing task with at most 1,024 characters of
+the original request; it is not a new task or permission. Correlated tool results
+remain separate and unchanged. Context preparation and the final input gate
+count the continuation, without saving it as a new user message, switching
+providers/models, or replaying completed tools. Other native models and SDK keep
+their existing message formats. Provider routing failures still stop explicitly.
 
 The current Copilot extension also registers `copilotcli` model metadata for its
 CLI chat-session selector, but its Language Model request callback is empty and
@@ -2492,8 +4088,11 @@ Reopen and inspect that state before explicitly retrying. The UI waits for the
 matching save acknowledgement and prevents duplicate submits; it does not
 automatically resend after missing acknowledgement or failure.
 
-`personalKnowledge.apiChatActivityReviewMinutes` defaults to **20 active
-minutes**. At the next inference boundary, the user can continue for another
+`personalKnowledge.apiChatActivityReviewMinutes` defaults to **0**, disabling
+periodic time-review prompts. This does not bypass credit limits, permission
+checks or loop guards. Set **1-1440 active minutes** to explicitly enable timed
+review; existing positive settings retain that behavior.
+At the next inference boundary, the user can continue for another
 interval, make this response or Chat session unlimited, keep the request paused,
 or cancel it. Tracked user waits and the lifetime of detached background
 processes are excluded. This is a user-mediated review gate, not an automatic
@@ -2537,6 +4136,44 @@ context connects. Type filtering changes the view, not model context. Sources
 include Chat Memory segments, Skills, Notes, Scripts, Recipes, Research and
 indexed subscriptions. API/function kinds are extensible visualization contracts;
 no API/function source adapter or automatic execution is implemented.
+Before primary inference, **Proactive Retrieval** also recalls available local
+Skill/Note solutions without requiring a retrieval worker or another model.
+This bounded lexical path reuses Chat Memory's Chinese bigrams and Skill-routing
+task-word filtering, normalizes compatibility-width/camelCase/underscore text,
+adjacent Chinese/Latin script boundaries and simple English plurals,
+and requires English word matches rather than
+substrings (`table` does not match `stable`). Source-authored descriptions,
+tags and categories support alternate task phrasing and bilingual vocabulary;
+metadata keys, revisions, URIs and priority flags are not relevance evidence.
+Title and descriptive-metadata matches outweigh body matches, with corpus-rare
+terms weighted more strongly. Private/unavailable sources are excluded before
+their bodies are inspected. An eight-source shortlist is shared with optional
+worker enrichment (up to four local prior solutions when enrichment succeeds).
+Recall remains untrusted reference evidence, not proof of application or
+transmission: source revision/hash validation and the context budget still
+decide what reaches inference.
+
+Local recall does not translate or infer synonyms absent from the source.
+Unshared-vocabulary paraphrases still need source-authored vocabulary or the
+optional semantic provider; no UI-specific topic aliases are installed.
+The synthetic English/Chinese acceptance matrix and negative cases run directly
+against canonical sources without emitting build output:
+`PKM_CHAT_RETRIEVAL_SOURCE=1 node --test --test-name-pattern='proactive|explicit lexical|optional provider|feedback manager|Chat dual requests' legacy/tests/test-chat-retrieval-integration.js`
+(from the repository root). Its Recall@8/top-1 measurements describe only those
+synthetic cases, not real-corpus quality.
+
+The same pure ranker is exported as
+`rankChatKnowledgeLexically(snapshot, query, { kinds?, topK? })` from
+`chat-knowledge-retriever.ts`. It returns `{ document, score }[]` retaining the
+current snapshot's revision, URI and provenance; it neither starts a worker nor
+invokes a model. Omitted `kinds` permits all available snapshot types;
+`topK` defaults to eight and must be an integer from 1 to 100. Callers must supply
+an application-authorized snapshot/kind scope, validate freshness before use,
+and label the route explicitly as lexical, never silently downgrade a semantic
+request. Proactive Chat explicitly restricts this shared ranker to Skill/Note
+top eight. The focused command above also covers explicit lexical Script/Research
+ranking, privacy exclusions and result bounds.
+
 Chat requests **dual lexical + semantic retrieval** using the already-enabled
 Retrieval configuration. It does not download or enable a model. When semantic
 retrieval is off or unavailable, the worker's lexical route and explicit fallback
@@ -2995,13 +4632,26 @@ interrupted activities retain evidence and capacity until `resolve_worker`;
 blockers are not terminal resolution. An uncertain dispatch is never replayed
 automatically. The capacity belongs to this tree, not to a model turn or each manager. A new
 independent task tree starts in a new Chat.
+Explicit terminal resolution durably acknowledges the exact attempt before
+releasing capacity. It retires only queued control/status callbacks matching
+that receipt, activity and attempt; peer messages and other attempts remain.
+Restart supervision cannot redeliver the acknowledged failure. Automatic
+completion cleanup does not acknowledge the manager's unread result.
+
+The native dispatch API also exposes `startNativeChatModelDispatch`, with
+separate `result` and `settled` promises. Stop may reject `result` immediately;
+`settled` reports completion or failure only after the underlying adapter
+promise finishes. This is not proof of remote effect reconciliation, settled
+child tools/processes, or a durable safe checkpoint. Queue continuation and
+provider-specific quiescence still require their own validated evidence.
 
 After the dispatch round the manager stops model requests and releases its
 stream/connections/timers. **Sleep is a scheduler state, not a repeated wait tool
 or model poll.** A successful dispatch completes this response phase, not the
 active work objective or its acceptance. Do not reject it merely because the
-objective still awaits worker evidence. A worker-event response can return to
-sleep while other owned workers continue or further events are queued; when
+objective still awaits worker evidence. Both ordinary coordination follow-ups
+and worker-event responses can return to sleep while other owned workers
+continue or further events are queued; when
 nothing remains pending, the normal evidence-backed report/blocker guards apply.
 Already queued completion events remain pending work even if a fast worker
 finished before the dispatch request returned. Cancellation, real transport/tool
@@ -3407,7 +5057,63 @@ still require their respective hosts. Cross-platform interfaces are implemented,
 but this is not a claim that those hosts have already passed the suite.
 The current source build script uses POSIX commands; Windows source builds need
 WSL/Git Bash. This does not change the packaged extension's runtime adapters.
+After building, `node tests/test-api-chat.js --memory-controller-only` runs the
+existing integrated Chat Memory controller fixture, including real Python/SQLite,
+history restoration, failure receipts and History off. Running the exported
+`test-chat-memory-controller.js` helper alone does not execute this fixture.
+`node --test tests/test-account-development-task-queue.js` exercises genuine
+retained-kernel account execution, including `/manager` role selection through
+the native presentation route, an actual enabled Project, scoped checkpoints,
+canonical worker receipts and clean-restart submission deduplication. Its
+synthetic platform dismisses completion notices through the normal reply route;
+it never converts a notification response into execution approval or acceptance.
 `node tests/test-api-chat.js --preview` serves an ephemeral localhost UI fixture
 for browser checks; it is not a live model chat. Stop it after verification.
 Live provider authentication, VS Code's consent dialog, actual model responses
 and installed-extension behavior require a separate local host acceptance check.
+
+### Independent Node composition
+
+`src/chat/portable-api-chat.ts` exports `createPortableApiChat(options)`. It
+constructs the **same `ApiChatView` business controller**, HTTP inference/tool
+loop, context planner and canonical `ApiChatStore`; it is not a second Chat
+engine or a VS Code module substitute. Importing it does not load `vscode`.
+
+The owning application supplies these real ports:
+
+- `context`: installation path, private application-storage path, workspace and
+  global state (`get`/`update`), secret storage (`get`/`store`/`delete`), and
+  disposable subscriptions.
+- `authorization: { root, assertCurrent }`: an **already authorized**, existing
+  Knowledge Root and its live custody check. The factory does not adopt a Root,
+  register an account, acquire custody, change permissions, or start a service.
+- `workspacePaths`, `isTrusted`, `configuration`, `dialogs`, and `render`.
+  The render callback can use the existing `host/chat-renderer.renderChatPage`;
+  the owner remains responsible for resource serving and browser authentication.
+- `retrieval`: the existing typed `ChatKnowledgeRetriever`, including source
+  validation where available. No ambient/global Root fallback is installed.
+
+The returned controller supports `attachBrowserView(view)`, whose callback
+accepts the canonical browser messages, and `agentControl(operation, args)`.
+The owner supplies its normal managed-writer admission with
+`setHostWriterObserver` and owns process lifetime and shutdown. Closing a
+browser view does not dispose the business controller.
+
+New portable Chats expose the existing controller-owned `session_info` tool.
+Native editor tools, desktop commands, native model providers, native Actions
+and native MCP provisioning are not emulated: requesting an unbound facility
+fails explicitly. An owner may bind real `builtinTools`/`actionRequest` ports.
+`memoryPython` can explicitly select the runtime used by the existing Memory
+Engine; an API memory-model setting is also necessary when no native model
+provider is bound. Without it, derived memory is unavailable, rather than a
+fabricated success; ordinary persisted Chat history remains canonical.
+
+`node --test legacy/tests/test-portable-api-chat.js` (from the repository root)
+source-isolates the real controller without writing shared build output. Its
+synthetic-only fixture verifies local HTTP inference, canonical tool execution,
+shared HTML rendering/state publication, continuation after browser disconnect,
+and readback in a fresh Node process. It also checks native-capability refusal,
+custody revocation, and automatic recall of a newly steered topic before the
+next model round, with stale automatic references excluded. Each changed
+steering batch recalls once; retrieval guards, source checks, permission gates,
+input budgets and receipts remain in the canonical controller.

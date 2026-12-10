@@ -22,6 +22,65 @@ function report(chat, patch = {}) {
     acceptance:[{ criterion:rootWorkCriterion, verified:true, evidenceCallIds:["probe"] }], ...patch };
 }
 
+function reloadFixture() {
+  const { captureExecutionContext } = require("../dist/chat/execution-context");
+  const capture = (mode = "ask", root = process.cwd(), trusted = true, folders = []) =>
+    captureExecutionContext(randomUUID(), folders, root, trusted, mode);
+  const original = capture(), current = capture();
+  const { chat } = fixture();
+  chat.messages[0].executionContext = original;
+  chat.workGoal.executionDigest = original.digest;
+  chat.workGoal.status = "interrupted";
+  const input = { id:randomUUID(), role:"user", content:"Resume the existing task; reconcile preserved effects first.",
+    status:"complete", executionContext:current };
+  chat.messages.push(input);
+  return { chat, input, capture };
+}
+
+test("explicit same-scope reload recovery preserves the goal across successive Hosts and resets acceptance", () => {
+  const { chat, input, capture } = reloadFixture();
+  const original = structuredClone(chat.workGoal);
+  chat.workGoal.acceptance[0] = { ...chat.workGoal.acceptance[0], verified:true, evidenceCallIds:["probe"] };
+  for (let index = 0; index < 2; index++) {
+    const next = index === 0 ? input : { ...input, id:randomUUID(), executionContext:capture() };
+    if (index) chat.messages.push(next);
+    prepareWorkGoal(chat, next.id, next.content, next.executionContext.digest);
+    assert.equal(chat.workGoal.id, original.id);
+    assert.equal(chat.workGoal.inputId, original.inputId);
+    assert.equal(chat.workGoal.objective, original.objective);
+    assert.equal(chat.workGoal.attemptInputId, next.id);
+    assert.equal(chat.workGoal.executionDigest, next.executionContext.digest);
+    assert.equal(chat.workGoal.status, "active");
+    assert.deepEqual(chat.workGoal.acceptance, original.acceptance);
+    assert.equal(chat.workGoal.transitions.at(-1).reason, "user_resumed");
+  }
+});
+
+test("reload recovery rejects implicit messages, changed scopes or permissions and invalid context evidence", () => {
+  const cases = [
+    ({ chat, input }) => { chat.workGoal.status = "blocked"; input.content = "Here is another log."; },
+    ({ input }) => { input.workerEventIds = [randomUUID()]; },
+    ({ input }) => { input.fromChatId = randomUUID(); },
+    ({ input, capture }) => { input.executionContext = capture("read-only"); },
+    ({ input, capture }) => { input.executionContext = capture("ask", require("node:os").tmpdir()); },
+    ({ input, capture }) => { input.executionContext = capture("ask", process.cwd(), false); },
+    ({ input, capture }) => { input.executionContext = capture("ask", process.cwd(), true, [
+      { uri:{ scheme:"file", fsPath:process.cwd(), toString:() => require("node:url").pathToFileURL(process.cwd()).href } },
+    ]); },
+    ({ input }) => { input.executionContext = { ...input.executionContext, digest:"0".repeat(64) }; },
+    ({ chat }) => { chat.messages[0].executionContext = { ...chat.messages[0].executionContext, contextId:"0".repeat(64) }; },
+    ({ chat }) => { delete chat.messages[0].executionContext; },
+  ];
+  for (const change of cases) {
+    const state = reloadFixture();
+    change(state);
+    const before = structuredClone(state.chat.workGoal);
+    assert.throws(() => prepareWorkGoal(state.chat, state.input.id, state.input.content, state.input.executionContext.digest),
+      /another execution context/);
+    assert.deepEqual(state.chat.workGoal, before);
+  }
+});
+
 test("Chinese references to the previous task explicitly resume its identity without accepting explanations or retargeting", () => {
   const prompts = ["继续刚才同一个合成 QA 目标，不要新建或替换目标。", "恢复上次的任务。", "继续之前那个工作。"];
   for (const status of ["paused", "interrupted"]) {
@@ -240,6 +299,48 @@ test("previous-attempt evidence cannot resolve a resumed work objective", () => 
   assert.equal(chat.workGoal.status, "active");
 });
 
+test("Host-captured source identities allow omission without weakening report guards", () => {
+  const { chat, reply } = fixture();
+  const followup = { id:randomUUID(), role:"user", content:"Preserve existing clients.", status:"complete" };
+  chat.messages.splice(chat.messages.indexOf(reply), 0, followup);
+  prepareWorkGoal(chat, followup.id, followup.content, digest);
+  reply.inputId = followup.id;
+  chat.messages.push({ id:randomUUID(), role:"user", content:"Worker finished.", workerEventIds:[randomUUID()] });
+  const captured = workGoalInputs(chat);
+  const args = report(chat);
+  delete args.sourceInputIds;
+  const before = structuredClone(chat.workGoal);
+  const rejected = [
+    { ...args, sourceInputIds:null },
+    { ...args, sourceInputIds:[...captured].reverse() },
+    { ...args, acceptance:[] },
+    { ...args, acceptance:[{ criterion:rootWorkCriterion, verified:true, evidenceCallIds:["foreign"] }] },
+  ];
+  assert.throws(() => reportWork(chat, reply, args), /all ordered sourceInputIds/);
+  for (const invalid of rejected) {
+    assert.throws(() => reportWork(chat, reply, invalid, undefined, captured));
+    assert.deepEqual(chat.workGoal, before);
+  }
+  const result = JSON.parse(reportWork(chat, reply, args, undefined, captured));
+  assert.equal(result.recorded, true);
+  assert.deepEqual(result.sourceInputIds, [chat.workGoal.inputId, followup.id]);
+  assert.deepEqual(captured, result.sourceInputIds);
+  assert.equal(chat.workGoal.status, "resolved");
+});
+
+test("new requirements invalidate a Host-captured report scope even if explicit IDs are refreshed", () => {
+  for (const explicit of [false, true]) {
+    const { chat, reply } = fixture();
+    const captured = workGoalInputs(chat);
+    chat.messages.push({ id:randomUUID(), role:"user", content:"Also preserve existing clients." });
+    const args = report(chat);
+    if (!explicit) delete args.sourceInputIds;
+    const before = structuredClone(chat.workGoal);
+    assert.throws(() => reportWork(chat, reply, args, undefined, captured), /requirements changed after dispatch/);
+    assert.deepEqual(chat.workGoal, before);
+  }
+});
+
 test("updates cannot silently remove criteria or ignore newer user input", () => {
   const { chat, reply } = fixture();
   reportWork(chat, reply, report(chat, { status:"continue", nextAction:"Repair and test the endpoint.", acceptance:[
@@ -250,7 +351,13 @@ test("updates cannot silently remove criteria or ignore newer user input", () =>
   ] })), /preserve existing/i);
   const stale = report(chat);
   chat.messages.push({ id:randomUUID(), role:"user", content:"Preserve existing clients." });
-  assert.throws(() => reportWork(chat, reply, stale), /all ordered sourceInputIds/);
+  const before = structuredClone(chat.workGoal);
+  assert.throws(() => reportWork(chat, reply, stale), error => {
+    assert.match(error.message, /all ordered sourceInputIds/);
+    assert(error.message.includes(JSON.stringify(workGoalInputs(chat))), "Show exact current IDs instead of forcing another discovery round");
+    return true;
+  });
+  assert.deepEqual(chat.workGoal, before);
 });
 
 test("a rejected replacement report names missing criteria and permits an explicit evidence-checked correction", () => {

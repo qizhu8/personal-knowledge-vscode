@@ -16,6 +16,8 @@ if (mode === "inspect-as-parent") {
 }
 if (mode === "writable") {
   descriptor = openSync(join(rootPath, "notes", "Existing.md"), "r+");
+} else if (mode === "read-only") {
+  descriptor = openSync(join(rootPath, "notes", "Existing.md"), "r");
 } else if (mode === "working-directory") {
   process.chdir(rootPath);
 }

@@ -3,10 +3,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const esbuild = require("esbuild");
+const { spawnSync } = require("node:child_process");
 
 function buildChatPlugin(output = path.join(__dirname, "../dist/chat-plugin"), version = "1.0.0") {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/.test(version)) throw new Error("Choose a valid Chat plugin version.");
   fs.mkdirSync(path.join(output, "ui"), { recursive: true, mode: 0o700 });
+  fs.chmodSync(output, 0o700);
+  fs.chmodSync(path.join(output, "ui"), 0o700);
   esbuild.buildSync({
     entryPoints: [path.join(__dirname, "../src/chat/chat-plugin-engine.ts")],
     bundle: true, platform: "node", format: "cjs", define: { navigator: "undefined" },
@@ -24,6 +27,9 @@ function buildChatPlugin(output = path.join(__dirname, "../dist/chat-plugin"), v
     schema: "pkm.chat.plugin/v1", abi: "pkm.chat.engine/v2", uiAbi: "pkm.chat.ui/v1", version, files,
   }, null, 2) + "\n");
   fs.chmodSync(path.join(output, "manifest.json"), 0o600);
+  const runtime = spawnSync(process.execPath, [path.join(__dirname, "build-chat-runtime-plugin.js"),
+    "--out", path.join(path.dirname(output), "chat-runtime-plugin")], { encoding: "utf8" });
+  if (runtime.status !== 0) throw new Error(`Full Chat runtime plugin build failed: ${runtime.stderr || runtime.error}`);
   return output;
 }
 module.exports = { buildChatPlugin };

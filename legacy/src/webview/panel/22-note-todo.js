@@ -68,6 +68,7 @@ function noteTodoResult(data) {
   noteTodo.pending = null;
   if (data.error) noteTodo.error = data.error;
   else {
+    if (typeof data.readOnly === 'boolean') noteTodo.readOnly = data.readOnly;
     noteTodo.snapshot = { ...data.snapshot, items:data.snapshot.items.filter(item=>!item.deletedAt) };
     noteTodo.projects = data.projects || noteTodo.projects;
     noteTodo.chats = data.chats || noteTodo.chats;

@@ -30,6 +30,8 @@ export async function createNativeHarnessServer(options: {
   sessionId: string;
   access(): void;
   request(method: "snapshot" | "result" | "memoryOverview" | "memoryPiece" | "profiles", params: Record<string, unknown>): Promise<unknown>;
+  /** Bound by the account owner to this exact Session's live canonical controller, never a browser-provided Chat. */
+  queueAction?(command: unknown): Promise<unknown>;
 }): Promise<ActionWorkbenchServer & { changed(): void }> {
   const feed = new HarnessChangeFeed();
   const server = await createActionWorkbenchServer({
@@ -50,8 +52,17 @@ export async function createNativeHarnessServer(options: {
         options.access();
         return { ok: true, data: { revision } };
       }
+      if (method === "queueAction") {
+        if (!options.queueAction) throw new Error("Queue controls are unavailable: the live account queue authority is not attached.");
+        const result = await options.queueAction(params.command);
+        feed.changed();
+        return { ok: true, data: result };
+      }
       if (method !== "snapshot" && method !== "result" && method !== "memoryOverview" && method !== "memoryPiece" && method !== "profiles") throw new Error("Unsupported read-only Harness operation.");
-      return { ok: true, data: await options.request(method, { ...params, sessionId:options.sessionId }) };
+      const data = await options.request(method, { ...params, sessionId:options.sessionId });
+      return { ok: true, data: method === "snapshot" && data && typeof data === "object"
+        ? { ...data, queueControl: { available: !!options.queueAction,
+          reason: options.queueAction ? undefined : "Live account queue authority is not attached; this view is read-only." } } : data };
     },
   });
   return { ...server, changed:() => feed.changed(), dispose() { feed.dispose(); server.dispose(); } };

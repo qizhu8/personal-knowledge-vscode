@@ -4,6 +4,11 @@ import * as path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { SelectedActionArtifact, SelectedActionDestination } from "./action-artifact-picker";
 
+export interface ActionInvocationConsent {
+  inputs: Record<string, unknown>; inputDigest: string; key: string;
+  projectId: string | null; parentRunId: string | null;
+}
+
 export interface AutomaticActionTrustRequest {
   operation: "status" | "prepare" | "authorize" | "effect_consent" | "revoke" | "artifact_pick" | "artifact_export_pick";
   storePath: string;
@@ -11,6 +16,7 @@ export interface AutomaticActionTrustRequest {
   contentHash?: string;
   proposalId?: string;
   trustEpoch?: string;
+  invocation?: ActionInvocationConsent;
   artifact?: { artifactId: string; digest: string; size: number };
   effectContext?: ({ program: string; args: string[]; kind?: "program"; artifact?: { artifactId: string; digest: string; size: number };
     childAction?: { actionId: string; contentHash: string }; build?: {
@@ -41,7 +47,8 @@ interface AuthorityOptions {
   isTrusted(): boolean;
   enabled(): boolean;
   prepare(actionId: string, contentHash: string, proposalId: string | undefined, trustEpoch: string): Promise<Record<string, unknown>>;
-  authorizeEffects?(actionId: string, contentHash: string, context?: AutomaticActionTrustRequest["effectContext"]): Promise<boolean>;
+  authorizeEffects?(actionId: string, contentHash: string, context?: AutomaticActionTrustRequest["effectContext"],
+    invocation?: ActionInvocationConsent): Promise<boolean>;
   pickArtifact?(): Promise<SelectedActionArtifact | undefined>;
   pickArtifactDestination?(artifact: Readonly<{ artifactId: string; digest: string; size: number }>): Promise<SelectedActionDestination | undefined>;
 }
@@ -195,7 +202,7 @@ export class AutomaticActionTrustAuthority {
     let request: AutomaticActionTrustRequest & { token?: unknown };
     try { request = JSON.parse(line) as typeof request; }
     catch { return { ok: false, trusted: false, reason: "INVALID_REQUEST" }; }
-    const allowed = new Set(["operation", "storePath", "token", "actionId", "contentHash", "proposalId", "trustEpoch", "effectContext", "artifact"]);
+    const allowed = new Set(["operation", "storePath", "token", "actionId", "contentHash", "proposalId", "trustEpoch", "effectContext", "artifact", "invocation"]);
     if (Object.keys(request).some(key => !allowed.has(key)))
       return { ok: false, trusted: false, reason: "INVALID_REQUEST" };
     const root = path.resolve(this.options.storePath());
@@ -205,6 +212,16 @@ export class AutomaticActionTrustAuthority {
     }
     if (request.operation !== "artifact_export_pick" && request.artifact !== undefined)
       return { ok: false, trusted: false, reason: "INVALID_REQUEST" };
+    if (request.invocation !== undefined && (request.operation !== "effect_consent"
+      || !request.invocation || typeof request.invocation !== "object" || Array.isArray(request.invocation)
+      || Object.keys(request.invocation).sort().join(",") !== "inputDigest,inputs,key,parentRunId,projectId"
+      || !/^[a-f0-9]{64}$/.test(request.invocation.inputDigest)
+      || !request.invocation.inputs || typeof request.invocation.inputs !== "object" || Array.isArray(request.invocation.inputs)
+      || typeof request.invocation.key !== "string" || request.invocation.key.length < 1 || request.invocation.key.length > 200
+      || request.invocation.projectId !== null && (typeof request.invocation.projectId !== "string"
+        || request.invocation.projectId.length < 1 || request.invocation.projectId.length > 200)
+      || request.invocation.parentRunId !== null && !/^action_run_[a-f0-9]{32}$/.test(request.invocation.parentRunId)))
+      return { ok: false, trusted: false, reason: "INVALID_INVOCATION_CONTEXT" };
     if (request.operation === "status") return { ok: true, trusted: true, trustEpoch: this.trustEpoch };
     if (request.operation === "artifact_pick") {
       if (!this.options.nativeEndpoint || !this.options.pickArtifact || request.trustEpoch !== this.trustEpoch
@@ -319,7 +336,7 @@ export class AutomaticActionTrustAuthority {
         || !/^[a-f0-9]{64}$/.test(context.inputDigest)))
         return { ok: false, trusted: false, reason: "INVALID_EFFECT_CONTEXT" };
       const consented = this.options.authorizeEffects
-        ? await this.options.authorizeEffects(request.actionId!, request.contentHash!, context)
+        ? await this.options.authorizeEffects(request.actionId!, request.contentHash!, context, request.invocation)
         : false;
       const trusted = this.refreshTrustState() && request.trustEpoch === this.trustEpoch
         && path.resolve(this.options.storePath()) === root;

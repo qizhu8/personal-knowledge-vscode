@@ -23,6 +23,7 @@ const entries = unzip(["-Z1", vsixPath]).split(/\r?\n/).filter(Boolean);
 assert(!entries.some(entry => entry.startsWith("extension/next-server/")),
   "VSIX must not accidentally include the next-server source tree");
 assert(!entries.some(entry => entry.startsWith("extension/.migration-test-work/")
+  || /^extension\/(?:\.[^/]*-fixture-[^/]+(?:\/|$)|\.account-installed-[^/]+(?:\/|$)|\.account-panel-source-proof\.json$)/.test(entry)
   || /^extension\/scripts\/(?:run-next-trial-electron-test|run-next-trial-private-display|stop-fixture-services)\.js$/.test(entry)),
   "VSIX must not include private upgrade fixtures or test-only lifecycle entrypoints");
 const nextPayloadCheck = spawnSync(process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
@@ -40,6 +41,28 @@ assert.strictEqual(attributes.Version, expectedVersion, "VSIX manifest version m
 assert.strictEqual(packageJson.version, expectedVersion, "embedded package.json version must match the requested release");
 assert.strictEqual(packageJson.main, "./dist/extension.js", "VSIX must retain the Personal Knowledge host entry");
 assert.strictEqual(preRelease, expectedChannel === "pre-release", "VSIX channel marker must match the requested release channel");
+
+if (packageJson.contributes.commands.some(command => command.command === "personalKnowledge.caffeinate")) {
+  const artifact = "extension/dist/pkm-caffeinate.vsix";
+  assert(entries.includes(artifact), "Caffeinate must include its local UI companion installer");
+  const nested = spawnSync("unzip", ["-p", vsixPath, artifact], { maxBuffer: 1024 * 1024 });
+  assert.strictEqual(nested.status, 0, "Cannot read the bundled Caffeinate companion");
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-caffeinate-package-"));
+  const filename = path.join(temporary, "companion.vsix");
+  try {
+    fs.writeFileSync(filename, nested.stdout);
+    const companion = JSON.parse(unzip(["-p", filename, "extension/package.json"]));
+    assert.strictEqual(companion.name, "pkm-caffeinate");
+    assert.strictEqual(companion.publisher, "Uone");
+    assert.deepStrictEqual(companion.extensionKind, ["ui"], "Caffeinate must run locally in Remote SSH");
+    assert.strictEqual(companion.main, "./extension.cjs");
+    const allowed = new Set(["[Content_Types].xml", "extension.vsixmanifest", "extension/package.json",
+      "extension/extension.cjs", "extension/policy.cjs", "extension/power.cjs", "extension/readme.md", "extension/LICENSE.txt"]);
+    const members = unzip(["-Z1", filename]).split(/\r?\n/).filter(Boolean);
+    assert(members.every(member => allowed.has(member)), "Caffeinate must not bundle unrelated source or dependencies");
+    for (const required of allowed) assert(members.includes(required), `Missing companion artifact: ${required}`);
+  } finally { fs.rmSync(filename, { force: true }); fs.rmdirSync(temporary); }
+}
 
 if (expectedChannel === "stable" && Number(expectedVersion.split(".")[0]) >= 5) {
   const receipt = JSON.parse(unzip(["-p", vsixPath, "extension/next-runtime/manifest.json"]));

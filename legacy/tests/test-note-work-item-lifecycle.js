@@ -102,6 +102,66 @@ test("release, Blocked reason and worker creation rules", () => {
   assert.equal(value.ownerId, other.id);
 });
 
+test("enrolled hierarchy supports depth four but rejects cycles, project drift, mixing and worker planning powers", () => {
+  const flow = lifecycle("# Keep this manual plan.\n");
+  const roles = ["direction", "feature", "idea", "task", "task"];
+  roles.forEach((developmentKind, index) => flow.run({action:"create",item:{...item,id:`node-${index}`,
+    kind:index===1 ? "UserStory" : "Task", developmentKind, projectId:"project-one",
+    ...(index ? {parentId:`node-${index-1}`} : {})}},user));
+  const current = id => flow.read().items.find(value=>value.id===id);
+  assert.equal(current("node-4").parentId,"node-3");
+  assert(flow.markdown().startsWith("# Keep this manual plan.\n"));
+  for (const replacement of [
+    {...current("node-0"),parentId:"node-4"},
+    {...current("node-0"),dependsOn:["node-4"]},
+    {...current("node-2"),projectId:"other-project"},
+    {...current("node-2"),parentId:"missing"},
+    {...current("node-2"),developmentKind:undefined},
+  ]) assert.throws(()=>flow.run({action:"edit",item:replacement},user),/cycle|Project|missing|mix/i);
+  flow.run({action:"create",item:{...item,id:"legacy",kind:"UserStory",projectId:"project-one"}},user);
+  assert.throws(()=>flow.run({action:"edit",item:{...current("node-2"),parentId:"legacy"}},user),/mix/);
+  assert.throws(()=>flow.run({action:"edit",item:{...current("legacy"),dependsOn:["node-4"]}},user),/mix/);
+  for (const fields of [{developmentKind:"task",projectId:"project-one"}, {dependsOn:[]},
+    {plannedStart:"2026-01-01",plannedEnd:"2026-01-02"}, {monitoring:{endCondition:"Report only"}}]) {
+    assert.throws(()=>flow.run({action:"create",item:{...item,id:"worker-plan",...fields}}),/Only users|protected/);
+  }
+  const claimed = flow.run({action:"claim",id:"node-4"});
+  assert.throws(()=>flow.run({action:"edit",item:{...claimed,developmentKind:"idea"}}),/protected/);
+  assert.throws(()=>flow.run({action:"edit",item:{...claimed,developmentKind:undefined}}),/protected/);
+  assert.throws(()=>flow.run({action:"delete",id:"node-0",reason:"Has descendants"},user),/child/);
+});
+
+test("every enrolled ancestor requires explicit completion and acceptance; accepted ancestors protect descendants", () => {
+  const flow = lifecycle();
+  const roles = ["direction", "feature", "idea", "task", "task"];
+  roles.forEach((developmentKind,index)=>flow.run({action:"create",item:{...item,id:`node-${index}`,
+    developmentKind,projectId:"project-one",reviewerIds:[worker.id],
+    ...(index ? {parentId:`node-${index-1}`} : {})}},user));
+  const current = id => flow.read().items.find(value=>value.id===id);
+  const finish = id => flow.run({action:"edit",item:{...current(id),state:"Done",outcome:"Success",evidence:["test://exact"]}},user);
+  assert.throws(()=>finish("node-0"),/descendant/);
+  finish("node-4");
+  assert.throws(()=>finish("node-3"),/descendant/);
+  assert.throws(()=>flow.run({action:"accept",id:"node-4",reason:"Delegated worker review"}),/Workers cannot review/);
+  for (let index=4;index>=0;index--) {
+    if(index!==4) finish(`node-${index}`);
+    flow.run({action:"accept",id:`node-${index}`,reason:"Independent review"},user);
+    if(index) assert.equal(current(`node-${index-1}`).state,"Planning","no inferred parent completion");
+  }
+  for (const command of [
+    {action:"reopen",id:"node-4",reason:"New attempt"},
+    {action:"delete",id:"node-4",reason:"Remove accepted descendant"},
+    {action:"create",item:{...item,id:"new-child",developmentKind:"task",projectId:"project-one",parentId:"node-4"}},
+  ]) assert.throws(()=>flow.run(command,user),/Reopen.*ancestors/);
+  for(let index=0;index<4;index++) flow.run({action:"reopen",id:`node-${index}`,reason:"Review descendants again"},user);
+  flow.run({action:"reopen",id:"node-4",reason:"New evidence"},user);
+  flow.run({action:"delete",id:"node-4",reason:"Retire leaf"},user);
+  flow.run({action:"delete",id:"node-3",reason:"Retire parent"},user);
+  assert.throws(()=>flow.run({action:"restore",id:"node-4",reason:"Restore leaf first"},user),/deleted|Restore the parent/);
+  flow.run({action:"restore",id:"node-3",reason:"Restore parent first"},user);
+  assert.equal(flow.run({action:"restore",id:"node-4",reason:"Restore leaf"},user).state,"Planning");
+});
+
 test("collaboration and monitoring contracts validate bounded metadata without granting owner or reviewer powers", () => {
   for (const invalid of [{ description:"" }, { description:"x".repeat(16001) }, { icon:'bug" onclick="unsafe' },
     { collaboratorIds:["Just a name"] }, { collaboratorIds:[other.id,other.id] },

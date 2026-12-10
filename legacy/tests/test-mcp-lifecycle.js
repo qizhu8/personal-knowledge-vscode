@@ -296,7 +296,7 @@ test("immutable runtime survives extension removal and launcher follows only com
 });
 
 test("generated MCP resolves current Node at runtime instead of embedding Extension Host execPath", () => {
-  const generator = fs.readFileSync(path.resolve(__dirname, "../src/mcp/mcp.ts"), "utf8");
+  const generator = fs.readFileSync(path.resolve(__dirname, "../src/mcp/mcp-generation-files.ts"), "utf8");
   assert.match(generator, /"node_runtime\.py"/);
   assert.match(generator, /_KNOWLEDGE_NODE = None/);
   assert.doesNotMatch(generator, /_KNOWLEDGE_NODE = \$\{JSON\.stringify\(process\.execPath\)\}/);
@@ -304,6 +304,59 @@ test("generated MCP resolves current Node at runtime instead of embedding Extens
   const compiler = fs.readFileSync(path.resolve(__dirname, "../src/mcp/recipe-compiler.ts"), "utf8");
   assert.match(compiler, /nodeResolution: "current-vscode-extension-host"/);
   assert.doesNotMatch(compiler, /JSON\.stringify\(\{ executable,/);
+});
+
+test("portable operator preparation creates a real full generation without VS Code, installation, Root settings or business startup", async t => {
+  const { root, managed, extension } = fixture(t);
+  const repository = path.resolve(__dirname, "..");
+  for (const relative of ["dist", "resources", "modules/pkm-memory-engine/src"])
+    fs.cpSync(path.join(repository, relative), path.join(extension, relative), { recursive: true });
+  const knowledgeRoot = path.join(root, "knowledge"), storageDirectory = path.join(root, "storage");
+  fs.mkdirSync(knowledgeRoot, { mode: 0o700 });
+  fs.mkdirSync(storageDirectory, { mode: 0o700 });
+  const forbiddenImports = {};
+  Object.defineProperty(forbiddenImports, "vscode", {
+    get() { throw new Error("Portable preparation must not import VS Code."); },
+  });
+  const { prepareManagedMcpGeneration } = sourceModule("src/mcp/mcp-generation-preparation.ts", forbiddenImports);
+  let allowed = true, checks = 0;
+  const options = {
+    extensionPath: extension, knowledgeRoot, directory: managed, storageDirectory,
+    python: require("./dev-paths").testPython,
+    features: { enabledFeatureDomains: ["knowledge", "automation", "skillRouter"],
+      enabledApplications: [], installedApplications: [] },
+    assertCurrent() { checks++; if (!allowed) throw new Error("Operator review expired."); },
+  };
+  const prepared = await prepareManagedMcpGeneration(options);
+  const manifest = lifecycle.readManagedMcpManifest(managed);
+  assert.equal(prepared.manifest.generation, manifest.generation);
+  assert.equal(prepared.serverPath, path.join(managed, "server.py"));
+  assert.match(prepared.pythonVersion, /^3\./);
+  assert(checks > 3, "Preparation must recheck the native review across async staging and publication.");
+  assert.deepEqual(fs.readdirSync(knowledgeRoot), [], "Portable preparation must not alter Root action settings or business state.");
+  assert.equal(fs.existsSync(path.join(managed, "instances")), false, "Preparation cannot start a server.");
+  const generation = path.join(managed, "generations", manifest.generation);
+  const server = fs.readFileSync(path.join(generation, "server.py"), "utf8");
+  for (const name of ["add_skill", "get_note", "skill_context", "list_notes", "check_version"])
+    assert(server.includes(`def ${name}(`), `Real generation is missing ${name}.`);
+  assert(fs.readFileSync(path.join(generation, "chat_server.py"), "utf8").includes("def chat_join("));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(generation, "feature-domains.json"), "utf8")).enabled,
+    options.features.enabledFeatureDomains);
+  assert.equal(JSON.parse(prepared.configSnippet).servers.pkm.command, options.python);
+  execFileSync(options.python, ["-I", "-S", "-c",
+    "import ast,pathlib,sys; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:]]",
+    path.join(generation, "server.py"), path.join(generation, "chat_server.py")]);
+  const first = manifest.generation;
+  const successor = await prepareManagedMcpGeneration(options);
+  assert.notEqual(successor.manifest.generation, first);
+  assert.equal(lifecycle.readManagedMcpManifest(managed).generation, successor.manifest.generation);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(managed, "active-generation.json"))).generation, first);
+  fs.writeFileSync(path.join(extension, "package.json"), '{"version":"4.0.0"}');
+  await assert.rejects(prepareManagedMcpGeneration(options), /Refusing to downgrade/);
+  assert.equal(lifecycle.readManagedMcpManifest(managed).generation, successor.manifest.generation);
+  allowed = false;
+  await assert.rejects(prepareManagedMcpGeneration(options), /review expired/);
+  assert.equal(lifecycle.readManagedMcpManifest(managed).generation, successor.manifest.generation);
 });
 
 test("successor handshake requires actual version, schemas, generation and Skill/Chat tools", async t => {

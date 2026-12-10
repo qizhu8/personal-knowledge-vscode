@@ -1,30 +1,31 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { fileURLToPath } = require("node:url");
-const { ChatContextPlanner, ContextCandidateLimitError } = require("../dist/chat/chat-context");
-const { createPluginContextPlanner } = require("../dist/chat/chat-plugin-context-host");
-const { ChatPluginHost } = require("../dist/chat/chat-plugin-host");
-const { configureChatToolLoopFactory, streamApiChat } = require("../dist/chat/api-chat-client");
+const compiledRoot = process.env.PKM_CHAT_PLUGIN_TEST_DIST || path.resolve(__dirname, "../dist");
+const { ChatContextPlanner, ContextCandidateLimitError } = require(path.join(compiledRoot, "chat/chat-context"));
+const { createPluginContextPlanner } = require(path.join(compiledRoot, "chat/chat-plugin-context-host"));
+const { ChatPluginHost } = require(path.join(compiledRoot, "chat/chat-plugin-host"));
+const { PluginLifecycleGate } = require(path.join(compiledRoot, "runtime/plugin-lifecycle"));
+const { configureChatToolLoopFactory, streamApiChat } = require(path.join(compiledRoot, "chat/api-chat-client"));
 const Module = require("node:module");
 const load = Module._load;
 let nativeAdapter, sdkAdapter;
 try {
   Module._load = function(name, ...args) { return name === "vscode" ? {} : load.call(this, name, ...args); };
-  nativeAdapter = require("../dist/chat/api-chat-vscode");
-  sdkAdapter = require("../dist/chat/api-chat-copilot-sdk");
+  nativeAdapter = require(path.join(compiledRoot, "chat/api-chat-vscode"));
+  sdkAdapter = require(path.join(compiledRoot, "chat/api-chat-copilot-sdk"));
 } finally { Module._load = load; }
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-chat-plugin-test-"));
+  const root = fs.mkdtempSync(path.join(__dirname, ".chat-plugin-fixture-"));
   let trusted = true;
   const facts = [];
   const options = {
-    bundledRoot: path.resolve(__dirname, "../dist/chat-plugin"),
-    worker: path.resolve(__dirname, "../dist/chat/chat-plugin-worker.js"),
+    bundledRoot: path.join(compiledRoot, "chat-plugin"),
+    worker: path.join(compiledRoot, "chat/chat-plugin-worker.js"),
     storage: path.join(root, "state"), isTrusted: () => trusted,
     trace: (event, details) => facts.push({ event, ...details }),
   };
@@ -39,7 +40,7 @@ function fixture(t) {
   });
   function candidate(version = "1.0.1", engine) {
     const directory = path.join(root, "candidate-" + version);
-    fs.cpSync(path.resolve(__dirname, "../dist/chat-plugin"), directory, { recursive: true });
+    fs.cpSync(path.join(compiledRoot, "chat-plugin"), directory, { recursive: true });
     fs.chmodSync(directory, 0o700); fs.chmodSync(path.join(directory, "ui"), 0o700);
     const manifest = JSON.parse(fs.readFileSync(path.join(directory, "manifest.json")));
     if (engine) {
@@ -59,6 +60,37 @@ const signal = () => new AbortController().signal;
 const customEngine = `exports.abi='pkm.chat.engine/v1';exports.createLoop=()=>({
   limit:30,summarizing:true,record(){},beforeRound:async()=>{}
 });`;
+
+test("installed bundle uses a pinned private copy when extraction leaves group-writable directories", async t => {
+  const { root, candidate } = fixture(t);
+  const bundledRoot = candidate();
+  const manifest = JSON.parse(fs.readFileSync(path.join(bundledRoot, "manifest.json")));
+  const bundledFiles = Object.fromEntries(["manifest.json", ...Object.keys(manifest.files)].map(name => [
+    `dist/chat-plugin/${name}`, crypto.createHash("sha256").update(fs.readFileSync(path.join(bundledRoot, name))).digest("hex"),
+  ]));
+  fs.chmodSync(bundledRoot, 0o775);
+  fs.chmodSync(path.join(bundledRoot, "ui"), 0o775);
+  const options = { bundledRoot, bundledFiles, storage: path.join(root, "installed-state"),
+    worker: path.join(compiledRoot, "chat/chat-plugin-worker.js"), isTrusted: () => true, trace() {} };
+  const host = new ChatPluginHost(options);
+  t.after(() => host.dispose());
+  assert.notEqual(host.uiRoot(), path.join(bundledRoot, "ui"));
+  assert.equal(fs.statSync(host.uiRoot()).mode & 0o077, 0);
+  const restarted = new ChatPluginHost(options);
+  t.after(() => restarted.dispose());
+  assert.equal(restarted.uiRoot(), host.uiRoot(), "reuse the verified generation without copying on every activation");
+  const baseline = host.snapshot().active.digest;
+  const staged = await host.stage(candidate("1.0.2"));
+  await host.activate(staged.revision, staged.staged.digest);
+  const switched = new ChatPluginHost(options);
+  t.after(() => switched.dispose());
+  assert.equal(switched.snapshot().active.digest, staged.staged.digest);
+  const selected = switched.snapshot();
+  await switched.activate(selected.revision, selected.previous.digest);
+  assert.equal(switched.snapshot().active.digest, baseline, "the private bundled baseline must survive durable switching and rollback");
+  fs.appendFileSync(path.join(bundledRoot, "engine.cjs"), "\n// changed after packaging\n");
+  assert.throws(() => new ChatPluginHost(options), /artifact pin mismatch/);
+});
 
 test("remote context preserves JSON identity, host counts, refinement, delta traffic and rollback", async t => {
   const { host, facts } = fixture(t);
@@ -219,7 +251,8 @@ test("Harness convergence stays pinned across switches and rejects repeated unre
 });
 
 test("Stop cancels an outstanding engine resource without waiting for its RPC timeout", async t => {
-  const { host } = fixture(t);
+  const { host, candidate } = fixture(t);
+  const staged = await host.stage(candidate("1.0.25"));
   const controller = new AbortController();
   const started = Date.now();
   await assert.rejects(host.runAttempt(async () => {
@@ -238,6 +271,8 @@ test("Stop cancels an outstanding engine resource without waiting for its RPC ti
   }), /cancelled/i);
   assert(Date.now() - started < 5000);
   assert.equal(host.snapshot().processes.length, 0);
+  await assert.rejects(host.activate(staged.revision, staged.staged.digest, "drained"),
+    error => error.name === "ChatPluginActivationBlockedError" && error.engineResources === 1);
 });
 
 test("real engine decisions, generation pinning, durable selection and rollback without replay", async t => {
@@ -307,6 +342,98 @@ test("engine process loss fails the pinned request explicitly and never respawns
   await assert.rejects(loop.beforeRound(1, signal()), /exited|unavailable/);
   assert.equal(facts.filter(f => f.event === "process.ready").length, 1);
   await assert.rejects(loop.close(), /exited|unavailable/);
+});
+
+test("a new attempt recovers after engine loss without replaying or displacing pinned requests", async t => {
+  const { host, facts } = fixture(t);
+  const lost = host.createLoop({ maxToolRounds: 30 });
+  await lost.beforeRound(0, signal());
+  process.kill(host.snapshot().processes[0].pid, "SIGTERM");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await assert.rejects(lost.beforeRound(1, signal()), /exited|unavailable/);
+  await host.runAttempt(async () => {
+    const next = host.createLoop({ maxToolRounds: 30 });
+    await next.beforeRound(0, signal());
+    const pid = host.snapshot().processes[0].pid;
+    await assert.rejects(lost.close(), /exited|unavailable/);
+    assert.equal(host.snapshot().processes[0].pid, pid);
+    await next.beforeRound(1, signal());
+    await next.close();
+  });
+  assert.equal(facts.filter(f => f.event === "process.ready").length, 2);
+  assert.equal(host.snapshot().processes.length, 0);
+});
+
+test("detached follow-up attempts do not inherit an already closed attempt", async t => {
+  const { host, facts } = fixture(t);
+  let release, followup;
+  const gate = new Promise(resolve => { release = resolve; });
+  await host.runAttempt(async () => {
+    followup = gate.then(() => host.runAttempt(async () => {
+      const loop = host.createLoop({ maxToolRounds: 30 });
+      await loop.beforeRound(0, signal());
+    }));
+  });
+  release();
+  await followup;
+  const admitted = facts.filter(f => f.event === "attempt.admitted");
+  assert.equal(admitted.length, 2);
+  assert.notEqual(admitted[0].attemptId, admitted[1].attemptId);
+  assert.equal(host.snapshot().activeAttempts, 0);
+  assert.equal(host.snapshot().processes.length, 0);
+});
+
+test("a dispatched Chat owns its attempt after its manager finishes", async t => {
+  const { host } = fixture(t);
+  let release, entered, child;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  try {
+    await host.runAttempt(async () => {
+      const managerLoop = host.createLoop({ maxToolRounds:30 });
+      await managerLoop.beforeRound(0, signal());
+      await host.runAttempt(async () => {
+        assert.equal(host.snapshot().activeAttempts, 1, "nested work in the same Chat shares its attempt");
+      }, "manager-chat");
+      child = host.runAttempt(async () => {
+        const loop = host.createLoop({ maxToolRounds:30 });
+        await loop.beforeRound(0, signal());
+        entered();
+        await gate;
+        await loop.beforeRound(1, signal());
+      }, "worker-chat");
+      await Promise.race([started, child]);
+    }, "manager-chat");
+    assert.equal(host.snapshot().activeAttempts, 1, "manager completion must not close a dispatched Chat's attempt");
+  } finally {
+    release();
+    await child;
+  }
+  assert.equal(host.snapshot().activeAttempts, 0);
+  assert.equal(host.snapshot().processes.length, 0);
+});
+
+test("resource cleanup receives queued IPC replies after the host event loop stalls", async t => {
+  const { host } = fixture(t);
+  await host.runAttempt(async () => {
+    const resource = host.createResource("context-start", "context-close",
+      { update: { messages: [], automatic: [], removedAutomatic: [] }, messages: [], toolSchema: [] },
+      async () => { throw new Error("No host callback expected."); });
+    await resource.invoke("context-checkpoint", {});
+    const original = global.setTimeout;
+    let stalled = false;
+    t.mock.method(global, "setTimeout", (callback, milliseconds, ...args) => {
+      const timer = original(callback, milliseconds, ...args);
+      if (milliseconds === 2000 && !stalled) {
+        stalled = true;
+        queueMicrotask(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2300));
+      }
+      return timer;
+    });
+    await resource.close();
+    assert.equal(stalled, true);
+  });
+  assert.equal(host.snapshot().processes.length, 0);
 });
 
 test("trust revocation blocks new inference and stage without a fallback", async t => {
@@ -414,6 +541,320 @@ test("a complete attempt keeps one generation across nested inference and hot-sw
   await newAttempt.beforeRound(0, signal());
   assert.equal(newAttempt.summarizing, true);
   await newAttempt.close();
+});
+
+test("remote loop checkpoints restore exact repeated-failure state and host read reuse after a selection switch", async t => {
+  const { host, candidate } = fixture(t);
+  const notices = [];
+  const request = { maxToolRounds: 30, hardToolRoundLimit: 80, loopReviewAfterMs: 1000,
+    onToolLoopNotice: async notice => { notices.push(notice); return "summarize"; } };
+  const loop = host.createLoop(request);
+  await loop.beforeRound(3, signal());
+  loop.record(undefined, "read_file", '{"path":"missing"}', '{"ok":false}', false);
+  loop.remember("read_file", '{"path":"known"}', "known-call", "Known content", true, "v1");
+  const checkpoint = await loop.checkpoint();
+  assert.equal(checkpoint.currentRound, 3);
+  assert.equal(checkpoint.observed.length, 1, "capture must flush queued records");
+  assert.equal(checkpoint.failures[0][1].repeats, 1);
+  assert.equal(checkpoint.reads.length, 1, "host-owned reuse state is not present in the worker guard");
+  await loop.close();
+  await assert.rejects(loop.checkpoint(), /closed/);
+
+  const staged = await host.stage(candidate("1.0.26"));
+  await host.activate(staged.revision, staged.staged.digest, "drained");
+  const resumed = host.createLoop({ ...request, continuation: checkpoint });
+  const messages = [{ role: "tool", tool_call_id: "known-call", content: "Known content" }];
+  assert.equal(resumed.reuse("read_file", '{"path":"known"}', messages, "v1").original, "Known content");
+  assert.equal(resumed.reuse("read_file", '{"path":"known"}', messages, "v2"), undefined);
+  const restored = await resumed.checkpoint();
+  const withoutClock = state => { const { reviewElapsedMs, ...rest } = state; return rest; };
+  assert.deepEqual(withoutClock(restored), withoutClock(checkpoint));
+  resumed.record(undefined, "read_file", '{"path":"missing"}', '{"ok":false}', false);
+  await resumed.beforeRound(4, signal());
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].reason, "repeated-failure");
+  assert.equal(notices[0].repeats, 2);
+  assert.equal((await resumed.checkpoint()).summarizing, true);
+  await resumed.close();
+});
+
+test("unsupported or invalid remote loop checkpoints fail explicitly before further loop work", async t => {
+  const { host, candidate } = fixture(t);
+  const request = { maxToolRounds: 30 };
+  const seed = host.createLoop(request);
+  const checkpoint = await seed.checkpoint();
+  await seed.close();
+  const staged = await host.stage(candidate("1.0.27", customEngine));
+  await host.activate(staged.revision, staged.staged.digest);
+  assert.throws(() => host.createLoop({ ...request, continuation: { ...checkpoint, config: { ...checkpoint.config, limit: 31 } } }),
+    /configuration/);
+  assert.equal(host.snapshot().processes.length, 0);
+  const resumed = host.createLoop({ ...request, continuation: checkpoint });
+  await assert.rejects(resumed.beforeRound(0, signal()), /does not support exact loop restore/);
+  await assert.rejects(resumed.close(), /does not support exact loop restore/);
+  const legacy = host.createLoop(request);
+  await assert.rejects(legacy.checkpoint(), /does not support exact loop checkpoints/);
+  await assert.rejects(legacy.close(), /does not support exact loop checkpoints/);
+
+  const forged = await host.stage(candidate("1.0.28", `${customEngine}
+    const originalCreateLoop = exports.createLoop;
+    exports.createLoop = request => ({ ...originalCreateLoop(request), checkpoint: () => ({ schema: "forged" }) });`));
+  await host.activate(forged.revision, forged.staged.digest);
+  const invalid = host.createLoop(request);
+  await assert.rejects(invalid.checkpoint(), /Invalid.*checkpoint/);
+  await assert.rejects(invalid.close(), /Invalid.*checkpoint/);
+});
+
+test("platform lifecycle fences admission across activation preparation and rejects stale permits", async () => {
+  const gate = new PluginLifecycleGate(() => true);
+  const work = gate.admit("work");
+  assert.throws(() => gate.beginActivation(), error => error.reason === "busy" && error.snapshot.counts.work === 1);
+  work.settle("known");
+  work.settle("known");
+  const permit = gate.beginActivation();
+  await Promise.resolve();
+  assert.throws(() => gate.admit("request"), error => error.reason === "activating");
+  assert.throws(() => gate.beginActivation(), error => error.reason === "activating");
+  let publications = 0;
+  permit.commit(() => { publications++; assert.throws(() => gate.admit("resource"), error => error.reason === "activating"); });
+  assert.throws(() => permit.commit(() => { publications++; }), /no longer usable/);
+  permit.release();
+  permit.release();
+  assert.equal(publications, 1);
+  assert.throws(() => permit.commit(() => { publications++; }), /no longer usable/);
+  gate.admit("request").settle("known");
+});
+
+test("platform lifecycle rejects unknown effects even after all enrolled work settles", () => {
+  const gate = new PluginLifecycleGate(() => true);
+  const effect = gate.admit("effect");
+  const resource = gate.admit("resource");
+  assert.throws(() => gate.beginActivation(), error => error.reason === "busy");
+  effect.settle("unknown");
+  resource.settle("known");
+  assert.deepEqual(gate.snapshot().counts, { work: 0, request: 0, resource: 0, effect: 0 });
+  assert.throws(() => gate.beginActivation(), error => error.reason === "unknown-effects" && /reconciliation/.test(error.snapshot.unknownEffects));
+  // Ordinary operation may continue, but later successful work cannot erase uncertainty.
+  gate.admit("work").settle("known");
+  assert.throws(() => gate.beginActivation(), error => error.reason === "unknown-effects");
+});
+
+test("platform lifecycle rechecks authority at publication and allows denied work to settle", async () => {
+  let authorized = true;
+  const gate = new PluginLifecycleGate(() => authorized);
+  const request = gate.admit("request");
+  authorized = false;
+  assert.throws(() => gate.admit("work"), error => error.reason === "authority");
+  request.settle("known");
+  authorized = true;
+  const permit = gate.beginActivation();
+  await Promise.resolve();
+  authorized = false;
+  let published = false;
+  assert.throws(() => permit.commit(() => { published = true; }), error => error.reason === "authority");
+  permit.release();
+  assert.equal(published, false);
+  assert.equal(gate.snapshot().activating, false);
+});
+
+test("drained activation preserves unknown cleanup outcomes across restart while pinned selection remains compatible", async t => {
+  const { root, host, candidate, restart } = fixture(t);
+  const bad = await host.stage(candidate("1.0.22", `exports.createLoop=()=>({
+    limit:30,summarizing:false,record(){throw new Error('unknown-record-outcome');},beforeRound:async()=>{}
+  });`));
+  await host.activate(bad.revision, bad.staged.digest);
+  const next = await host.stage(candidate("1.0.23", customEngine));
+  const baseline = host.snapshot().active.digest;
+  const loop = host.createLoop({ maxToolRounds: 30 });
+  loop.record(undefined, "read", "{}", "result");
+  await assert.rejects(loop.beforeRound(0, signal()), /unknown-record-outcome/);
+  await assert.rejects(loop.close(), /unknown-record-outcome/);
+  assert.equal(host.snapshot().processes.length, 0);
+  await assert.rejects(host.activate(next.revision, next.staged.digest, "drained"), error =>
+    error.name === "ChatPluginActivationBlockedError" && error.activeAttempts === 0
+      && error.activeRequests === 0 && error.engineResources === 0 && /unknown|known effect/.test(error.detail));
+  assert.equal(host.snapshot().active.digest, baseline);
+  const receipts = fs.readdirSync(path.join(root, "state", "lifecycle-receipts"));
+  assert.equal(receipts.length, 1);
+  const receipt = JSON.parse(fs.readFileSync(path.join(root, "state", "lifecycle-receipts", receipts[0])));
+  assert.equal(receipt.outcome, "unknown");
+  assert.equal(JSON.stringify(receipt).includes("unknown-record-outcome"), false, "do not persist arbitrary plugin errors");
+  const restored = restart();
+  t.after(() => restored.dispose());
+  const restoredStage = await restored.stage(candidate("1.0.29", customEngine));
+  await assert.rejects(restored.activate(restoredStage.revision, restoredStage.staged.digest, "drained"),
+    error => error.name === "ChatPluginActivationBlockedError" && /unresolved receipt/.test(error.detail));
+  assert.equal(restored.snapshot().active.digest, baseline);
+  await host.activate(next.revision, next.staged.digest);
+  assert.equal(host.snapshot().active.digest, next.staged.digest);
+});
+
+test("corrupt lifecycle journal cannot authorize drained selection or silently become clean", async t => {
+  const { root, host, candidate, restart } = fixture(t);
+  const seed = host.createLoop({ maxToolRounds: 30 });
+  await seed.beforeRound(0, signal());
+  await seed.close();
+  const directory = path.join(root, "state", "lifecycle-receipts");
+  const receipt = path.join(directory, `${crypto.randomUUID()}.json`);
+  fs.writeFileSync(receipt, "{broken", { mode: 0o600 });
+  const restored = restart();
+  t.after(() => restored.dispose());
+  const staged = await restored.stage(candidate("1.0.30"));
+  await assert.rejects(restored.activate(staged.revision, staged.staged.digest, "drained"), /Corrupt plugin lifecycle receipt/);
+  assert.match(restored.snapshot().lifecycle.unknownEffects, /unavailable or invalid/);
+  assert.equal(fs.readFileSync(receipt, "utf8"), "{broken");
+  await assert.rejects(restored.activate(staged.revision, staged.staged.digest, "drained"),
+    error => error.name === "ChatPluginActivationBlockedError");
+  const currentStage = await host.stage(candidate("1.0.31"));
+  await assert.rejects(host.activate(currentStage.revision, currentStage.staged.digest, "drained"), /Corrupt plugin lifecycle receipt/);
+  await restored.activate(staged.revision, staged.staged.digest);
+  assert.equal(restored.snapshot().active.digest, staged.staged.digest, "explicit pinned compatibility does not claim drain safety");
+});
+
+test("failed unknown-outcome publication leaves a durable pending receipt and denies restarted activation", async t => {
+  const { root, host, candidate, restart } = fixture(t);
+  const bad = await host.stage(candidate("1.0.32", `exports.createLoop=()=>({
+    limit:30,summarizing:false,record(){throw new Error('unknown-record-outcome');},beforeRound:async()=>{}
+  });`));
+  await host.activate(bad.revision, bad.staged.digest);
+  const loop = host.createLoop({ maxToolRounds: 30 });
+  loop.record(undefined, "read", "{}", "result");
+  await assert.rejects(loop.beforeRound(0, signal()), /unknown-record-outcome/);
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = function(source, target) {
+      if (path.dirname(String(source)) === path.join(root, "state", "lifecycle-receipts") && String(source).endsWith(".pending")) {
+        assert.match(host.snapshot().lifecycle.unknownEffects, /known effect outcome/, "memory denial precedes persistence");
+        throw new Error("fixture-receipt-publication-failed");
+      }
+      return rename.call(this, source, target);
+    };
+    await assert.rejects(loop.close(), /fixture-receipt-publication-failed/);
+  } finally { fs.renameSync = rename; }
+  assert.equal(host.snapshot().activeAttempts, 0);
+  assert.equal(host.snapshot().lifecycle.counts.request, 0);
+  assert.match(host.snapshot().lifecycle.unknownEffects, /known effect outcome/);
+  const entries = fs.readdirSync(path.join(root, "state", "lifecycle-receipts"));
+  const pendingReceipt = entries.find(name => name.endsWith(".json"));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "state", "lifecycle-receipts", pendingReceipt))).outcome, "pending");
+  const restored = restart();
+  t.after(() => restored.dispose());
+  const staged = await restored.stage(candidate("1.0.33"));
+  await assert.rejects(restored.activate(staged.revision, staged.staged.digest, "drained"), /incomplete or invalid receipt/);
+  await assert.rejects(restored.activate(staged.revision, staged.staged.digest, "drained"),
+    error => error.name === "ChatPluginActivationBlockedError");
+  assert.equal(restored.snapshot().active.digest, bad.staged.digest);
+});
+
+test("durable journal identity prevents a replaced receipt directory from appearing clean", async t => {
+  const { root, host, candidate, restart } = fixture(t);
+  const seed = host.createLoop({ maxToolRounds: 30 });
+  await seed.beforeRound(0, signal());
+  await seed.close();
+  const directory = path.join(root, "state", "lifecycle-receipts");
+  fs.renameSync(directory, `${directory}-original`);
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const restored = restart();
+  t.after(() => restored.dispose());
+  const staged = await restored.stage(candidate("1.0.35"));
+  await assert.rejects(restored.activate(staged.revision, staged.staged.digest, "drained"), /directory identity changed/);
+  assert.match(restored.snapshot().lifecycle.unknownEffects, /unavailable or invalid/);
+  assert.equal(fs.existsSync(path.join(root, "state", "selection.json")), false);
+});
+
+test("durable lifecycle checks remain bound to the current owner storage scope", async t => {
+  const { root, host, candidate } = fixture(t);
+  const staged = await host.stage(candidate("1.0.34"));
+  const storage = path.join(root, "state");
+  fs.renameSync(storage, `${storage}-original`);
+  fs.mkdirSync(storage, { mode: 0o700 });
+  await assert.rejects(host.activate(staged.revision, staged.staged.digest, "drained"), /owner scope changed/);
+  assert.match(host.snapshot().lifecycle.unknownEffects, /unavailable or invalid/);
+  assert.equal(fs.existsSync(path.join(storage, "selection.json")), false);
+});
+
+test("drained activation never switches an active attempt, including between inference calls", async t => {
+  const { root, host, candidate } = fixture(t);
+  const baseline = host.snapshot().active.digest;
+  const staged = await host.stage(candidate("1.0.20", customEngine));
+  await host.runAttempt(async () => {
+    const loop = host.createLoop({ maxToolRounds: 30 });
+    await loop.beforeRound(0, signal());
+    await loop.close();
+    assert.equal(host.snapshot().processes.length, 0);
+    await assert.rejects(host.activate(staged.revision, staged.staged.digest, "drained"),
+      error => error.name === "ChatPluginActivationBlockedError" && error.activeAttempts === 1);
+    assert.equal(host.snapshot().active.digest, baseline);
+    assert.equal(fs.existsSync(path.join(root, "state", "selection.json")), false);
+    const followup = host.createLoop({ maxToolRounds: 30 });
+    await followup.beforeRound(1, signal());
+    assert.equal(followup.summarizing, false);
+    await followup.close();
+  });
+  await host.activate(staged.revision, staged.staged.digest, "drained");
+  assert.equal(host.snapshot().active.digest, staged.staged.digest);
+});
+
+test("drained activation refuses unscoped engine resources and rechecks after waiting for selection lock", async t => {
+  const { root, host, candidate } = fixture(t);
+  const baseline = host.snapshot().active.digest;
+  const staged = await host.stage(candidate("1.0.21", customEngine));
+  const loop = host.createLoop({ maxToolRounds: 30 });
+  await loop.beforeRound(0, signal());
+  await assert.rejects(host.activate(staged.revision, staged.staged.digest, "drained"),
+    error => error.name === "ChatPluginActivationBlockedError" && error.activeRequests === 1);
+  assert.equal(host.snapshot().active.digest, baseline);
+  await loop.close();
+  const resource = host.createResource("convergence-start", "convergence-close", "",
+    async () => { throw Error("unexpected host callback"); });
+  try {
+    await assert.rejects(host.activate(staged.revision, staged.staged.digest, "drained"),
+      error => error.name === "ChatPluginActivationBlockedError" && error.engineResources === 1);
+    assert.equal(host.snapshot().active.digest, baseline);
+  } finally { await resource.close(); }
+  const { withCrossProcessLockRejectAbandoned } = require(path.join(compiledRoot, "runtime/cross-process-lock"));
+  let releaseLock, enteredLock;
+  const entered = new Promise(resolve => { enteredLock = resolve; });
+  const lockGate = new Promise(resolve => { releaseLock = resolve; });
+  const holding = withCrossProcessLockRejectAbandoned(path.join(root, "state", "selection.lock"),
+    "test activation race", 2000, async () => { enteredLock(); await lockGate; });
+  await entered;
+  const switching = host.activate(staged.revision, staged.staged.digest, "drained");
+  let releaseAttempt;
+  const attemptGate = new Promise(resolve => { releaseAttempt = resolve; });
+  const attempt = host.runAttempt(async () => {
+    releaseLock();
+    await attemptGate;
+  });
+  try {
+    await assert.rejects(switching, error => error.name === "ChatPluginActivationBlockedError" && error.activeAttempts === 1);
+    assert.equal(host.snapshot().active.digest, baseline);
+  } finally {
+    releaseLock(); releaseAttempt();
+    await holding; await attempt;
+  }
+  await host.activate(staged.revision, staged.staged.digest, "drained");
+  assert.equal(host.snapshot().active.digest, staged.staged.digest);
+});
+
+test("drained selection waiting for a lock cannot publish after authority revocation", async t => {
+  const { root, host, candidate, revoke } = fixture(t);
+  const staged = await host.stage(candidate("1.0.24"));
+  const baseline = host.snapshot().active.digest;
+  const { withCrossProcessLockRejectAbandoned } = require(path.join(compiledRoot, "runtime/cross-process-lock"));
+  let entered, release;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const barrier = new Promise(resolve => { release = resolve; });
+  const holder = withCrossProcessLockRejectAbandoned(path.join(root, "state", "selection.lock"),
+    "test revoked activation", 2000, async () => { entered(); await barrier; });
+  await ready;
+  const activation = host.activate(staged.revision, staged.staged.digest, "drained");
+  revoke();
+  release();
+  await holder;
+  await assert.rejects(activation, error => error.name === "ChatPluginActivationBlockedError" && /authority/.test(error.detail));
+  assert.equal(host.snapshot().active.digest, baseline);
+  assert.equal(fs.existsSync(path.join(root, "state", "selection.json")), false);
 });
 
 test("two window authorities cannot silently overwrite each other's selection", async t => {

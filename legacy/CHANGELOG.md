@@ -5,6 +5,170 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Prepare extension 5.0.50 / Core 3.0.14: isolate cancelled external joins only before relay publication. Preserve durable participant admission, finish owner-controlled startup, prove and perform owned backend drain, and audit the unpublished cancellation without inferring process drain or replaying requests. Keep native/reserved/background participants, uncertain startup, failed drain and failed audit fail-closed, including disconnection during background participant admission. An already inhibited owner still requires separately reviewed offline recovery.
+
+- Preserve externally appended canonical tasks and their monotonic queue sequence while an active Chat saves streaming output. Continue rejecting unrelated concurrent edits and sequence rollback instead of overwriting newer persisted state.
+
+- Keep public MCP health and participant observations free of synchronous flock-holder spawning and profile-lock writes. Check the original issued profile, Root, session and fence on every observation, while retaining locked, durable Host admission at owner startup and before every business dispatch. Observation is not a write authorization.
+
+- Prepare extension 5.0.48: serve the Papers page's automatic facet and group reads from the canonical account owner, preserving the original response shapes. Restore original Copy Path and owner-resolved Note/Skill/Paper/Script quick-open commands, and route environment navigation to the real dashboard with its selected registration. Add a real installed native-navigation qualification with isolated account review, nested/empty/uncategorized folders, original Note/Skill/Paper opening, refresh, original path controls, environment selection and same-owner window reopening; fail on presentation errors rather than treating readable detail content alone as success.
+
+- Prepare extension 5.0.47 / Core 3.0.12: restore account-native stable MCP provider registration and the original start command through an owner-issued, reviewed launch definition. Preserve manual registration, Root and read-only scope; give newly generated legacy launchers explicit session-migration instructions. Retain the live relay only for verified temporary freshness refusals with no unknown effects, and cache Python digests against exact executable stat signatures rather than rehashing unchanged binaries on every probe. Source/package qualification, live owner upgrade and existing-conversation acceptance remain separate checks.
+
+- Add separately confirmed offline recovery of an exact published canonical runtime selection. Require dead producers, settled operation evidence and unchanged business pins; retain original journal bytes and rollback candidates, publish an audited `recovered` state rather than a fictional clean exit, and reject switching, changed audits and UNKNOWN work.
+
+- Restore account-native module/category/content navigation through canonical owner IPC, stable item identities, refresh and exact original open-item commands with ready-time buffering. Add canonical Paper inventory/detail reads. Full original application parity and installed-extension acceptance remain separate work; exposing readable Papers does not imply paper-edit support.
+
+- Isolate a proved-dead, strictly idle external MCP participant by blocking its admission, actually draining its backends and durably auditing abnormal membership retirement. Preserve global inhibition for native-window crashes, background work, pending writes, UNKNOWN work, unverifiable process identities and failed drain/audit. This does not clear an already inhibited owner or replay accepted work.
+
+- Qualify installed 5.0.44 / Core 3.0.9 full MCP recovery through the frozen entry and restore the existing Copilot conversation through the supported single-server SDK configuration replacement. Verify the original conversation again after removing the temporary recovery extension. Document synchronized-definition precedence and the distinction between persistent registration, session reconnection and backend generation switching; retain the independently prepared 5.0.43 business generation rather than misreporting its version.
+
+- Prepare extension 5.0.44 / Core 3.0.9: reject unresolved owner/cold/Original MCP custody during account preflight, before creating a native profile or business services. Preserve marker bytes and repeat admission checks under the original guard; emit the specific `UNRESOLVED_MCP_CUSTODY` startup diagnostic. Verify full-MCP recovery from a fixture-only blocker, retained-kernel account Harness execution and integrated Python/SQLite Chat Memory.
+
+- Prepare extension 5.0.43 / Core 3.0.8: support bounded long-lived native recovery journals (32,768 records and 1,024 explicitly reviewed UNKNOWNs), preserve every completed pair and original record, and enforce the archive receipt's readback byte limit before publication. Keep live-producer refusal, exact per-operation risk review, genuine locks and no replay.
+
+- Prepare extension 5.0.42 / Core 3.0.7 for the permanent single-series runtime lifecycle. Replace migration-era product labels with PKM MCP while preserving historical identifiers. Source qualification, installed-owner admission and native upgrade/rollback approval remain distinct release checks.
+
+- Add a frozen private Linux MCP transport entry and content-addressed verified runtime retention independent of extension installation paths. Keep full-catalog owner admission, scoped reconnect, generation ACK and no-replay/UNKNOWN behavior; move controller artifact checks before native profile registration. Source qualification and account-managed full-MCP admission remain separate from deployment.
+
+- Retain newly reviewed account kernels and dependencies in private content-addressed artifacts with an explicit kernel ABI. Execute and cleanly restart the exact reviewed runtime after installation removal; reject changed retained bytes without selecting installed code. Preserve historical payload interpretation and independent clean-stop/domain-drain requirements for kernel replacement.
+
+- Add explicit stopped/drained native preparation of genuine managed MCP generations with reviewed Python and installed application selection. Share the actual producer without a VS Code impersonation; write managed artifacts only, without Root action-settings changes, installs, service startup or public access grants. Refuse unprepared directories during account MCP review.
+
+- Prepare extension 5.0.41 / Core 3.0.6: retire stale session-bound Browser endpoints into the exact rebind audit and validate endpoints before native profile registration. Add separately acknowledged archived dead-owner UNKNOWN abandonment for metadata-only rebinding, without fabricating completion, replaying work or relaxing fresh-session, secret or development-tree guards. Document private Linux installation permissions and actual installed-controller verification.
+
+- Prepare extension 5.0.40 / Core 3.0.5 with separately authorized session-metadata-only recovery. Preserve the full-offline default, exact UNKNOWN reviews, original admission and kernel locks, and matching explicit account rebind scope. Honor genuine completion for live native profiles without exempting unrelated incomplete work. Metadata repair never establishes Root quiescence, historical completion or cutover; installation and live MCP acceptance remain separate.
+
+- Prepare extension 5.0.39 / Core 3.0.4 with explicit persistent `/manager` policy and audited Linux native recovery. Require exact UNKNOWN disposition, genuine offline inspection, preserved journals and independently completed account profiles for reviewed fresh-session rebinding. Refuse inherited development-tree execution or secret-store authority. Source/package qualification does not imply installation, live recovery or cutover.
+
+- Complete opted-in task-tree custody across captured HTTP/native/SDK requests, settled history, reviewed local processes and authenticated Portal execution. Add original-producer stopped checkpoints, one-use owner-private restore seals and linked new attempts without tool replay. Expose exact model/checkpoint/restore selectors through authenticated owner, browser and operator CLI controls. Preserve unresolved remote reservations and require independent acceptance; opaque SDK checkpoints and retained-process migration remain refused.
+
+- Add the approved account-owned Development map with four filters, arbitrary-depth Note hierarchy authoring, source-drift/error handling and real evidence details. Bind Manager dispatch to the canonical Queue, add raw nested child-effect custody and finite filesystem/canonical worker paths, and provide stopped/drained reviewed CLI opt-in plus authenticated owner control. Qualify genuine Chromium and operator/HTTP/restart flows.
+
+- Share one fresh operation-scoped Note census through task-ledger persistence, preserving exact source cross-checks without quadratic full rescans or dispatch-long locks. Qualify real account registry corruption/replacement, mode-change refusal, unresolved-attempt restart and in-flight specification drift; expose task-tree admission errors in account status. Production throughput and live rollout remain separate qualification.
+
+- Add development-task authority contracts, a cross-process execution ledger, owner-private Harness binding, a stable-identity Note definition adapter and four backend tree projections. Preserve real task status while retaining ancestor context and failed-attempt history; reject incomplete/ambiguous sources and expose unregistered or changed definitions. Restore account enforcement from persisted opt-in; unsupported execution paths remain gated.
+
+- Fence canonical queue scheduler transitions to the pre-authorization Chat revision under the storage lock, reject paused claims and preserve claimed/attempted task inputs against edits. Stale admission fails explicitly without dispatch or a fabricated terminal outcome; unreviewed execution remains gated.
+
+- Qualify the integrated backend/runtime with 400 passing tests, HTTP/native/SDK transports and private packaging. Cover repeated singleton idle browser handoff, clean reload/restart, admitted canonical queue control forwarding and bounded task-local context summaries with actual native auxiliary settlement custody. Production queue execution, long-term Memory promotion and live rollout remain unavailable; UI proposals require browser review and user approval.
+
+- Implement owner-private singleton idle plain-browser cutover through genuine production-document adoption, exactly-once UI restore, held-permit controller/queue publication and durable finalization after actual role/source-retirement/health evidence. Preserve prepublication recovery and postpublication denial. Public CLI, reload/repeated handoff, restart qualification, native/multiple/running migration and live rollout remain unavailable.
+
+- Separate new UI custody leases into a stable-owner durable lifetime and add narrowly authenticated source-document retirement with genuine tombstone/transport evidence. Preserve historical uncertainty and startup denial; source retirement alone does not publish or adopt a successor, and attached activation remains disabled.
+
+- Separate generation publication from one-use durable finalization and retain denial on uncertain journal inspection. Track the full UI result/resume/recovery-retirement acknowledgment chain so zero local pending work cannot precede validated retirement. Preserve detached publication compatibility; production-document adoption remains unresolved, so no attached cutover is enabled.
+
+- Add reviewed receive-only cross-generation UI custody restoration into genuine candidate DOM, with one-use private capture export, current-policy draft/caret/focus/reading checks and finite application evidence. Keep candidate read-only, original recovery usable and uncertainty denied; production-role adoption and attached activation remain unavailable.
+
+- Integrate genuine reviewed candidate Chat HTML/main/library/CSS into independently authenticated, cookie-host-separated read-only staging with one-use source initialization, finite DOM application and challenged observed cleanup. Preserve old controller/queue authority; cross-generation UI restoration, native candidates and activation remain disabled.
+
+- Separate genuine Chat HTML/main/library presentation-only boot and plain-text rendering from persistence and automatic business effects through an explicitly owner-enabled guarded mode. Keep finite failure and normal live behavior; authenticated candidate DOM transport remains a separate prerequisite.
+
+- Add an owner-private candidate plain-text producer bridge with reviewed script execution in an opaque Worker, trusted finite DOM rendering and independent browser custody. This does not run candidate HTML/library/original Chat DOM or prove editor compatibility; native candidate support and cross-generation activation remain unavailable.
+
+- Add an in-process owner-only closed-world presentation staging barrier with complete registration census, fenced admission, one-use live custody validation and awaited resume/recovery retirement. Unknown/drifting membership retains denial. Add reviewed finite Chat-navigation evidence and ordered negotiated browser admissions; candidate-generation rendering and attached activation remain disabled.
+
+- Add optional one-use private UI capture transfer to independently authenticated same-generation documents, with actual draft/caret/focus/paused-reading restoration and edit/layout/policy refusal. Preserve source recovery and destination business fencing; partial writes do not imply rollback. Cross-generation/all-frame publication and attached activation remain disabled.
+
+- Add a bounded optional same-document UI freeze/capture/resume prerequisite with private drafts/caret/reading snapshots, strict primitive schemas and actual DOM/delivery checks. Pre-reserved one-use UI-only recovery preserves current input policy and changed data after rejected/uncertain/lost results; business remains fenced and original unknown remains denied. Fresh-document restore, full UI-source coverage and attached activation remain disabled.
+
+- Add one-use, issuer-local native public request-end evidence bound to the genuine adapter, original request and exact response. Preserve caller-vs-underlying settlement and fail closed on cancellation, limits, substitution and counterfeit claims. This is not provider-stop/hidden-nontruncation, serialized bridge authority, terminal actor support or migration safety.
+
+- Add optional correlated pick/message dialog application: owner-issued nonreplaceable controls, tracked native interaction with private proof, and actual browser close/cleanup plus known reply-handler settlement. Preserve exact fenced receipt authority, old UI and uncertainty; correct metadata-before-script negotiation ordering. Input/editor/other controls and attached handoff remain unsupported.
+
+- Add optional owner-sealed successful HTTP terminal-text checkpoints, binding exact origin/final metadata and fresh authoritative publication coverage after actual stop/handler settlement. Await known owner journal acceptance and real old-work/replacement rendering; preserve audit and uncertainty. Native/SDK and uncertified later metadata remain excluded; attached handoff stays disabled.
+
+- Add optional canonical public-text cursor/coverage using exact UTF-16LE hashes, owner-issued bounded relations and real inline DOM application. Preserve old UI and exclude generic/metadata/multi-section/deferred sources. Finalization/metadata changes still invalidate unresolved coverage; host-control application and attached handoff remain incomplete.
+
+- Add optional owner-issued replacement for proven complete state projections, binding exact revisions/hashes and requiring old finite-work settlement plus replacement application. Track resolved-by-replacement separately from original application and retain unsupported audit; pending/unknown admission remains durable. Partial/deferred/null snapshots, failures, deltas, commands, host effects and closed/uncertain frames cannot reconcile. Attached handoff remains disabled.
+
+- Support owner-approved finite state/delta application using a hash-pinned optional UI declaration and actual font/image/retrieval/layout/trusted-scrollend producers. Preserve older artifacts and reading/smooth-scroll UX; failures, missing APIs and superseded work never manufacture readiness. Supersession reconciliation, host-control application and attached handoff remain unsupported.
+
+- Track publication/document-bound rich rendering, actual coalesced delta batches, activity/layout callbacks and cached pending work. Await negotiated KaTeX script/CSS and Mermaid rendering/insertion/cleanup; fence stale content writes. Chromium covers held work and failures. Final font/image/retrieval/smooth-scroll layout remains unproven, so state/delta application receipts and attached cutover remain unsupported.
+
+- Add opt-in owner/generation-bound presentation frame receipts, with ordered handler-settlement receipts, tracked native delivery and authenticated contiguous barriers using existing lifecycle uncertainty. Preserve old UI/ABI and reject stale identities or caller high-water claims. Chromium proves only the supported `modelPickerClosed` DOM application; state/rich/delta/host-control application and attached cutover remain unsupported.
+
+- Support external-generation native Chat attach/detach after verified idle publication, delivering only approved captured UI bytes through nonce-bound DOM elements. Preserve restrictive CSP and bundled/shared routing; reject stale async bindings and invalid or mutated assets. Block activation for attached/pending presentations and close for pending/active/uncertain work, while preserving clean-close disposal of idle attached views. Persistent Chromium acceptance verifies scripts, CSS, UI events and rejection of unnonced code. Active-presentation cutover and running-task migration remain unsupported.
+
+- Add verified idle external Chat generation staging/publication through account RPC and operator CLI, with canonical queue rebinding and captured-buffer browser assets. Preserve the accepting owner/history and bundled payload pins; restore admission on pre-publication failure and retain durable post-publication uncertainty. Isolated production-account-entry acceptance passes; active presentations, external native presentation, managed-resource retirement and running-task migration remain unsupported.
+
+- Add reversible Chat controller-retirement preparation using the shared lifecycle journal, with completion-callback and controller-work tracking. Preserve the accepting authority owner and history; pending notifications, process evidence and unknown receipts prevent unsafe retirement. Verify artifact V2 behavior in the same PID. Managed resource retirement, external-generation publication, queue rebinding and production reload-free activation remain unsupported.
+
+- Add a separately gated native Language Model public-context continuation slice with exact images, call identities, round/loop evidence and configured model/budget bindings. Require a branded native adapter binding without importing Host modules into shared dispatch/engine. Preserve explicit suspension and reject forged/provider-incompatible restoration; SDK-managed session restore and outer safe-migration proofs remain unsupported.
+
+- Persist owner-bound plugin admission/unknown receipts so restart, corrupt journals and failed publication cannot silently authorize drained activation. Retain existing pinned selection compatibility; receipt reconciliation and global effect settlement are not implemented.
+
+- Extract portable/account Chat controller construction into an independently versioned, verified same-process runtime artifact with its own UI and explicit kernel ABI. Preserve existing engine/UI bundles and whole account payload fences; map the exact artifact UI root into native account presentation. Full thin-core extraction, reload-free activation and durable live migration remain pending.
+
+- Add bounded exact loop checkpoint/restore and HTTP transport continuation with retained messages, call identities and inference rounds. Preserve loop evidence and limits; reject changed bindings, incomplete batches and native/SDK substitution. Explicit suspension is not task completion or external-effect quiescence. Add a shared plugin admission/activation gate; full runtime extraction and durable safe migration remain separate gates.
+
+- Begin the full Chat plugin hot-update workstream with explicit engine/UI coverage and unsupported running-task migration diagnostics. Operator activation/rollback and isolated development refresh now require drained plugin attempts/resources, checked inside the selection lock; blocked updates never change selection or replay work. Existing internal pinned-attempt activation remains compatible. Full runtime extraction and safe-boundary migration are not yet implemented.
+
+- Expose a private account-owner canonical queue port through the existing Chat facade. Reuse one controller, reject runtime replacement, recheck custody/trust after writer admission and retain account ownership across browser detach. Missing execution runtimes remain explicit; this does not enable full production continuation.
+
+- Retire only exact queued worker callbacks on explicit terminal acknowledgement, persist acknowledgement before releasing quota and suppress redelivery after restart. Preserve peer messages, other attempts and unread automatic completion results.
+
+- Expose native model dispatch settlement separately from caller cancellation, retaining existing Stop behavior and explicit failed transport outcomes. Adapter settlement alone does not certify remote effects or safe task preemption.
+
+- Keep exact terminal worker failures readable when preflight produced no assistant result. Return explicit unavailable-result/unknown-effect diagnostics without borrowing another attempt, while retaining strict readiness and saved-version acceptance checks.
+
+- Defer oversized saved retrieval/budget diagnostics from Chat state updates. Keep stored evidence unchanged and load full diagnostics explicitly through correlated hash-pinned pages; calculate history page admission from the smaller presentation instead of admitting a multi-megabyte first record.
+
+- Add an optional local UI-host Caffeinate companion with Off, any-working-Chat, infinite-within-VS-Code and selected-Chat modes. Selected protection cascades through current controlled descendants. Preserve protection with an explicit unknown status after disconnect; bounded identity/status snapshots never contain Chat messages. OS acquisition failures remain visible.
+
+- Reply to native and browser Chat health probes before Host writer admission, targeting only the originating view. Keep business actions gated and report delivery errors; this does not mask an event-loop or disk stall.
+
+- Bound large `session_info` diagnostics with explicit section hashes and exact UTF-16 detail paging instead of oversized tool failures. Preserve full stored goals/acceptance and reject stale detail ranges; distinguish missing checkpoints from invalid cursors.
+
+- Deduplicate identical Chat error notifications within the same attempt and action while retaining every inline/log failure. Report the correct read/mutation capability entry point without automatically executing a rejected operation.
+
+- Pause Activity auto-follow when keyboard focus enters a historical interactive row, preserving its reading anchor and expanded detail during new model events.
+
+- Explicitly keep ordinary Chat inputs on the legacy execution queue until the production canonical continuation adapter is available. Canonical Backend admission remains separate; existing canonical tasks are never downgraded or consumed by legacy send.
+
+- Preserve an unfinished objective on explicit recovery after a Host reload when both recorded execution contexts validate and their account/workspace/trust scope and permission mode are unchanged. Reset acceptance evidence and reject implicit callbacks, delegated messages or changed contexts.
+
+- Let ordinary manager follow-ups yield to already-running workers or queued callbacks, just like worker-event turns. Keep the objective open without falsely interrupting coordination and disabling later completion wakeups.
+
+- Apply provider metadata count limits per native model response rather than cumulatively across a long task. Preserve the existing per-part byte limit and per-response count cap without creating an implicit 64-round task ceiling.
+
+- Give assigned existing worker Chats the same durable peer-message inbox as temporary workers while their activity is active. Drain queued messages before releasing the binding, then remove assignment-owned inbox state so reuse does not create permanent tree ownership.
+
+- Bound initial Chat history rendering to the latest 40 loaded messages, loading older local records in batches through the existing history entry point. Preserve drafts, reading anchors, running controls and stale-response fencing across switches.
+
+- Add canonical task-queue persistence contracts for Root-scoped Agent identity, priority/FIFO, fenced checkpoints, terminal outcomes and durable inbox/outbox dedupe. Recheck the highest-priority ready task inside the atomic claim; these storage contracts alone do not enable Backend scheduling or editor-closed provider execution.
+
+- Give concurrently dispatched Chats independent plugin-attempt ownership, so a manager finishing its dispatch cannot close a worker's engine resources. Keep nested inference within the same Chat pinned to its original generation.
+
+- Distinguish sibling-batch scope conflicts from active reservations, naming the conflicting declarations and confirming rejection before dispatch. Invalid new batches can be corrected without falsely waiting for an unrelated old handoff.
+
+- Keep Worker and Delegated Chat overviews collapsed and one-line by default, remove duplicate current-manager cards and large worker avatars, and retain expanded worker rows and keyboard focus across status refreshes. Full tasks, evidence and actions remain in disclosures.
+
+- Preserve Activity reading anchors by populating elapsed labels before DOM reconciliation, rather than measuring temporarily shortened rows. Reuse unchanged worker histories with file-stamp invalidation, and show a newly selected Chat title before its history arrives.
+
+- Let queued plugin IPC replies settle before declaring a cleanup timeout after a busy Host stalls. Close all attempt-owned resources, fence detached continuations from closed attempts, and allow a new explicit attempt to replace a failed engine without replaying pinned work or dropping a newer engine.
+
+- Prevent false worker-capability blockers in compact Chat: explain AND search and pagination, suggest separate enabled exact-name queries after empty multi-tool searches, expose current worker capability IDs in Session information, and include orchestration guidance for default-enabled tools without changing permissions.
+
+- Check existing workers' goal contexts before reserving activities and again after approval waits. Reject incompatible continuations without leaking a failed assignment or write scope; document explicit new-task assignment while preserving earlier goals and permissions.
+
+- Include bounded exact current source-input identities when a work report is rejected, so a manager can correct copied or stale IDs without guessing or dropping newer requirements.
+
+- Capture the preceding automatic Profile-learning job before deferred Host writer admission, and keep a rejected admission from poisoning later jobs while preserving its error notification. Cover both delayed admission and rejection recovery.
+
+- Put provider-reported Auto models first in shared native discovery, including real-acceptance model pickers and agent catalogs; preserve the relative order of other models and never change the selected model.
+
+- Preserve native Copilot Auto routing after tool-only responses with a budgeted, transport-only continuation of the existing request. Keep tool results and call IDs intact, leave specific-model/SDK formats unchanged, and retain explicit provider failures without replay.
+
+- Retain the reviewed account Browser's loopback address across clean owner restarts and payload upgrades, rotating access tokens independently and refusing occupied ports instead of moving the bookmark. Keep standalone startup explicit; this does not enable boot auto-start or complete business-host cutover.
+
+- Include concrete VS Code startup, reconnect, update/reload and supported Copilot CLI registration steps when MCP relay admission is missing. Keep the error fail-closed, avoid credential disclosure, and direct agents away from token or lock-file workarounds.
+
+- Rename browser connection choices to Local Access and Local Network Access. Let network users select an adapter and access PKM by hostname; require that name to match a current address on the selected adapter, preserving encrypted access and explicit certificate setup.
+
+- Keep browser PKM, Chat and Applications in lazy, persistent workspace tabs rather than replacing pages. Preserve drafts, reading position, cursor selection and background Chat streaming across switches. Fix authenticated Codicon font fingerprints and browser prompt button sizing. Explain backend connection failures without unrelated model/account advice, and publish native MCP relay definitions only after verified admission.
+
 - Route PKM Chat managed-tool discovery through the explicitly selected v5 gateway, verifying the actual original business identity and preserving per-Chat tool selection, conservative approvals, cancellation and no-replay behavior.
 
 - Give concurrent native discovery and agent MCP clients independent supervised sessions instead of rejecting the second connection with EPIPE. Verify each selected runtime before business dispatch and drain all owned sessions before a switch; preserve request-ID isolation, pending writes and explicit uncertain outcomes.

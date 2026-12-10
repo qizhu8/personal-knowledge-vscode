@@ -1,0 +1,50 @@
+{
+  "name": "pkm-caffeinate",
+  "displayName": "PKM Caffeinate",
+  "description": "Local, task-aware sleep inhibition for PKM Chat, including Remote SSH.",
+  "version": "0.1.0",
+  "publisher": "Uone",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/qizhu8/personal-knowledge-vscode" },
+  "engines": { "vscode": "^1.90.0" },
+  "extensionKind": ["ui"],
+  "main": "./extension.cjs",
+  "files": ["extension.cjs", "policy.cjs", "power.cjs", "README.md", "LICENSE"],
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "personalKnowledge.caffeinate.configure", "title": "PKM: Caffeinate" },
+      { "command": "personalKnowledge.caffeinate.accept", "title": "PKM: Receive Caffeinate State" }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "personalKnowledge.caffeinate.accept", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "PKM Caffeinate (Local Computer)",
+      "properties": {
+        "pkmCaffeinate.mode": {
+          "type": "string",
+          "enum": ["off", "working", "infinite", "selected"],
+          "enumDescriptions": [
+            "Allow normal sleep.",
+            "Prevent idle sleep while any connected PKM Chat works.",
+            "Prevent idle sleep until disabled or VS Code exits.",
+            "Prevent idle sleep while selected Chats or their currently controlled descendants work."
+          ],
+          "default": "off",
+          "scope": "machine",
+          "description": "Applies to the local desktop computer, not a Remote SSH host. Does not guarantee protection against forced suspension or lid-close policies."
+        },
+        "pkmCaffeinate.selectedChats": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "machine",
+          "description": "Stable PKM Chat identities selected through PKM: Caffeinate. Current controlled descendants are included recursively."
+        }
+      }
+    }
+  }
+}

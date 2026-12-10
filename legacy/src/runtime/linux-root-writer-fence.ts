@@ -281,22 +281,39 @@ function releaseWriterLease(lease: WriterLease): void {
 
 /** Covers the full awaited operation, including nested synchronous writers. */
 export async function withLegacyLinuxRootWriterAsync<T>(root: string, action: () => Promise<T>, timeoutMs = 30_000): Promise<T> {
-  if (process.platform !== "linux") return action();
+  return withScopedLinuxRootWriterAsync(root, "shared", () => action(), timeoutMs);
+}
+
+/** Reentrant native maintenance scope; a shared lease can never be upgraded implicitly. */
+export async function withExclusiveLinuxRootWriterAsync<T>(root: string,
+  action: (fence: LinuxRootWriterFence) => Promise<T>, timeoutMs = 30_000): Promise<T> {
+  return withScopedLinuxRootWriterAsync(root, "exclusive", action, timeoutMs);
+}
+
+async function withScopedLinuxRootWriterAsync<T>(root: string, mode: "shared" | "exclusive",
+  action: (fence: LinuxRootWriterFence) => Promise<T>, timeoutMs: number): Promise<T> {
+  if (process.platform !== "linux") {
+    const fence = acquireLinuxRootWriterFence(root, mode, timeoutMs);
+    try { return await action(fence); } finally { fence.release(); }
+  }
   const parent = writerScope.getStore();
   if (parent) {
     if (!parent.open || path.resolve(root) !== parent.root) throw new Error("The legacy writer scope is no longer valid.");
+    if (mode === "exclusive" && parent.lease.fence.mode !== "exclusive")
+      throw new Error("A shared Root writer scope cannot be upgraded to exclusive maintenance.");
     parent.lease.fence.assertHeld();
     parent.lease.refs++;
     const nested = { ...parent, open: true };
-    try { return await writerScope.run(nested, action); }
+    try { return await writerScope.run(nested, () => action(parent.lease.fence)); }
     finally { nested.open = false; releaseWriterLease(parent.lease); }
   }
-  const fence = await acquireSharedFenceAsync(root, timeoutMs);
+  const fence = mode === "exclusive" ? acquireLinuxRootWriterFence(root, mode, timeoutMs)
+    : await acquireSharedFenceAsync(root, timeoutMs);
   const lease = { fence, refs: 1 };
   const scope = { root: fence.root, lease, open: true };
   try {
     assertLinuxRootStillLegacyWritable(root);
     fence.assertHeld();
-    return await writerScope.run(scope, action);
+    return await writerScope.run(scope, () => action(fence));
   } finally { scope.open = false; releaseWriterLease(lease); }
 }

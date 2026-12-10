@@ -11,6 +11,8 @@ import { ActionWorkbenchServer, createActionWorkbenchServer } from "../runtime/a
 import { AutomaticActionTrustAuthority, type AutomaticActionTrustRequest } from "../runtime/action-trust-authority";
 import { createActionArtifactDestinationPicker, createActionArtifactPicker } from "../runtime/action-artifact-picker";
 import { BaselineEventKind, recordBaselineEvent } from "../runtime/pkm-baseline";
+import { invokeCanonicalActionService } from "../runtime/action-service-client";
+import { renderActionWorkbenchPage, renderEmbeddedActionPage } from "../host/action-renderer";
 
 const actionMethods = new Set(["catalog", "module_sets", "load", "remove", "import", "export", "validate", "queue", "cancel_validation",
   "resume_validation", "select_implementation", "save_graph", "check_graph", "call", "run", "runs", "recover_runs", "cancel_run", "choices", "answer_choice",
@@ -81,31 +83,19 @@ async function actionServiceRequest(context: vscode.ExtensionContext, method: st
   const runtime = mcpRuntimeStatus();
   if (!runtime.healthy) throw new Error(runtime.error || "Configure the PKM Python runtime first.");
   const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const child = execFile(runtime.python, [path.join(context.extensionPath, "resources", "action_modules.py"), "--api", getStorePath()],
-      { timeout: ["qualification_execute", "qualification_prepare"].includes(method) ? 600000 : 30000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" } }, (error, stdout) => {
-        if (error) return reject(new Error(`Action service failed: ${error.message}`));
-        try {
-          const result = JSON.parse(stdout);
-          if (result.ok === false) reject(new Error(result.error || "Action request failed."));
-          else {
-            observeAction(context, method, result, Date.now() - started);
-            if (method === "catalog") {
-              const status = (action: { action_id: string; content_hash: string }) =>
-                automaticPreparationState.get(`${getStorePath()}:${action.action_id}:${action.content_hash}`);
-              for (const action of [...(result.actions || []), ...(result.pending_admissions || []), ...(result.proposals || [])]) {
-                action.preparation = status(action) || action.preparation || { state: "queued" };
-              }
-            }
-            if (method === "library_get" && result.action) {
-              result.action.preparation = automaticPreparationState.get(`${getStorePath()}:${result.action.action_id}:${result.action.content_hash}`) || result.action.preparation || { state: "queued" };
-            }
-            resolve(result);
-          }
-        } catch { reject(new Error("Action service returned invalid JSON.")); }
-      });
-    child.stdin?.end(JSON.stringify({ method, params }));
-  });
+  const result = await invokeCanonicalActionService({ extensionPath: context.extensionPath, root: getStorePath(),
+    python: runtime.python, method, params, environment: process.env,
+    timeout: ["qualification_execute", "qualification_prepare"].includes(method) ? 600000 : 30000 });
+  observeAction(context, method, result, Date.now() - started);
+  if (method === "catalog") {
+    const status = (action: { action_id: string; content_hash: string }) =>
+      automaticPreparationState.get(`${getStorePath()}:${action.action_id}:${action.content_hash}`);
+    for (const action of [...(result.actions || []), ...(result.pending_admissions || []), ...(result.proposals || [])])
+      action.preparation = status(action) || action.preparation || { state: "queued" };
+  }
+  if (method === "library_get" && result.action)
+    result.action.preparation = automaticPreparationState.get(`${getStorePath()}:${result.action.action_id}:${result.action.content_hash}`) || result.action.preparation || { state: "queued" };
+  return result;
 }
 
 export function initializeActionCommands(context: vscode.ExtensionContext): void {
@@ -482,17 +472,7 @@ export async function handleActionLibraryMessage(context: vscode.ExtensionContex
 
 export function renderEmbeddedActionLibrary(context: vscode.ExtensionContext, snapshot: unknown): string {
   checkActionAccess();
-  const nonce = randomBytes(24).toString("hex");
-  const knowledgeRoot = getStorePath();
-  const restored = snapshot && typeof snapshot === "object" && "knowledgeRoot" in snapshot && snapshot.knowledgeRoot === knowledgeRoot ? snapshot : {};
-  const state = JSON.stringify(restored).replace(/</g, "\\u003c");
-  const root = JSON.stringify(knowledgeRoot).replace(/</g, "\\u003c");
-  const bridge = `let embeddedState=${state};const acquireVsCodeApi=()=>({getState:()=>embeddedState,setState:value=>{embeddedState={...value,knowledgeRoot:${root}};parent.postMessage({channel:'pkm-actions',type:'state',state:embeddedState},'*');return embeddedState},postMessage:message=>parent.postMessage({channel:'pkm-actions',type:'request',message:{...message,knowledgeRoot:${root}}},'*')});
-window.addEventListener('message',event=>{if(event.source!==parent)return;if(event.data?.channel==='pkm-actions-control'&&event.data.command==='snapshot')parent.postMessage({channel:'pkm-actions',type:'snapshot',state:embeddedState},'*');if(event.data?.channel==='pkm-actions-theme'){for(const [name,value]of Object.entries(event.data.variables||{}))if(name.startsWith('--vscode-')&&typeof value==='string')document.documentElement.style.setProperty(name,value);document.documentElement.style.colorScheme=event.data.colorScheme==='light'?'light':'dark'}});
-`;
-  return fs.readFileSync(path.join(context.extensionPath, "resources", "action-library.html"), "utf8")
-    .replace("<head>", `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">`)
-    .replace(/<script>/g, `<script nonce="${nonce}">${bridge}`);
+  return renderEmbeddedActionPage(context.extensionPath, getStorePath(), "actionLibrary", snapshot);
 }
 
 const activeQualifications = new Set<string>();
@@ -913,19 +893,7 @@ export function openActionWorkbench(context: vscode.ExtensionContext, runId?: st
 }
 
 function actionWorkbenchHtml(webview: vscode.Webview, context: vscode.ExtensionContext, runId?: string, actionId?: string, library = false): string {
-  const nonce = randomBytes(24).toString("hex");
-  const font = fs.readFileSync(path.join(context.extensionPath, "dist", "webview", "codicon.ttf")).toString("base64");
-  const icons = fs.readFileSync(path.join(context.extensionPath, "dist", "webview", "codicon.css"), "utf8")
-    .replace(/url\(["']?\.\/codicon\.ttf[^)]*\)/, `url("data:font/ttf;base64,${font}")`);
-  let document = fs.readFileSync(path.join(context.extensionPath, "resources", "action-workbench.html"), "utf8");
-  if (library) document = document.replace("initialView=vscode?.getState()||null",
-    "initialView={...(vscode?.getState()||{}),libraryOpen:true}");
-  if (runId) document = document.replace("initialView=vscode?.getState()||null",
-    `initialView={...(vscode?.getState()||{}),currentRun:${JSON.stringify(runId)}}`);
-  else if (actionId) document = document.replace("initialView=vscode?.getState()||null",
-    `initialView={targetAction:${JSON.stringify(actionId)}}`);
-  return document.replace("<head>", `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';"><style>${icons}</style>`)
-    .replace(/<script>/g, `<script nonce="${nonce}">`);
+  return renderActionWorkbenchPage(context.extensionPath, runId, actionId, library);
 }
 
 export async function handleActionWorkbenchMessage(context: vscode.ExtensionContext, message: any, respond: (message: any) => unknown): Promise<void> {

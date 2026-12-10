@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import * as fs from "fs";
 import { createHash } from "crypto";
 import { configureChatToolLoopFactory, configureChatPluginAttemptScope } from "./api-chat-client";
 import { ChatPluginHost } from "./chat-plugin-host";
@@ -11,12 +12,28 @@ import { configureChatPluginUi, refreshChatPluginUi } from "./chat-plugin-ui";
 
 let host: ChatPluginHost | undefined;
 
+export async function refreshDevelopmentChatPlugin(context: vscode.ExtensionContext): Promise<void> {
+  if (![vscode.ExtensionMode.Development, vscode.ExtensionMode.Test].includes(context.extensionMode) || !process.env.PKM_BROWSER_DEVELOPMENT_NONCE || !host)
+    throw new Error("Chat development refresh requires the isolated source development host.");
+  const staged = await host.stage(path.join(context.extensionPath, "dist", "chat-plugin"));
+  if (!staged.staged) throw new Error("Chat development staging did not produce a verified candidate.");
+  await host.activate(staged.revision, staged.staged.digest, "drained");
+  refreshChatPluginUi();
+}
+
 export function registerChatPluginRuntime(context: vscode.ExtensionContext, trace: (message: string) => void): void {
   if (host) throw new Error("Chat plugin host is already registered.");
   const namespace = createHash("sha256").update(
     (vscode.workspace.workspaceFolders || []).map(folder => folder.uri.toString()).join("|")).digest("hex").slice(0, 16);
+  const build: unknown = JSON.parse(fs.readFileSync(path.join(context.extensionPath, "dist", "build-info.json"), "utf8"));
+  if (!build || typeof build !== "object" || !("schema" in build) || build.schema !== "pkm.extension-build/v1"
+    || !("files" in build) || !build.files || typeof build.files !== "object"
+    || Object.values(build.files).some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+    || !("buildId" in build) || build.buildId !== createHash("sha256").update(JSON.stringify(build.files)).digest("hex"))
+    throw new Error("Bundled Chat requires a verified extension build inventory.");
   const plugin = new ChatPluginHost({
     bundledRoot: path.join(context.extensionPath, "dist", "chat-plugin"),
+    bundledFiles: Object.fromEntries(Object.entries(build.files)),
     storage: path.join(context.globalStorageUri.fsPath, "chat-plugins", namespace),
     worker: path.join(context.extensionPath, "dist", "chat", "chat-plugin-worker.js"),
     isTrusted: () => vscode.workspace.isTrusted,
@@ -24,7 +41,7 @@ export function registerChatPluginRuntime(context: vscode.ExtensionContext, trac
   });
   host = plugin;
   configureChatToolLoopFactory(request => plugin.hasCurrentAttempt() ? plugin.createLoop(request) : new ChatToolLoopGuard(request));
-  configureChatPluginAttemptScope(work => plugin.runAttempt(work));
+  configureChatPluginAttemptScope((work, owner) => plugin.runAttempt(work, owner));
   configureChatContextFactory((messages, automatic, schema, signal) => plugin.hasCurrentAttempt()
     ? createPluginContextPlanner(plugin, messages, automatic, schema, signal) : new ChatContextPlanner(messages, automatic, schema));
   configureChatEngineProjection(async (evidence, maxBytes, signal, owner) => {
@@ -39,7 +56,8 @@ export function registerChatPluginRuntime(context: vscode.ExtensionContext, trac
     trace(`PKM Chat plugin status: ${JSON.stringify(status)}`);
     void vscode.window.showInformationMessage(`Chat plugin ${status.active.version} (${status.active.digest.slice(0, 12)}); ` +
       `${status.activeAttempts} active attempt(s), ${status.processes.length} engine process(es), ` +
-      `${status.processes.reduce((sum, item) => sum + item.activeRequests, 0)} pinned inference request(s). See the PKM log for details.`);
+      `${status.processes.reduce((sum, item) => sum + item.activeRequests, 0)} pinned inference request(s). ` +
+      `Engine/UI coverage only; running-task migration is not implemented. See the PKM log for details.`);
     return status;
   };
   const activate = async (rollback = false) => {
@@ -47,9 +65,9 @@ export function registerChatPluginRuntime(context: vscode.ExtensionContext, trac
     if (!candidate) throw new Error(rollback ? "No previous Chat plugin to roll back to." : "Stage a verified Chat plugin first.");
     const approved = await vscode.window.showWarningMessage(
       `${rollback ? "Roll back" : "Activate"} Chat plugin ${candidate.version}?`, { modal: true,
-        detail: `Digest: ${candidate.digest}\nNew inference requests use this version. Running requests stay pinned. Data, permissions and tool history are not replayed or rolled back. The UI will refresh; saved Chat history remains intact.` }, "Activate");
+        detail: `Digest: ${candidate.digest}\nActivation requires drained plugin attempts and resources. Active work blocks switching; nothing will be cancelled or replayed. This updates engine/UI only, not the complete Chat runtime. Running-task migration is not implemented. Data, permissions and tool history are not rolled back.` }, "Activate");
     if (approved !== "Activate") return;
-    const status = await plugin.activate(before.revision, candidate.digest);
+    const status = await plugin.activate(before.revision, candidate.digest, "drained");
     refreshChatPluginUi();
     return status;
   };

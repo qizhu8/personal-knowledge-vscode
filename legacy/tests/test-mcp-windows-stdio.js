@@ -83,7 +83,7 @@ const instructionSandbox = {
   managedMcpServerDirectory: () => '/account/knowledge/mcp-server',
   mcpRuntimePythonPath: () => '/account/runtime/bin/python',
   chatMcpStatus: () => ({ serverPath:'/account/knowledge/mcp-server/chat-server.py' }),
-  mcpStdioCommand, path, UNIFIED_MCP_VERSION: 'fixture',
+  mcpStdioCommand, path, process, UNIFIED_MCP_VERSION: 'fixture',
 };
 require('vm').runInNewContext(ts.transpileModule(instructionFunction.getText(mcpSourceFile), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -101,12 +101,13 @@ assert.doesNotMatch(manualInstruction, /merge the same entry|Please register.*Ag
 assert.match(manualInstruction, /explicitly selected registration owner/);
 assert.doesNotMatch(manualInstruction, /This client does not expose/,
   'a selected manual owner must not be misreported as missing provider support');
-assert.strictEqual((mcpSource.match(/mcpStdioCommand\(/g) || []).length, 6, 'every MCP registration and instruction surface, including generation reuse, must use the Windows-safe launcher');
+const generationSource = fs.readFileSync(path.join(root, "src/mcp/mcp-generation-files.ts"), "utf8");
+assert.strictEqual(((mcpSource + generationSource).match(/mcpStdioCommand\(/g) || []).length, 6, 'every MCP registration and instruction surface, including generation reuse, must use the Windows-safe launcher');
 assert.match(mcpSource, /configSnippet: JSON\.stringify\(\{ servers: \{ pkm: \{ type: "stdio", \.\.\.launch \} \} \}/,
   'reusing a managed generation must retain the launcher environment rather than dropping its signed-host configuration');
 assert.match(mcpSource, /env:\s*launch\.env/,
   'native MCP definition data must carry the signed-host environment');
-assert.strictEqual((mcpSource.match(/\.\.\.\(launch\.env \? \{ env: launch\.env \} : \{\}\)/g) || []).length, 4,
+assert.strictEqual(((mcpSource + generationSource).match(/\.\.\.\(launch\.env \? \{ env: launch\.env \} : \{\}\)/g) || []).length, 4,
   'every JSON registry and instruction surface must carry ELECTRON_RUN_AS_NODE');
 const extensionSource = fs.readFileSync(path.join(root, 'src/extension.ts'), 'utf8');
 assert.doesNotMatch(extensionSource, /mcpInstallInstruction:|agencyInstallInstruction:/,
@@ -117,7 +118,7 @@ assert.doesNotMatch(panelSource, /mcp-agency-registration|agency-install-code|co
 assert.match(panelSource, /id="mcp-account-registration"/);
 assert.doesNotMatch(panelSource, /mcpInstallInstruction|copyMcpInstructions|mcp-install-code|pkmSkillInject/,
   'the retired Inject and installation prompt controls must not remain reachable');
-assert.match(panelSource, /accountBinding\?\.registrationOwner === 'manual-user' \? '<button[^]*?onclick="copyCfg\(\)"/,
+assert.match(panelSource, /!data\?\.nativeMcpProvider \|\| data\?\.accountBinding\?\.registrationOwner === 'manual-user' \? `<button[^]*?onclick="copyCfg\(\)"/,
   'native account registration must not offer a duplicate manual configuration action');
 const packageManifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 assert(packageManifest.contributes.commands.some(command => command.command === 'personalKnowledge.startPkmMcp'),

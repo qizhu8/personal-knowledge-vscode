@@ -118,7 +118,8 @@ function executeTodoApi(name: string, input: unknown, actorId: string): Record<s
   if (name.startsWith("add_") && name!=="add_workitem_comment") {
     const supplied = record(args.item, "item");
     const story = name==="add_userstory";
-    if (!story && supplied.storyStatus!==undefined || story && supplied.parentId!==undefined) throw new Error("Only tasks take parentId; only Stories take storyStatus.");
+    if (!story && supplied.storyStatus!==undefined || story && supplied.parentId!==undefined && supplied.developmentKind===undefined)
+      throw new Error("Only tasks or enrolled Stories take parentId; only Stories take storyStatus.");
     return mutate({ action:"create", item:{ ...supplied, kind:story?"UserStory":"Task", state:"Planning", evidence:[] } });
   }
   if (!item) throw new Error("Work Item/User Story not found.");
@@ -135,8 +136,8 @@ function executeTodoApi(name: string, input: unknown, actorId: string): Record<s
     const allowed = [...detailFields, ...(storyApi?["storyStatus"]:[])];
     if (name!=="move_workitem" && Object.keys(fields).some(field=>!allowed.includes(field))) throw new Error("Use a dedicated operation for parent, ownership, state, result or audit.");
     for (const field of (args.clear_fields || []) as string[]) {
-      if (!["projectId", "dependsOn", "plannedStart", "plannedEnd", "links", "description", "icon", "collaboratorIds", "monitoring"].includes(field) || fields[field]!==undefined) throw new Error("clear_fields only removes optional metadata not present in patch.");
-      delete next[field as "projectId" | "dependsOn" | "plannedStart" | "plannedEnd" | "links" | "description" | "icon" | "collaboratorIds" | "monitoring"];
+      if (!["projectId", "dependsOn", "plannedStart", "plannedEnd", "links", "description", "icon", "collaboratorIds", "monitoring", "developmentKind"].includes(field) || fields[field]!==undefined) throw new Error("clear_fields only removes optional metadata not present in patch.");
+      delete next[field as "projectId" | "dependsOn" | "plannedStart" | "plannedEnd" | "links" | "description" | "icon" | "collaboratorIds" | "monitoring" | "developmentKind"];
     }
     const merged = { ...next, ...fields };
     if (name==="move_workitem" && args.story_id===undefined) delete merged.parentId;

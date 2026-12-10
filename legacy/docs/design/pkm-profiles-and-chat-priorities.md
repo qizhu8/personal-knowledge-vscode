@@ -16,6 +16,25 @@ The immediate goal is a Chat usable for real daily development: the user can
 understand execution without opening raw receipts, intervene safely, and
 inspect evidence afterwards. Opening a dashboard is not sufficient acceptance.
 
+### Remaining writing, synthesis and reuse acceptance
+
+As of 2026-12-05, Profile card storage and User fragment extraction do not
+establish a complete native asset-learning loop. Track the following separately
+from queue/runtime recovery:
+
+| Deliverable | Required acceptance |
+| --- | --- |
+| User requirement synthesis | Exact local human sources, revisions, target and applicability survive extraction; current corrections override recalled requirements. Derived fragments never silently edit accepted cards. |
+| Agent experience synthesis | Task execution evidence yields a candidate reusable method, focus or responsibility boundary, not an inferred biography or competence claim. Worker/tool/manager traffic must not become User Profile evidence. |
+| Asset acceptance | Candidate Profile/Skill/Action is distinguishable from an explicitly accepted asset. Show source, revision, scope and limitations; use existing authorized write paths rather than silently publishing private observations. |
+| Later reuse | Exercise a different applicable task and an unrelated negative task. The actual sent-context or Action receipt identifies the asset revision used; selection alone is not proof of reuse. |
+| Long-task lifecycle | Queued extraction can be cancelled before model admission, drains visibly, and subsequent authorized extraction still works. Restart, stale sources, malformed output and resource limits must not produce success-shaped results. |
+
+The focused fragment suite covers extraction, recall, source guards and learning
+queue behavior; synthetic model responses do not prove real-model abstraction
+quality or installed end-to-end reuse. Link failures and closure evidence in the
+[reliability register](../planning/CHAT_RELIABILITY_CASES.md).
+
 ## Separate concepts
 
 | Concept | Answers | Does not establish |

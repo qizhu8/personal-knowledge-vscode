@@ -8,6 +8,89 @@ const { themes, applyTheme } = require("./ui-theme-fixtures");
 const webview = path.join(process.env.PKM_ACTIVITY_EXTENSION_ROOT || path.join(__dirname, ".."), "dist", "webview");
 const chatWebview = process.env.PKM_ACTIVITY_WEBVIEW_ROOT || webview;
 
+test("Manager composer commands work without a model or valid inference budget and use backend readiness", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.settings.endpoint = ""; __state.settings.needsModelConnection = true;
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+    document.getElementById("window").value = "1";
+    __posts.length = 0;
+  });
+  await page.locator("#prompt").fill("/m");
+  assert.equal(await page.locator('[data-role-command="/manager"]').isVisible(), true);
+  assert.equal(await page.locator('[data-role-command="/normal"]').isVisible(), false);
+  await page.locator("#prompt").press("Tab");
+  assert.equal(await page.locator("#prompt").inputValue(), "/manager");
+  assert.equal(await page.locator("#send").isDisabled(), false);
+  await page.locator("#prompt").press("Enter");
+  await page.waitForFunction(() => __posts.some(post => post.type === "send"));
+  const command = await page.evaluate(() => __posts.find(post => post.type === "send"));
+  assert.equal(command.text, "/manager");
+  assert.equal(command.managerRevision, 0);
+  await page.evaluate(command => {
+    window.dispatchEvent(new MessageEvent("message", { data: { type: "sendAccepted", chatId: command.chatId, submissionId: command.submissionId } }));
+    __state.chat.managerSession = { mode: "manager", revision: 1 };
+    __state.manager = { projects: [{ projectId: "project-one", name: "Real project", enabled: true }], readiness: {
+      projectTree: false, sessionMemory: false, subagents: true, blockers: ["Bind a current Project Tree."] } };
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+    __posts.length = 0;
+  }, command);
+  assert.match(await page.locator("#manager-role").innerText(), /Manager.*unbound/);
+  assert.match(await page.locator("#manager-readiness").innerText(), /Tree: missing.*Session memory: missing/);
+  await page.locator("#manager-project").selectOption("project-one");
+  assert.equal(await page.evaluate(() => __posts.at(-1).type), "managerProject");
+  assert.equal(await page.evaluate(() => __posts.at(-1).managerRevision), 1);
+  await page.locator("#prompt").fill("Implement something");
+  assert.equal(await page.locator("#send").isDisabled(), true);
+  await page.locator("#prompt").fill("/normal");
+  assert.equal(await page.locator("#send").isDisabled(), false);
+  await page.evaluate(() => {
+    __state.busy = true;
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+  });
+  assert.equal(await page.locator("#send").isDisabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test("large saved diagnostics load only on explicit inspection, with correlated paging and visible stale errors", async t => {
+  const { page, errors } = await open(t, 390);
+  await page.evaluate(() => {
+    __state.chat.messages = [{ id: "deferred-activity", role: "assistant", status: "complete", content: "Retained answer",
+      deferredDiagnostics: { characters: 100, hash: "pinned-diagnostics" } }];
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+    __posts.length = 0;
+  });
+  assert.equal(await page.evaluate(() => __posts.filter(p => p.type === "messageDiagnostics").length), 0);
+  await page.locator("#memory").click();
+  await page.locator("#load-message-diagnostics").click();
+  const request = await page.evaluate(() => __posts.findLast(p => p.type === "messageDiagnostics"));
+  assert.equal(request.id, "deferred-activity");
+  const data = JSON.stringify({ budgetReceipts: [], invocationBudgets: [] });
+  await page.evaluate(({ request, data }) => {
+    const half = Math.floor(data.length / 2);
+    const response = { ...request, type: "messageDiagnostics", hash: request.contentHash,
+      content: data.slice(0, half), start: 0, end: half, total: data.length };
+    window.dispatchEvent(new MessageEvent("message", { data: { ...response, requestId: "stale-request" } }));
+    window.dispatchEvent(new MessageEvent("message", { data: response }));
+    const next = __posts.findLast(p => p.type === "messageDiagnostics");
+    window.__diagnosticNext = next;
+    window.dispatchEvent(new MessageEvent("message", { data: { ...response, start: half, end: data.length, content: data.slice(half) } }));
+  }, { request, data });
+  assert.equal(await page.evaluate(() => __diagnosticNext.params.start), Math.floor(data.length / 2));
+  assert.equal(await page.locator("#load-message-diagnostics").isVisible(), false);
+  await page.evaluate(() => {
+    __state.chat.messages[0].deferredDiagnostics.hash = "changed";
+    window.dispatchEvent(new MessageEvent("message", { data: __state }));
+  });
+  await page.locator("#load-message-diagnostics").click();
+  await page.evaluate(() => {
+    const request = __posts.findLast(p => p.type === "messageDiagnostics");
+    window.dispatchEvent(new MessageEvent("message", { data: { ...request, error: "Diagnostics changed. Refresh." } }));
+  });
+  assert.match(await page.locator("#error").innerText(), /Diagnostics changed/);
+  assert.deepEqual(errors, []);
+});
+
 test("Chat selection actions use compact accessible icon buttons without overlapping groups", async t => {
   const { page, errors } = await open(t, 320);
   await page.evaluate(() => {
@@ -910,6 +993,132 @@ test("Activity waits with the input wizard and resumes its working wizard withou
   assert.deepEqual(errors, []);
 });
 
+test("Chat hides empty worker chrome but reveals dispatch, warnings and real workers without changing execution", async t => {
+  const { page, errors } = await open(t, 320);
+  const workers = page.locator("#workers");
+  assert.equal(await workers.isVisible(), false);
+  assert.equal(await page.locator('#workflow-controls label[for="workflow-mode"]').count(), 0);
+  assert.equal(await page.getByRole("combobox", { name:"Workflow", exact:true }).isVisible(), true);
+  assert.equal(await page.locator("#persona-profiles").textContent(), "");
+  const before = await page.evaluate(() => __posts.length);
+  await page.evaluate(() => {
+    __state.chat.messages = [{ id:"dispatch", role:"assistant", status:"streaming", content:"",
+      toolCalls:[{ id:"spawn", name:"spawn_workers", status:"running", arguments:"{}" }] }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await workers.isVisible(), true);
+  assert.match(await page.locator("#workers-summary").innerText(), /Dispatching workers/);
+  await page.evaluate(() => {
+    __state.chat.messages = [];
+    __state.workerOverview = { rootChatId:__state.chat.id, nodes:[], warning:"Worker status unavailable" };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await workers.isVisible(), true);
+  assert.match(await page.locator("#workers-summary").innerText(), /Worker status unavailable/);
+  await page.evaluate(() => {
+    __state.workerOverview = { rootChatId:__state.chat.id, quota:4, maximum:8, activeWorkers:1,
+      nodes:[{ chatId:"worker-fixture", parentChatId:__state.chat.id, title:"Fixture worker", status:"running" }] };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await workers.isVisible(), true);
+  assert.equal(await page.locator("#workers-count").innerText(), "1");
+  assert.equal(await page.locator("#workers-summary").innerText(), "1 Running");
+  assert.match(await page.locator("#workers-toggle").getAttribute("title"), /Capacity.*1\/4.*8/);
+  assert.equal(await page.locator("#workers-panel").isVisible(), false, "new workers do not expand the overview automatically");
+  await page.locator("#workers-toggle").click();
+  assert.equal(await page.locator("#workers-panel").isVisible(), true);
+  await page.locator("#workers-toggle").focus(); await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#workers-panel").isVisible(), false);
+  await page.evaluate(() => {
+    delete __state.workerOverview;
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await workers.isVisible(), false);
+  assert.deepEqual(await page.evaluate(start => __posts.slice(start).filter(post => ["send", "task", "approve", "spawn_workers"].includes(post.type)), before), []);
+  assert.deepEqual(errors, []);
+});
+
+for (const width of [320, 1280]) test(`worker and delegation lists stay one-line, collapsed and stable (${width}px)`, async t => {
+  const { page, errors } = await open(t, width);
+  await page.evaluate(() => {
+    __state.workerOverview = { rootChatId:__state.chat.id, nodes:[
+      { chatId:__state.chat.id, title:"Current manager", status:"running", manager:true },
+      ...Array.from({ length:7 }, (_, index) => ({ chatId:`compact-worker-${index}`, parentChatId:__state.chat.id,
+        title:`Agent ${index} with a deliberately long name`, status:index ? "running" : "awaiting-input",
+        reason:index ? undefined : "permission", question:"Long task description ".repeat(20) })),
+    ] };
+    __state.chat.messages = [{ id:"compact-delegation", role:"assistant", status:"complete", content:"Dispatched.",
+      delegations:[{ id:"compact-receipt", chatId:"compact-worker-0", chatUrl:"pkm://chats/fixture/compact-worker-0",
+        title:"Agent 0 with a deliberately long assignment", status:"complete", answer:"Full evidence ".repeat(200) }] }];
+    window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+  });
+  assert.equal(await page.locator("#workers-panel").isVisible(), false);
+  assert((await page.locator("#workers-toggle").boundingBox()).height <= 30);
+  await page.locator("#workers-toggle").click();
+  assert.equal(await page.locator(".worker-node").count(), 7, "the current manager has no duplicate card");
+  const rows = page.locator(".worker-node");
+  for (const row of await rows.all()) {
+    assert.equal(await row.evaluate(node => node.open), false);
+    const box = await row.boundingBox();
+    assert(box.height <= 30, `collapsed row is ${box.height}px`);
+    assert(await row.evaluate(node => node.scrollWidth <= node.clientWidth));
+  }
+  const first = rows.first(), summary = first.locator(":scope > summary");
+  assert.match(await summary.textContent(), /Waiting for Input/);
+  await summary.focus(); await page.keyboard.press("Enter");
+  assert.equal(await first.evaluate(node => node.open), true);
+  await page.evaluate(() => {
+    __state.workerOverview.nodes[1].status = "failed";
+    __state.workerOverview.nodes[1].error = "Concrete blocker";
+    window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+  });
+  assert.equal(await first.evaluate(node => node.open), true);
+  assert(await summary.evaluate(node => node === document.activeElement), "refresh retains the focused row summary");
+  assert.match(await summary.textContent(), /Failed/);
+  assert.match(await first.locator(".worker-failure").textContent(), /Concrete blocker/);
+  const delegation = page.locator(".delegation-result");
+  assert.equal(await delegation.evaluate(node => node.open), false);
+  assert((await delegation.boundingBox()).height <= 30, JSON.stringify(await delegation.evaluate(node => ({
+    height:node.getBoundingClientRect().height, children:[...node.firstElementChild.children].map(child => ({
+      tag:child.tagName, class:child.getAttribute("class"), height:child.getBoundingClientRect().height,
+    })),
+  }))));
+  assert.equal(await delegation.locator(".delegation-answer").isVisible(), false);
+  await delegation.locator(":scope > summary").focus(); await page.keyboard.press("Enter");
+  assert.equal(await delegation.locator(".delegation-answer").isVisible(), true);
+  assert.deepEqual(errors, []);
+});
+
+test("routine activity keeps diagnostics behind a keyboard-accessible icon and remembers disclosure", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.busy = true;
+    const progress = { attemptId:"quiet-activity", startedAt:Date.now(), status:"running",
+      steps:[{ label:"Generating response", kind:"model", round:0, status:"running", at:Date.now() }] };
+    __state.chat.progress = progress;
+    __state.chat.messages = [{ id:"quiet-message", role:"assistant", status:"streaming", content:"", progress }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const activity = page.locator('[data-message-id="quiet-message"] .workflow');
+  const details = activity.locator(".activity-diagnostics");
+  const summary = details.locator("summary");
+  assert.equal(await details.evaluate(node => node.open), false);
+  assert.equal(await activity.locator(".activity-diagnostic").isVisible(), false);
+  assert.doesNotMatch(await activity.innerText(), /No new stage|Stage timestamps|Since last recorded stage/);
+  assert.equal(await activity.getByLabel("Activity type filter").isVisible(), true);
+  assert.equal(await summary.getAttribute("aria-label"), "Diagnostic details");
+  const requests = await page.evaluate(() => __posts.filter(post => ["send", "retry", "stop", "approve"].includes(post.type)));
+  await summary.focus(); await page.keyboard.press("Enter");
+  assert.equal(await activity.locator(".activity-diagnostic").isVisible(), true);
+  assert.match(await activity.locator(".activity-diagnostic").innerText(), /no automatic retry.*Since last recorded stage/);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent("message", { data:__state })));
+  assert.equal(await details.evaluate(node => node.open), true, "ordinary streaming updates preserve a manually opened inspector");
+  await summary.focus(); await page.keyboard.press("Enter");
+  assert.equal(await activity.locator(".activity-diagnostic").isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => ["send", "retry", "stop", "approve"].includes(post.type))), requests);
+  assert.deepEqual(errors, []);
+});
+
 test("Activity distinguishes pending approval, tool execution and terminal failure without automatic retry", async t => {
   const { page, errors } = await open(t, 390, undefined, true);
   await page.evaluate(() => {
@@ -934,6 +1143,8 @@ test("Activity distinguishes pending approval, tool execution and terminal failu
       toolCalls:[{ id:"web-call", name:"web_search", status:"running", arguments:"{}" }], progress:__state.chat.progress }];
     window.dispatchEvent(new MessageEvent("message", { data:__state }));
   });
+  assert.equal(await live.locator(".activity-diagnostic").isVisible(), false, "routine execution folds the previous attention diagnostic");
+  await live.locator(".activity-diagnostics > summary").click();
   assert.match(await live.locator(".activity-diagnostic").innerText(), /Tool running.*no automatic retry/);
   await page.evaluate(() => {
     __state.busy = false;
@@ -1034,6 +1245,152 @@ test("queued message editing preserves draft and focus across completion and req
   await page.getByRole("button", { name:"Cancel queued edit", exact:true }).click();
   assert.equal(await page.evaluate(() => window.__posts.find(item => item.type === "cancelQueuedEdit").editToken), begin.editToken);
   assert.equal(await page.evaluate(() => window.__posts.filter(item => item.type === "send" || item.type === "runQueued").length), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("Proactive Retrieval renders recorded states and literal reasons without fabricating historical success", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.chat.messages = [
+      { id:"historical", role:"assistant", content:"Older reply", retrievalActivity:{ attempts:[], rounds:[], droppedRounds:0 } },
+      { id:"proactive", role:"assistant", content:"", retrievalActivity:{
+        proactive:{ status:"running" }, attempts:[], rounds:[], droppedRounds:0,
+      } },
+    ];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await page.locator('[data-message-id="historical"] .proactive-retrieval').count(), 0);
+  const badge = page.locator('[data-message-id="proactive"] .proactive-retrieval');
+  assert.equal(await badge.getAttribute("role"), "status");
+  assert.match(await badge.innerText(), /Proactive Retrieval · Searching Skill \/ Note solutions before inference/);
+  const memory = page.locator('[data-message-id="proactive"] button[aria-label="Memory"]');
+  await memory.focus();
+  await page.keyboard.press("Enter");
+  const evidence = page.locator("#retrieval-evidence");
+  for (const [status, label] of [
+    ["empty", "No matching Skill / Note references"],
+    ["unavailable", "Unavailable"],
+    ["blocked", "Read permission denied"],
+    ["cancelled", "Retrieval cancelled"],
+  ]) {
+    await page.evaluate(status => {
+      __state.chat.messages[1].retrievalActivity.proactive = {
+        status, reason:`${status}: <img src=x onerror=alert(1)> javascript:alert(1)`,
+      };
+      window.dispatchEvent(new MessageEvent("message", { data:__state }));
+    }, status);
+    assert.equal(await badge.innerText(), `Proactive Retrieval · ${label}`);
+    assert.equal(await evidence.getByRole("status").innerText(), `Proactive Retrieval: ${label}`);
+    assert.match(await evidence.innerText(), new RegExp(`${status}: <img src=x onerror=alert\\(1\\)> javascript:alert\\(1\\)`));
+    assert.match(await evidence.innerText(), /Retrieved references are not proof of skill application\./);
+    assert.equal(await evidence.locator("img, script, a").count(), 0);
+  }
+  await page.evaluate(() => {
+    __state.chat.messages[1].retrievalActivity.proactive = { status:"empty" };
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.doesNotMatch(await evidence.innerText(), /cancelled: <img/);
+  await page.evaluate(() => {
+    const timeline = __state.chat.messages[1].retrievalActivity;
+    timeline.proactive = { status:"found" };
+    timeline.attempts.push({ kind:"knowledge", durationMs:3, receipt:{
+      schema:"pkm.chat.retrieval/v1", chatId:__state.chat.id, model:"fixture", query:"table", phase:"recalled",
+      selectedCount:0, candidates:[{ id:"table", kind:"note", label:"Table solution", sourceUri:"pkm://notes/table",
+        method:"bm25", selected:false, reason:"Metadata match" }],
+    } });
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.match(await badge.innerText(), /Matching Skill \/ Note references found/);
+  assert.match(await page.locator("#retrieval-candidates").innerText(), /Table solution/);
+  assert.match(await page.locator("#retrieval-status").innerText(), /Recall shortlist, not sent context/);
+  assert.doesNotMatch(await evidence.innerText(), /Dispatch evidence:/);
+  assert.equal(await page.evaluate(() => __posts.filter(post => ["send", "openLink", "reviewRetrieval"].includes(post.type)).length), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("Proactive Retrieval uses knowledge recall provenance, not transport or skill-application claims, across locales", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    const receipt = { schema:"pkm.chat.retrieval/v1", chatId:__state.chat.id, model:"fixture",
+      query:"table and Plotly solutions", phase:"recalled", selectedCount:0, candidates:[
+        { id:"plotly", kind:"skill", label:"Plotly plotting", sourceUri:"pkm://skills/plotly", sourceRevision:"skill-r1",
+          method:"bm25", selected:false, reason:"Plotting solution metadata" },
+        { id:"table", kind:"note", label:"Table UI solution", sourceUri:"pkm://notes/table", sourceRevision:"note-r1",
+          method:"bm25", selected:false, reason:"Table solution metadata" },
+      ] };
+    __state.chat.messages = [{ id:"proactive-found", role:"assistant", content:"", retrievalActivity:{
+      proactive:{ status:"found", reason:"Skill / Note metadata matched; materialization not confirmed" },
+      attempts:[{ kind:"knowledge", durationMs:4, receipt }],
+      rounds:[{ index:0, receipt:{ ...receipt, phase:"prepared" } }], droppedRounds:0,
+    }, retrieval:{ ...receipt, phase:"prepared" } }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const badge = page.locator(".proactive-retrieval");
+  assert.equal(await badge.innerText(), "Proactive Retrieval · Matching Skill / Note references found");
+  await page.locator('[data-message-id="proactive-found"] button[aria-label="Memory"]').click();
+  assert.equal(await page.locator("#retrieval-step").inputValue(), "attempt-0");
+  assert.match(await page.locator("#retrieval-status").innerText(), /Recall shortlist, not sent context/);
+  const evidence = page.locator("#retrieval-evidence");
+  assert.doesNotMatch(await evidence.innerText(), /Dispatch evidence:/);
+  assert.match(await evidence.innerText(), /materialization not confirmed/);
+  assert.match(await evidence.innerText(), /not proof of skill application/);
+  const candidates = page.locator("#retrieval-candidates");
+  assert.match(await candidates.innerText(), /Plotly plotting.*Table UI solution/s);
+  const skill = candidates.locator(".memory-segment").filter({ hasText:"Plotly plotting" });
+  await skill.locator("summary").click();
+  assert.match(await skill.innerText(), /Not selected.*Plotting solution metadata.*skill-r1/s);
+  await skill.getByRole("link", { name:"pkm://skills/plotly", exact:true }).focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => post.type === "openLink")),
+    [{ type:"openLink", value:"pkm://skills/plotly" }]);
+  await page.locator("#retrieval-step").selectOption("round-0");
+  assert.match(await page.locator("#retrieval-status").innerText(), /Prepared context; not confirmed sent/);
+  await page.evaluate(() => {
+    __state.chat.messages[0].retrievalActivity.rounds[0].receipt.phase = "sent";
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.match(await page.locator("#retrieval-status").innerText(), /Accepted transport; not proof of model completion/);
+  assert.equal(await badge.innerText(), "Proactive Retrieval · Matching Skill / Note references found");
+  const english = JSON.parse(fs.readFileSync(path.join(__dirname, "../resources/locales/en.json"), "utf8")).strings;
+  for (const locale of ["zh-hans", "ar"]) {
+    const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, `../resources/locales/${locale}.json`), "utf8"));
+    await page.evaluate(localization => {
+      __state.localization = localization;
+      window.dispatchEvent(new MessageEvent("message", { data:__state }));
+    }, { locale, direction:locale === "ar" ? "rtl" : "ltr", english, strings:catalog.strings });
+    assert.equal(await badge.innerText(), `${catalog.strings["apiChat.proactiveRetrieval"]} · ${catalog.strings["apiChat.proactiveFound"]}`);
+    assert.match(await evidence.innerText(), new RegExp(catalog.strings["apiChat.proactiveEvidenceNotice"].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(await page.locator("html").getAttribute("dir"), locale === "ar" ? "rtl" : "ltr");
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("retrieval source links use existing guarded navigation without executing source content", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    __state.chat.messages = [{ id:"source-links", role:"assistant", content:"Retrieved evidence", retrieval:{
+      schema:"pkm.chat.retrieval/v1", chatId:__state.chat.id, model:"fixture", query:"table and plotting",
+      phase:"recalled", selectedCount:0, candidates:[
+        { id:"skill", kind:"skill", label:"<img src=x onerror=alert(1)> Plotly", sourceUri:"pkm://skills/plotly", method:"bm25", selected:false, reason:"Candidate" },
+        { id:"note", kind:"note", label:"Table note", sourceUri:"https://example.test/table", method:"bm25", selected:false, reason:"Candidate" },
+        { id:"unsafe", kind:"note", label:"Unsafe source", sourceUri:"javascript:alert(1)", method:"bm25", selected:false, reason:"Candidate" },
+      ],
+    } }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+    __posts.length = 0;
+  });
+  await page.locator('[data-message-id="source-links"] button[aria-label="Memory"]').click();
+  const candidates = page.locator("#retrieval-candidates");
+  assert.equal(await candidates.locator("img, script").count(), 0);
+  assert.equal(await candidates.locator("a").count(), 2);
+  assert.equal(await page.evaluate(() => __posts.filter(post => post.type === "openLink").length), 0);
+  const skill = candidates.locator(".memory-segment").filter({ hasText:"Plotly" });
+  await skill.locator("summary").click();
+  const link = skill.getByRole("link", { name:"pkm://skills/plotly", exact:true });
+  await link.focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => post.type === "openLink")),
+    [{ type:"openLink", value:"pkm://skills/plotly" }]);
   assert.deepEqual(errors, []);
 });
 
@@ -1188,6 +1545,9 @@ test("Chat picker mirrors groups and nested workers, including collapsed groups 
   await page.locator("#back").click();
   await page.locator('[data-group-id="pkm"] > summary').click();
   await page.locator('[data-chat-id="other"]').click();
+  assert.equal(await page.locator("#chats").inputValue(), "other", "the target title changes before waiting for Host history");
+  assert.match(await page.locator("#chats").getAttribute("title"), /Research/);
+  assert.equal(await page.locator("#messages").textContent(), "", "old history is never labeled as the selected target");
   await page.evaluate(() => {
     const request = __posts.filter(post => post.type === "select").at(-1);
     __state.chat = { ...__state.chat, id:request.id, title:"Other" };
@@ -1280,6 +1640,284 @@ for (const width of [280, 390, 1280]) test(`Chat header actions overlay leftward
   assert(rtl.x >= rtlArrow.x + rtlArrow.width - 1 && rtl.x + rtl.width <= width + 1);
   await page.emulateMedia({ reducedMotion:"reduce" });
   assert.equal(await panel.evaluate(node => getComputedStyle(node).animationName), "none");
+  assert.deepEqual(errors, []);
+});
+
+test("message provenance separates real human input, agent dispatch and unknown legacy senders", async t => {
+  const { page, errors } = await open(t);
+  await page.evaluate(() => {
+    __state.library.chats.push({ id:"manager", title:"Manager <script>", groupId:"ungroup", status:"idle" });
+    __state.chat.messages = [
+      { id:"human", role:"user", inputOrigin:"local-user", content:"Human input" },
+      { id:"agent", role:"user", inputOrigin:"agent", content:"Agent dispatch", fromChatId:"manager" },
+      { id:"external", role:"user", inputOrigin:"agent", content:"MCP dispatch" },
+      { id:"legacy", role:"user", content:"Unattributed old message" },
+    ];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await page.locator('[data-message-id="human"] .message-header strong').textContent(), "You");
+  assert.equal(await page.locator('[data-message-id="agent"] .message-header strong').textContent(), "Agent · Manager <script>");
+  assert.equal(await page.locator('[data-message-id="external"] .message-header strong').textContent(), "Agent");
+  assert.equal(await page.locator('[data-message-id="legacy"] .message-header strong').textContent(), "Sender unknown");
+  assert.equal(await page.locator(".agent-message").count(), 2);
+  assert.equal(await page.locator(".message-header script").count(), 0);
+  const backgrounds = await page.locator('[data-message-id="human"], [data-message-id="agent"]').evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+  assert.notEqual(backgrounds[0], backgrounds[1]);
+  for (const theme of Object.keys(themes)) {
+    await applyTheme(page, theme);
+    const ratio = await page.locator('[data-message-id="agent"]').evaluate(node => {
+      const context = document.createElement("canvas").getContext("2d");
+      const luminance = color => {
+        context.fillStyle = color; context.fillRect(0, 0, 1, 1);
+        const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(value => {
+          value /= 255; return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return r * 0.2126 + g * 0.7152 + b * 0.0722;
+      };
+      const text = luminance(getComputedStyle(node.querySelector(".content")).color);
+      const background = luminance(getComputedStyle(node).backgroundColor);
+      return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+    });
+    assert(ratio >= 4.5, `${theme}: agent-message content contrast must be at least 4.5:1 (actual ${ratio})`);
+  }
+  const snapshot = await page.evaluate(() => ({ state:__state, saved:__saved }));
+  const reopened = await open(t, 320, snapshot);
+  assert.equal(await reopened.page.locator(".agent-message").count(), 2);
+  assert.deepEqual(errors, []);
+});
+
+test("applied edit counters acknowledge a snapshot, survive reopen and preserve later additions", async t => {
+  const { page, errors } = await open(t);
+  await page.evaluate(() => {
+    __state.chat.messages = [{ id:"edits", role:"assistant", status:"complete", content:"Changes",
+      changes:[{ workspace:"fixture", path:"file.txt", attribution:"exact", added:12, removed:4 }] }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await page.locator("#applied-edits .edit-added").textContent(), "+12");
+  assert.equal(await page.locator("#applied-edits .edit-removed").textContent(), "-4");
+  assert.notEqual(await page.locator(".edit-added").evaluate(node => getComputedStyle(node).color), await page.locator(".edit-removed").evaluate(node => getComputedStyle(node).color));
+  const acknowledge = page.getByRole("button", { name:"Acknowledge", exact:true });
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height:768 });
+    for (const direction of ["ltr", "rtl"]) {
+      await page.evaluate(dir => { document.documentElement.dir = dir; }, direction);
+      const layout = await page.locator("#applied-edits").evaluate(node => {
+        const bar = node.getBoundingClientRect(), composer = document.getElementById("composer").getBoundingClientRect();
+        const summary = node.querySelector("summary").getBoundingClientRect(), action = node.querySelector("button").getBoundingClientRect();
+        return { height:bar.height, aligned:Math.abs(bar.left - composer.left) < 1 && Math.abs(bar.right - composer.right) < 1,
+          inline:action.top >= summary.top && action.bottom <= summary.bottom, fits:node.scrollWidth <= node.clientWidth };
+      });
+      assert(layout.height <= 34, `${width}px ${direction}: collapsed changes occupy one compact row`);
+      assert(layout.aligned, "changes bar aligns with the composer instead of floating as a separate card");
+      assert(layout.inline, "acknowledge stays in the summary row");
+      assert(layout.fits, "changes bar does not overflow");
+    }
+  }
+  await page.evaluate(() => { document.documentElement.dir = "ltr"; });
+  await page.mouse.move(0, 0);
+  assert.equal(await acknowledge.isVisible(), false);
+  await page.locator("#applied-edits").hover();
+  assert.equal(await acknowledge.isVisible(), true);
+  assert.equal(await acknowledge.textContent(), "", "the action is a compact labelled icon, not a second text row");
+  await page.locator("#applied-edits summary").click();
+  assert.equal(await page.locator("#applied-edits details").evaluate(node => node.open), true);
+  assert.match(await page.locator("#applied-edits").textContent(), /file\.txt/);
+  await page.locator("#applied-edits summary").click();
+  await page.mouse.move(0, 0);
+  await page.locator("#applied-edits summary").focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await acknowledge.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#applied-edits").isVisible(), false);
+  const snapshot = await page.evaluate(() => ({ state:__state, saved:__saved }));
+  assert.equal(snapshot.state.chat.messages[0].changes[0].added, 12, "Acknowledgement never edits recorded changes");
+  const reopened = await open(t, 320, snapshot);
+  assert.equal(await reopened.page.locator("#applied-edits").isVisible(), false);
+  await reopened.page.evaluate(() => {
+    __state.chat.messages[0].changes.push({ workspace:"fixture", path:"next.txt", attribution:"exact", added:3, removed:1 });
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await reopened.page.locator("#applied-edits .edit-added").textContent(), "+3");
+  assert.equal(await reopened.page.locator("#applied-edits .edit-removed").textContent(), "-1");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(reopened.errors, []);
+});
+
+test("approval acknowledgement is correlated, retryable on error and cannot resurrect from an older state", async t => {
+  const { page, errors } = await open(t);
+  await page.evaluate(() => {
+    __state.chat.progress = { attemptId:"attempt", startedAt:Date.now(), model:"fixture", status:"running", steps:[] };
+    __state.approvals = [{ id:"approval", title:"Run durable program?", scope:"Only this batch", detail:"Durable background requires explicit consent even with Allow All.\n\nExact program arguments", once:true, background:true }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert(await page.locator("#approval-notice").isVisible());
+  assert.match(await page.locator(".approval-policy").innerText(), /even with Allow All/);
+  assert(await page.locator(".approval pre").isVisible(), "The exact command is visible for a special background approval");
+  await page.locator("#approval-jump").click();
+  assert.equal(await page.locator(".approval").evaluate(node => node === document.activeElement), true);
+  await page.getByRole("button", { name:"Approve", exact:true }).click();
+  assert.match(await page.locator(".approval-feedback").textContent(), /Submitting approval/);
+  assert(await page.getByRole("button", { name:"Deny", exact:true }).isDisabled());
+  const request = await page.evaluate(() => __posts.filter(post => post.type === "approval").at(-1));
+  await page.evaluate(request => {
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+    window.dispatchEvent(new MessageEvent("message", { data:{ type:"approvalResult", id:request.id, chatId:request.chatId, requestId:"wrong", attemptId:"attempt", status:"approved" } }));
+  }, request);
+  assert.equal(await page.locator(".approval").count(), 1);
+  assert(await page.getByRole("button", { name:"Approve", exact:true }).isDisabled());
+  await page.evaluate(request => window.dispatchEvent(new MessageEvent("message", { data:{
+    ...request, type:"approvalResult", attemptId:"attempt", status:"error", error:"Disk busy"
+  } })), request);
+  assert.match(await page.locator(".approval-feedback").textContent(), /Disk busy/);
+  await page.getByRole("button", { name:"Approve", exact:true }).click();
+  await page.evaluate(request => window.dispatchEvent(new MessageEvent("message", { data:{
+    ...request, type:"approvalResult", attemptId:"attempt", status:"approved"
+  } })), request);
+  assert.equal(await page.locator(".approval").count(), 1, "An old attempt to submit cannot confirm the retry");
+  await page.evaluate(() => {
+    const request = __posts.filter(post => post.type === "approval").at(-1);
+    window.dispatchEvent(new MessageEvent("message", { data:{ ...request, type:"approvalResult", attemptId:"attempt", status:"approved" } }));
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  assert.equal(await page.locator(".approval").count(), 0);
+  assert(await page.locator("#approval-jump").isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test("Chat drag sorting previews the slot, expands collapsed groups, persists order and supports cancellation", async t => {
+  const { page, errors } = await open(t);
+  await page.evaluate(() => {
+    __state.library.groups = [{ id:"target", name:"Target" }, { id:"empty", name:"Empty" }];
+    __state.library.chats.push(
+      { id:"second", title:"Second", groupId:"ungroup", status:"running" },
+      { id:"third", title:"Third", groupId:"ungroup", status:"idle" },
+      { id:"target-chat", title:"Target Chat", groupId:"target", status:"idle" });
+    __state.chats = structuredClone(__state.library.chats);
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await page.locator("#back").click();
+  const source = page.locator(`[data-node-chat-id="${chatId}"] > .chat-list-row`);
+  const second = page.locator('[data-node-chat-id="second"] > .chat-list-row');
+  await source.dragTo(second, { targetPosition:{ x:20, y:2 } });
+  const rowIds = () => page.locator('[data-group-id="ungroup"] > .chat-list-node').evaluateAll(nodes => nodes.map(node => node.dataset.nodeChatId));
+  assert.deepEqual(await rowIds(), [chatId, "second", "third"], "Manual placement is not overridden by running-first sorting");
+  const target = page.locator('[data-group-id="target"]');
+  await target.locator("summary").click();
+  assert.equal(await target.evaluate(node => node.open), false);
+  await source.evaluate(node => {
+    window.__drag = new DataTransfer();
+    node.dispatchEvent(new DragEvent("dragstart", { bubbles:true, dataTransfer:__drag }));
+    const target = document.querySelector('[data-group-id="target"]');
+    target.dispatchEvent(new DragEvent("dragover", { bubbles:true, cancelable:true, clientY:target.getBoundingClientRect().top + 8, dataTransfer:__drag }));
+  });
+  await page.waitForFunction(() => document.querySelector('[data-group-id="target"]').open);
+  await page.waitForFunction(() => !!document.querySelector('[data-group-id="target"] .chat-drop-marker'));
+  await target.evaluate(node => node.dispatchEvent(new DragEvent("drop", { bubbles:true, cancelable:true, dataTransfer:__drag })));
+  assert.deepEqual(await page.evaluate(() => __posts.filter(post => post.type === "moveChat").map(post => [post.id, post.value])), [[chatId, "target"]]);
+  await page.evaluate(id => {
+    __state.library.chats.find(chat => chat.id === id).groupId = "target";
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  }, chatId);
+  const snapshot = await page.evaluate(() => ({ state:__state, saved:__saved }));
+  const reopened = await open(t, 320, snapshot);
+  await reopened.page.locator("#back").click();
+  assert.deepEqual(await reopened.page.locator('[data-group-id="target"] > .chat-list-node').evaluateAll(nodes => nodes.map(node => node.dataset.nodeChatId)), [chatId, "target-chat"]);
+  const before = await page.evaluate(() => __posts.length);
+  await source.evaluate(node => {
+    node.dispatchEvent(new DragEvent("dragstart", { bubbles:true, dataTransfer:__drag }));
+    document.querySelector('[data-group-id="empty"]').dispatchEvent(new DragEvent("dragover", { bubbles:true, cancelable:true, dataTransfer:__drag }));
+    node.dispatchEvent(new DragEvent("dragend", { bubbles:true, dataTransfer:__drag }));
+  });
+  assert.equal(await page.locator(".chat-drop-marker").count(), 0);
+  assert.equal(await page.evaluate(() => __posts.length), before, "Cancelled drag sends no mutation");
+  assert.deepEqual(errors, []);
+});
+
+test("Chat switch synthetic history latency and stale fencing preserve drafts, scroll and running state", async t => {
+  const { page, errors } = await open(t);
+  const measurements = await page.evaluate(async () => {
+    const base = structuredClone(__state);
+    const make = id => ({ ...structuredClone(base), chat:{ ...structuredClone(base.chat), id, title:id,
+      messages:Array.from({ length:600 }, (_, i) => ({ id:`${id}-${i}`, role:"assistant", status:"complete",
+        content:(`## Entry ${i}\n\n**Synthetic** history with [reference](https://example.test) and a list.\n\n- one\n- two\n\n`).repeat(8) })) },
+      busy:id === "history-b" });
+    const states = { "history-a":make("history-a"), "history-b":make("history-b") };
+    const entries = [base.library.chats[0], ...Object.keys(states).map(id => ({ id, title:id, groupId:"ungroup", status:id === "history-b" ? "running" : "idle" }))];
+    for (const value of [base, ...Object.values(states)]) { value.library.chats = entries; value.chats = entries; }
+    __state = base;
+    window.dispatchEvent(new MessageEvent("message", { data:base }));
+    const picker = document.getElementById("chats"), prompt = document.getElementById("prompt"), messages = document.getElementById("messages");
+    const select = id => { picker.value = id; picker.dispatchEvent(new Event("change")); return __posts.findLast(post => post.type === "select").requestId; };
+    const deliver = (id, requestId) => { __state = structuredClone(states[id]); __state.navigationRequestId = requestId;
+      window.dispatchEvent(new MessageEvent("message", { data:__state })); };
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    let parses = 0;
+    const original = DOMPurify.sanitize;
+    DOMPurify.sanitize = function(...args) { parses++; return original.apply(this, args); };
+    const result = [];
+    for (const [label, id] of [["cold", "history-a"], ["cold-other", "history-b"], ["warm", "history-a"]]) {
+      const start = performance.now(), count = parses;
+      const requestId = select(id), title = performance.now() - start;
+      deliver(id, requestId);
+      const render = performance.now() - start;
+      await paint();
+      const interactive = performance.now() - start;
+      result.push({ label, title, render, interactive, parses:parses-count, nodes:messages.querySelectorAll("article.message").length });
+      if (id === "history-a") {
+        if (label === "warm") {
+          result.at(-1).draft = prompt.value;
+          result.at(-1).scroll = messages.scrollTop;
+        } else {
+          prompt.value = "Draft A"; prompt.dispatchEvent(new Event("input"));
+          messages.dispatchEvent(new WheelEvent("wheel", { deltaY:-100 }));
+          messages.scrollTop = 300; messages.dispatchEvent(new Event("scroll"));
+          await paint();
+          result.at(-1).scroll = messages.scrollTop;
+        }
+      }
+    }
+    const stale = select("history-b"), latest = select("history-a");
+    deliver("history-b", stale);
+    result.push({ label:"stale", title:picker.value, draft:prompt.value });
+    deliver("history-a", latest);
+    const running = select("history-b"); deliver("history-b", running);
+    const runningMetric = { label:"running", stopEnabled:!document.getElementById("stop").disabled };
+    window.dispatchEvent(new MessageEvent("message", { data:{ type:"delta", chatId:"history-a", id:"history-a-599", text:"STALE DELTA" } }));
+    window.dispatchEvent(new MessageEvent("message", { data:{ type:"delta", chatId:"history-b", id:"history-b-599", text:"LIVE DELTA" } }));
+    await paint();
+    runningMetric.liveDelta = messages.textContent.includes("LIVE DELTA");
+    runningMetric.staleDelta = messages.textContent.includes("STALE DELTA");
+    const older = messages.querySelector(".history-load");
+    if (older) {
+      messages.dispatchEvent(new WheelEvent("wheel", { deltaY:-1 }));
+      messages.scrollTop = 200;
+      const anchor = messages.querySelector("article"), before = anchor.getBoundingClientRect().top;
+      const posts = __posts.length;
+      older.click();
+      await paint();
+      runningMetric.localOlder = messages.querySelectorAll("article.message").length;
+      runningMetric.anchorDrift = anchor.getBoundingClientRect().top - before;
+      runningMetric.hostHistoryRequests = __posts.slice(posts).filter(post => post.type === "historyPage").length;
+    }
+    result.push(runningMetric);
+    DOMPurify.sanitize = original;
+    return result;
+  });
+  console.log("CHAT_SWITCH_MEASUREMENTS", JSON.stringify(measurements));
+  for (const metric of measurements.slice(0, 3)) {
+    assert(metric.parses <= 40, `${metric.label}: cold/warm rendering must bound expensive rich history parsing`);
+    assert(metric.nodes <= 40, `${metric.label}: initial history DOM is bounded`);
+  }
+  assert.equal(measurements[2].draft, "Draft A");
+  assert(Math.abs(measurements[2].scroll - measurements[0].scroll) <= 1, "returning to a Chat restores reader scroll");
+  assert.equal(measurements[3].title, "history-a");
+  assert.equal(measurements[3].draft, "Draft A");
+  assert.equal(measurements[4].stopEnabled, true);
+  assert.equal(measurements[4].liveDelta, true);
+  assert.equal(measurements[4].staleDelta, false);
+  assert.equal(measurements[4].localOlder, 80);
+  assert(Math.abs(measurements[4].anchorDrift) <= 1, "local history prepend retains the reader anchor");
+  assert.equal(measurements[4].hostHistoryRequests, 0);
   assert.deepEqual(errors, []);
 });
 
@@ -2367,6 +3005,26 @@ for (const width of [1280, 390, 260]) test(`recovery guide text stays inside its
   assert.deepEqual(errors, []);
 });
 
+test("backend custody errors explain Chat availability without model advice or unsupported execution warnings", async t => {
+  const { page, errors } = await open(t, 390);
+  const diagnostic = "Compatibility custody belongs to another window or requires recovery. No fallback was started.";
+  await page.evaluate(message => window.dispatchEvent(new MessageEvent("message", {
+    data:{type:"error",message},
+  })), diagnostic);
+  const notice = page.locator("#error");
+  assert.match(await notice.innerText(), /PKM could not connect to its backend/);
+  assert.match(await notice.innerText(), /not a model or account setting/);
+  assert.doesNotMatch(await notice.innerText(), /Earlier actions may already have occurred|Compatibility custody/);
+  assert.equal(await notice.getByRole("button").count(), 1);
+  assert.equal(await notice.getByRole("button", { name:"Review model and account", exact:true }).count(), 0);
+  await notice.locator("summary").click();
+  assert.match(await notice.innerText(), /Compatibility custody/);
+  await notice.getByRole("button", { name:"Open diagnostic log", exact:true }).click();
+  assert.equal(await page.evaluate(() => __posts.at(-1).type), "showLogs");
+  assert.equal(await page.evaluate(() => __posts.filter(post => ["send", "retry"].includes(post.type)).length), 0);
+  assert.deepEqual(errors, []);
+});
+
 test("Chat error actions use text-sized buttons that wrap within narrow views", async t => {
   const { page, errors } = await open(t, 260);
   await page.evaluate(() => window.dispatchEvent(new MessageEvent("message", {
@@ -2550,7 +3208,7 @@ for (const width of [1280, 390, 320]) {
     assert.notEqual(await call.getAttribute("open"), null);
     const stages = await call.locator(".model-call-events > li > .workflow-event-line .activity-label, .model-call-events > li > details > summary .activity-label").allTextContents();
     assert.deepEqual(stages, ["Start Session", "Select Model · gpt-test", "Inference · Auto", "Read fixture", "Inference · Auto working..."]);
-    assert.equal(await activity.locator(":scope > .workflow-events > li[data-operation='retrieval']").count(), 1);
+    assert.equal(await activity.locator(":scope > .activity-orbit > .workflow-events > li[data-operation='retrieval']").count(), 1);
     assert.equal(await call.locator('[data-operation="retrieval"]').count(), 0);
     assert.equal(await call.locator('.activity-usage:not([hidden])').count(), 1, "only the actual inference carries provider usage");
     assert.equal(await call.locator(".activity-thinking").isVisible(), true);
@@ -2648,6 +3306,185 @@ test("model activity uses compact model titles and keeps round details in toolti
   assert.equal(await rows.nth(1).locator(".activity-label").innerText(), "gpt-test working...");
   assert.match(await rows.nth(1).locator(".activity-label").getAttribute("title"), /第 2 轮模型交互/);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  assert.deepEqual(errors, []);
+});
+
+for (const [width, direction] of [[390, "ltr"], [1280, "ltr"], [390, "rtl"]]) test(`activity nodes follow an arc while scrolling without rotating text or stealing history (${width}px ${direction})`, async t => {
+  const { page, errors } = await open(t, width);
+  await page.evaluate(dir => {
+    document.documentElement.dir = dir;
+    const now = Date.now() - 20000;
+    const completed = Array.from({ length:16 }, (_, index) => ({ label:"Completed tool: run_process", kind:"tool",
+      toolCallId:`arc-${index}`, at:now + index * 1000, finishedAt:now + index * 1000 + 500, status:"complete" }));
+    const progress = { attemptId:"arc-attempt", startedAt:now, status:"running", tools:["run_process"],
+      steps:[...completed, { label:"Generating response", kind:"model", round:0, at:now + 17000, status:"running" }] };
+    __state.busy = true; __state.chat.progress = progress;
+    __state.chat.messages = [{ id:"arc-message", role:"assistant", status:"streaming", content:"", progress,
+      planning:{ possibilities:[{ id:"recorded-plan", label:"Verify the saved change", status:"candidate" }] },
+      toolCalls:completed.map(step => ({ id:step.toolCallId, name:"run_process", arguments:'{"command":"node --version"}',
+        result:"Completed", status:"complete", startedAt:step.at, finishedAt:step.finishedAt })) }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  }, direction);
+  const activity = page.locator('[data-message-id="arc-message"] .workflow');
+  const list = activity.locator(".activity-orbit > ol");
+  const waitForCurrent = id => page.waitForFunction(expected => {
+    const list = document.querySelector('[data-message-id="arc-message"] .activity-orbit > ol');
+    const current = list?.querySelector("[data-orbit-current]");
+    const dot = current?.querySelector(".workflow-dot");
+    return current?.dataset.activityId === expected && dot
+      && Math.abs(dot.getBoundingClientRect().top + dot.offsetHeight / 2 - list.getBoundingClientRect().top - 148) < 3;
+  }, id);
+  await waitForCurrent("model:0");
+  assert.equal(await list.locator("[data-orbit-current]").evaluate(node => {
+    const dot = node.querySelector(".workflow-dot").getBoundingClientRect();
+    const label = node.querySelector(".activity-label").getBoundingClientRect();
+    const timer = node.querySelector(".elapsed").getBoundingClientRect();
+    return Math.abs(label.top + label.height / 2 - dot.top - dot.height / 2) < 1
+      && Math.abs(timer.top + timer.height / 2 - dot.top - dot.height / 2) < 1;
+  }), true, "status, label and timer share one row, including narrow panels");
+  assert.match(await list.locator(".activity-planned").textContent(), /Verify the saved change/);
+  if (direction === "rtl") await page.emulateMedia({ reducedMotion:"reduce" });
+  await page.evaluate(() => {
+    const progress = __state.chat.progress; progress.steps.at(-1).status = "complete";
+    progress.steps.push({ label:"Generating response", kind:"model", round:1, at:Date.now(), status:"running" });
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await waitForCurrent("model:1");
+  await activity.locator("select").selectOption("all");
+  const row = list.locator('[data-activity-id="tool:arc-7"]');
+  await row.waitFor();
+  await list.dispatchEvent("wheel", { deltaY:-100 });
+  const moveTo = async y => {
+    await row.evaluate((node, target) => {
+      const list = node.closest("ol"), dot = node.querySelector(".workflow-dot");
+      list.scrollTop += dot.getBoundingClientRect().top + dot.offsetHeight / 2 - list.getBoundingClientRect().top - target;
+    }, y);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    return row.evaluate(node => {
+      const list = node.closest("ol"), bounds = list.getBoundingClientRect(), dot = node.querySelector(".workflow-dot").getBoundingClientRect();
+      const rtl = getComputedStyle(list).direction === "rtl";
+      const transform = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+      return { x:rtl ? bounds.right - dot.right - dot.width / 2 : dot.left + dot.width / 2 - bounds.left,
+        y:dot.top + dot.height / 2 - bounds.top, horizontal:transform.a === 1 && transform.b === 0 && transform.c === 0 && transform.d === 1,
+        fits:list.scrollWidth <= list.clientWidth, height:list.clientHeight };
+    });
+  };
+  const upper = await moveTo(24), middle = await moveTo(148);
+  assert(Math.abs(upper.y - 24) < 1 && Math.abs(middle.y - 148) < 1, "scrolling moves the real event through the viewport");
+  assert(middle.x - upper.x > 5, "nodes travel horizontally around the arc, not down a straight rail");
+  assert(upper.horizontal && middle.horizontal, "event text stays horizontal instead of rotating with its node");
+  assert(upper.fits && middle.fits && middle.height <= 264, "the curved list fits narrow panels and keeps a bounded height");
+  assert.equal(await activity.locator(".activity-orbit-track").getAttribute("aria-hidden"), "true");
+  const readingPosition = await list.evaluate(node => node.scrollTop);
+  await page.evaluate(() => {
+    const progress = __state.chat.progress; progress.steps.at(-1).status = "complete";
+    progress.steps.push({ label:"Generating response", kind:"model", round:2, at:Date.now(), status:"running" });
+    delete __state.chat.messages[0].planning;
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  await page.waitForFunction(() => document.querySelector('[data-orbit-current]')?.dataset.activityId === "model:2");
+  assert(Math.abs(await list.evaluate(node => node.scrollTop) - readingPosition) < 1, "new work never steals a manually selected history position");
+  assert.equal(await list.locator(".activity-planned").count(), 0, "future nodes exist only for recorded plans");
+  await list.focus();
+  await page.keyboard.press("Home");
+  await page.waitForFunction(() => document.querySelector(".activity-orbit > ol")?.scrollTop === 0);
+  assert.deepEqual(errors, []);
+});
+
+test("Activity refresh preserves live nodes, expanded history focus and scroll anchors", async t => {
+  const { page, errors } = await open(t, 390);
+  await page.emulateMedia({ reducedMotion:"reduce" });
+  await page.evaluate(() => {
+    const now = Date.now() - 60000;
+    const steps = Array.from({ length:60 }, (_, i) => ({ label:"Completed tool: run_process", kind:"tool", toolCallId:`stable-${i}`,
+      at:now + i * 500, finishedAt:now + i * 500 + 200, status:"complete" }));
+    const progress = { attemptId:"stable-attempt", startedAt:now, status:"running", tools:["run_process"],
+      steps:[...steps, { label:"Generating response", kind:"model", round:0, at:Date.now(), status:"running" }] };
+    __state.busy = true; __state.chat.progress = progress;
+    __state.chat.messages = [{ id:"stable-message", role:"assistant", status:"streaming", content:"Streaming", progress,
+      toolCalls:steps.map(step => ({ id:step.toolCallId, name:"run_process", arguments:'{"program":"node","arguments":["--version"]}',
+        result:"line\n".repeat(30), status:"complete", startedAt:step.at, finishedAt:step.finishedAt })) }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const activity = page.locator('[data-message-id="stable-message"] .workflow');
+  await activity.locator("select").selectOption("all");
+  const list = activity.locator(".activity-orbit > ol");
+  const detail = list.locator('[data-activity-id="tool:stable-30"] > details');
+  await detail.evaluate(node => { node.open = true; node.querySelector("summary").focus(); });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const measure = () => page.evaluate(() => {
+    const list = document.querySelector('[data-message-id="stable-message"] .activity-orbit > ol');
+    const row = list.querySelector('[data-activity-id="tool:stable-30"]');
+    return { top:list.scrollTop, anchor:row.getBoundingClientRect().top - list.getBoundingClientRect().top,
+      height:list.clientHeight, scrollHeight:list.scrollHeight, open:row.querySelector("details").open,
+      focus:document.activeElement === row.querySelector("summary"), sameList:list === window.__stableList,
+      sameRow:row === window.__stableRow };
+  });
+  await list.evaluate(node => {
+    const row = node.querySelector('[data-activity-id="tool:stable-30"]');
+    node.scrollTop += row.getBoundingClientRect().top - node.getBoundingClientRect().top - 35;
+    window.__stableList = node; window.__stableRow = row;
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const before = await measure();
+  await page.evaluate(() => {
+    __state.chat.messages[0].content += " more streamed text";
+    __state.chat.progress.steps.at(-1).label = "Waiting for first output";
+    window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await measure();
+  console.log("Activity refresh measurements", JSON.stringify({ before, after }));
+  assert(after.sameList && after.sameRow, "streaming/status refresh must retain the list and stable event DOM");
+  assert(after.focus && after.open, "refresh preserves expanded detail and keyboard focus");
+  assert(Math.abs(after.top - before.top) <= 1 && Math.abs(after.anchor - before.anchor) <= 1, "refresh preserves reading anchor");
+  await page.evaluate(() => {
+    __state.chat.progress.steps.at(-1).status = "complete";
+    __state.chat.progress.steps.push({ label:"Generating response", kind:"model", round:1, at:Date.now(), status:"running" });
+    window.dispatchEvent(new MessageEvent("message", { data:structuredClone(__state) }));
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const appended = await measure();
+  assert(appended.sameRow && appended.focus && appended.open);
+  assert(Math.abs(appended.anchor - before.anchor) <= 1, "new events do not steal keyboard history readers' anchors without a wheel/pointer event");
+  assert.deepEqual(errors, []);
+});
+
+test("activity footer stays compact without missing-reasoning boilerplate or overlapping the reply", async t => {
+  const { page, errors } = await open(t, 320);
+  await page.evaluate(() => {
+    const now = Date.now() - 32000;
+    const steps = Array.from({ length:32 }, (_, index) => ({ label:"Completed tool: read_file", kind:"tool",
+      toolCallId:`history-${index}`, at:now + index * 1000, finishedAt:now + index * 1000 + 500, status:"complete" }));
+    __state.chat.messages = [{ id:"compact-footer", role:"assistant", status:"complete", content:"Completed reply",
+      unattributedFileChanges:true, progress:{ attemptId:"compact-footer", startedAt:now, finishedAt:now + 32000, status:"complete", steps },
+      toolCalls:steps.map(step => ({ id:step.toolCallId, name:"read_file", arguments:'{"path":"fixture"}',
+        result:"Read fixture", status:"complete", startedAt:step.at, finishedAt:step.finishedAt })) }];
+    window.dispatchEvent(new MessageEvent("message", { data:__state }));
+  });
+  const activity = page.locator('[data-message-id="compact-footer"] .workflow');
+  await activity.locator(":scope > summary").click();
+  const history = activity.locator(".activity-full-history");
+  assert.equal(await history.textContent(), "24 earlier completed events");
+  assert.match(await history.getAttribute("aria-label"), /Full history/);
+  assert.doesNotMatch(await activity.innerText(), /model did not report readable reasoning|Program\/MCP file changes are not attributed/);
+  assert.equal(await activity.locator(".debug-information").count(), 0, "empty diagnostics do not leave a footer border");
+  assert.match(await activity.locator(":scope > summary").getAttribute("aria-description"), /file changes are not attributed/);
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height:768 });
+    const layout = await history.evaluate(node => {
+      const button = node.getBoundingClientRect(), content = node.closest("article").querySelector(".content").getBoundingClientRect();
+      return { height:button.height, fits:node.scrollWidth <= node.clientWidth,
+        beforeReply:button.bottom <= content.top, wraps:getComputedStyle(node).whiteSpace !== "nowrap" };
+    });
+    assert(layout.height <= 30, `${width}px: history remains one compact row`);
+    assert(layout.fits && !layout.wraps, "the history label does not wrap inside a 28px icon button");
+    assert(layout.beforeReply, "history never overlaps the assistant reply");
+  }
+  await history.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await activity.locator("select").inputValue(), "all");
+  assert.equal(await activity.locator('.workflow-events > li[data-status="complete"]').count(), 32);
   assert.deepEqual(errors, []);
 });
 

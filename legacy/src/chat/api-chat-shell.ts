@@ -1,5 +1,5 @@
-import * as vscode from "vscode";
-import * as fs from "fs";
+import type * as vscode from "vscode";
+import { requireNativeChatHost } from "./chat-controller-runtime";
 import * as path from "path";
 import { createHash, randomBytes } from "crypto";
 import type { ApiChatView } from "./api-chat-view";
@@ -7,12 +7,12 @@ import { getStorePath } from "../knowledge/filestore";
 import { loadedExtensionBuild } from "../runtime/extension-host-runtime";
 import { hostname } from "os";
 import { ApiChatAgentControl } from "./agent-control";
-import { registerVisualizationWindow } from "./visualization-window";
 import { withAsyncDeadline } from "../runtime/async-deadline";
 import { createBrowserChatTranscriptReader, type BrowserChatGrant } from "./browser-chat-transcript";
 import { bindBrowserChatTurns } from "./browser-chat-turns";
 import type { bindNativeBrowserChatTranscriptConsent } from "./detached-browser-chat-transcript";
-import { selectedChatPluginUiRoot, onChatPluginUiChanged, chatPluginUiFiles } from "./chat-plugin-ui";
+import { selectedChatPluginUiRoot, onChatPluginUiChanged } from "./chat-plugin-ui";
+import { renderChatPage } from "../host/chat-renderer";
 
 export const CHAT_STARTUP_TIMEOUT_MS = 180_000;
 export const CHAT_INTERFACE_READY_TIMEOUT_MS = 30_000;
@@ -22,6 +22,7 @@ export let chatStartupTrace: ((message: string) => void) | undefined;
 export function setChatStartupTrace(trace: ((message: string) => void) | undefined): void { chatStartupTrace = trace; }
 
 export function registerApiChatHost(context: vscode.ExtensionContext, handle: (operation: string, args: Record<string, unknown>) => Promise<unknown>, busy: () => boolean) {
+  const vscode = requireNativeChatHost();
   let control: ApiChatAgentControl | undefined;
   let controlRoot: string | undefined;
   let registrationError = "";
@@ -57,32 +58,17 @@ export function registerApiChatHost(context: vscode.ExtensionContext, handle: (o
   };
 }
 
-export function renderApiChat(view: vscode.WebviewView, context: vscode.ExtensionContext, restoreNavigation = false): void {
+export function renderApiChat(view: vscode.WebviewView, context: Pick<vscode.ExtensionContext, "extensionUri">, restoreNavigation = false): void {
+  const vscode = requireNativeChatHost();
   const resources = vscode.Uri.joinPath(context.extensionUri, "dist", "webview");
   const pluginRoot = selectedChatPluginUiRoot();
   const pluginResources = pluginRoot ? vscode.Uri.file(pluginRoot) : resources;
   view.webview.options = { enableScripts: true, localResourceRoots: [resources, pluginResources] };
-  const ownAsset = (name: string) => chatPluginUiFiles.some(file => file === name);
-  const resource = (name: string) => view.webview.asWebviewUri(vscode.Uri.joinPath(ownAsset(name) ? pluginResources : resources, name)).toString();
-  const assets: Record<string, string> = {
-    cspSource: view.webview.cspSource, nonce: randomBytes(18).toString("base64"),
-    styles: resource("api-chat.css"), script: resource("api-chat.js"), icons: resource("codicon.css"),
-    marked: resource("marked.umd.js"), purify: resource("purify.min.js"),
-    katex: resource("katex.js"), katexStyles: resource("katex.css"), mermaid: resource("mermaid.js"),
-    libraryScript: resource("api-chat-library.js"), retrievalScript: resource("chat-retrieval-flow.js"),
-    hostHealthScript: resource("host-health.js"), hostHealthStyles: resource("host-health.css"),
-    harnessScript: resource("agent-harness.js"), harnessStyles: resource("agent-harness.css"),
-    visualizationScript: resource("chat-visualization.js"),
-  };
-  const html = fs.readFileSync(path.join(pluginResources.fsPath, "api-chat.html"), "utf8");
-  if (!html.includes('id="pkm-chat-loading"') || !html.includes("{{hostHealthScript}}") || !html.includes("{{script}}")) {
-    throw new Error("The packaged PKM Chat HTML is damaged. Reinstall the extension.");
-  }
-  for (const name of ["host-health.js", "api-chat.js", "api-chat-library.js", "api-chat.css", "codicon.css", "codicon.ttf"]) {
-    fs.accessSync(path.join(ownAsset(name) ? pluginResources.fsPath : resources.fsPath, name), fs.constants.R_OK);
-  }
-  const template = restoreNavigation ? html.replace(/<html\b/i, '<html data-pkm-chat-refresh="true"') : html;
-  view.webview.html = template.replace(/\{\{(\w+)\}\}/g, (match, key: string) => assets[key] || match);
+  view.webview.html = renderChatPage({ assets: resources.fsPath, pluginUi: pluginRoot, cspSource: view.webview.cspSource,
+    resource: filename => {
+      const base = path.dirname(filename) === pluginResources.fsPath ? pluginResources : resources;
+      return view.webview.asWebviewUri(vscode.Uri.joinPath(base, path.basename(filename))).toString();
+    }, restoreNavigation });
 }
 
 export function renderApiChatFailure(view: vscode.WebviewView, error: unknown): void {
@@ -111,6 +97,8 @@ export interface OwnedChatViewBackend {
 export function registerApiChatShell(context: vscode.ExtensionContext, load: (signal: AbortSignal) => Promise<ApiChatView>,
   ownedView?: { load(signal: AbortSignal): Promise<OwnedChatViewBackend> }): {
   readonly isBusy: boolean;
+  attachBrowserView(view: vscode.WebviewView): Promise<ReturnType<ApiChatView["attachBrowserView"]>>;
+  observeLiveGateway(): ReturnType<ApiChatView["observeLiveGateway"]>;
   bindBrowserChatTranscript(grant: BrowserChatGrant, assertCurrent: (grant: BrowserChatGrant) => void):
     ReturnType<typeof createBrowserChatTranscriptReader>;
   bindDetachedTranscriptConsent(grant: BrowserChatGrant, assertCurrent: (grant: BrowserChatGrant) => void):
@@ -137,6 +125,8 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
   recordPortalCommand(chatId: string, activity: import("./portal-command-activity").PortalCommandActivity): Promise<void>;
   recordPortalTransfer(chatId: string, status: import("../chatroom/portal-files").PortalTransferStatus, peerName: string): Promise<void>;
 } {
+  const vscode = requireNativeChatHost();
+  const { registerVisualizationWindow } = require("./visualization-window") as typeof import("./visualization-window");
   let backend: ApiChatView | OwnedChatViewBackend | undefined;
   let loading: Promise<ApiChatView | OwnedChatViewBackend> | undefined;
   let loadingController: AbortController | undefined;
@@ -299,6 +289,8 @@ export function registerApiChatShell(context: vscode.ExtensionContext, load: (si
     assertChatHost = registerApiChatHost(context, async (operation, args) => callBackend(chat => chat.agentControl(operation, args), operation === "cancel"), busy);
   }
   return { get isBusy() { return busy(); },
+    attachBrowserView: view => callBackend(async chat => chat.attachBrowserView(view)),
+    observeLiveGateway: () => callBackend(chat => chat.observeLiveGateway()),
     bindBrowserChatTurns(grant, assertCurrent) {
       const assertOwner = (bound: BrowserChatGrant) => {
         if (!assertChatHost || managedWriterFenced) throw new Error("Original Chat Host is unavailable.");

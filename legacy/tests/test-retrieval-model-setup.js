@@ -140,7 +140,7 @@ test("runtime subprocess cancellation stops the active command and exposes its f
 for (const outcome of ["ready", "blocked", "superseded"]) test(`one action carries setup through runtime and index: ${outcome}`, async t => {
   const directory = fixture(t), events = [], writes = [];
   const manager = new RetrievalWorkerManager(directory, path.join(root, "resources/retrieval_worker.py"), process.execPath, "0.3.0.dev2026100504");
-  manager.ensure = async () => ({});
+  manager.ensureInner = async () => ({});
   manager.prepareModelEnvironment = async (_managed, _signal, report) => report("Installing CPU dependencies");
   manager.runPython = async () => ({ok:true, package_id:"a".repeat(64)});
   manager.request = async (_endpoint, route, method, value) => {
@@ -150,11 +150,10 @@ for (const outcome of ["ready", "blocked", "superseded"]) test(`one action carri
       assert.equal(value.expected_revision, 7, "the selection fence is captured before potentially lengthy environment provisioning");
       if (outcome === "superseded") throw new Error("Selection revision changed");
     }
-    return {selection_revision:7};
+    return {selection_revision:7, ...(outcome === "blocked"
+      ? {state:"blocked", error:"Index build failed", requested_package_id:"a".repeat(64)}
+      : {state:"ready", active_package_id:"a".repeat(64)})};
   };
-  manager.solutions = async () => outcome === "blocked"
-    ? {state:"blocked", error:"Index build failed", requested_package_id:"a".repeat(64)}
-    : {state:"ready", active_package_id:"a".repeat(64)};
   const operation = manager.prepareModel("directory", "/fixture/model", `fixture-${outcome}`, new AbortController().signal,
     setup => events.push(setup));
   if (outcome === "ready") {
@@ -214,7 +213,7 @@ test("setup cancellation preserves a verified import but never enables it", asyn
   const directory = fixture(t);
   const manager = new RetrievalWorkerManager(directory, path.join(root, "resources/retrieval_worker.py"), process.execPath, "0.3.0.dev2026100504");
   const controller = new AbortController(), events = [];
-  manager.ensure = async () => ({});
+  manager.ensureInner = async () => ({});
   manager.prepareModelEnvironment = async () => {};
   manager.request = async (_endpoint, _route, method) => {
     assert.notEqual(method, "POST", "cancelled configuration cannot enable a model");

@@ -182,7 +182,11 @@ export class SharedRelayConnection {
           throw new Error("MCP service health response is invalid.");
         this.servicePhase = health.phase;
         this.serviceObservedAt = new Date().toISOString();
-        if (health.phase !== "accepting") this.transition("disconnected", `MCP service is ${health.phase}.`);
+        const freshnessPending = health.phase === "action-required" && health.acceptingNewCalls === false
+          && health.uncertainCalls === 0 && health.admissionRefusal?.code === "STALE_PARTICIPANT"
+          && health.admissionRefusal.effect === "not-committed" && health.admissionRefusal.retryable === true;
+        if (health.phase !== "accepting" && !freshnessPending)
+          this.transition("disconnected", `MCP service is ${health.phase}.`);
       } catch (error) {
         this.servicePhase = "unknown";
         this.transition("disconnected", error instanceof Error ? error.message : String(error));
@@ -223,6 +227,7 @@ export class SharedRelayConnection {
       this.binding = record.binding; this.clientId = clientId; this.revision = record.revision;
       this.generation = generation;
       this.servicePhase = "accepting"; this.serviceObservedAt = new Date().toISOString();
+      this.attempts = 0; this.nextAttemptAt = 0;
       this.reconnects++; this.lastConnectedAt = new Date().toISOString();
       this.transition("connected");
       this.trace("connection.reconnected", { previousServiceId: oldBinding.serviceId,

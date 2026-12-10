@@ -1732,6 +1732,19 @@ class ModuleRuntime:
             raise ValueError("Action changed; refresh and review the current revision.")
         return self._host_review(definition)
 
+    def invocation_review(self, action_id, content_hash, inputs, key, project_id=None):
+        review = self.host_trust_review(action_id, content_hash)
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            raise ValueError("An invocation key of 1-200 characters is required.")
+        if project_id is not None and (not isinstance(project_id, str) or not 1 <= len(project_id) <= 200):
+            raise ValueError("Project identity must be a bounded string.")
+        cast_inputs = self.cast(review["definition"], inputs)
+        review["invocation"] = {"inputs": cast_inputs, "inputDigest": digest(cast_inputs), "key": key,
+                                "projectId": project_id, "parentRunId": None}
+        review["sources"] = self.runtime_review_sources(review["definition"])
+        review["snapshot_hash"] = digest(review)
+        return review
+
     def runtime_review_sources(self, definition):
         """Builtin and core-component implementations live in PKM itself; expose the exact executing handlers."""
         import inspect
@@ -1960,7 +1973,8 @@ class ModuleRuntime:
             and grant.get("authorization_source") == "trusted_workspace_automatic"), None)
         return {"ok": True, **review, "review_hash": digest(review)}
 
-    def automatic_action_authority(self, operation, action_id=None, content_hash=None, proposal_id=None, trust_epoch=None):
+    def automatic_action_authority(self, operation, action_id=None, content_hash=None, proposal_id=None, trust_epoch=None,
+                                   invocation=None):
         config_path = self.root / "host-authority.json"
         try:
             config_stat = config_path.lstat()
@@ -1985,6 +1999,8 @@ class ModuleRuntime:
                 request["proposalId"] = proposal_id
             if trust_epoch is not None:
                 request["trustEpoch"] = trust_epoch
+            if invocation is not None:
+                request["invocation"] = invocation
             with socket.create_connection((config["host"], config["port"]), timeout=2) as connection:
                 connection.settimeout(300)
                 connection.sendall(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -2220,7 +2236,10 @@ class ModuleRuntime:
             if status.get("ok") is not True or status.get("trusted") is not True or not isinstance(epoch, str):
                 raise PermissionError("ACTION_EFFECT_CONSENT_REQUIRED: Effectful Actions require an active trusted VS Code host for per-invocation consent.")
             consent = self.automatic_action_authority(
-                "effect_consent", action_id, content_hash, trust_epoch=epoch)
+                "effect_consent", action_id, content_hash, trust_epoch=epoch,
+                invocation={"inputs": inputs, "inputDigest": digest(inputs), "key": key,
+                            "projectId": project_id,
+                            "parentRunId": parent_context.get("run_id") if parent_context else None})
             if (consent.get("ok") is not True or consent.get("trusted") is not True
                     or consent.get("consented") is not True):
                 raise PermissionError("ACTION_EFFECT_CONSENT_REQUIRED: The host operator did not approve this exact Action invocation.")
@@ -2955,6 +2974,7 @@ if __name__ == "__main__":
                    "platform_call": platform_runtime.call, "retrieve": platform_runtime.retrieve,
                    "library_get": runtime.library_get,
                    "host_trust_review": runtime.host_trust_review, "host_trust_update": runtime.host_trust_update,
+                   "invocation_review": runtime.invocation_review,
                    "proposal_list": runtime.proposal_list, "proposal_review": runtime.proposal_review,
                    "proposal_decide": runtime.proposal_decide,
                    "qualification_review": runtime.qualification_review, "qualification_execute": runtime.qualification_execute,

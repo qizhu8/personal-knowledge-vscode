@@ -30,14 +30,187 @@ import { assertHarnessRecipeBinding, currentHarnessTaskState, HarnessBinding } f
 import { validationArtifactState, verifyValidationArtifacts } from "./validation-artifacts";
 import { citedWorkerEvidence, readWorkerResultVersion, verifyWorkerEvidenceState, workerEvidenceState } from "./worker-result-versions";
 import { copilotCreditSummary, validActivityCreditLimit } from "./api-chat-models";
-import { validTaskContextCheckpoint, taskContextInputs, taskContextInputDigest, type TaskContextCheckpoint } from "./task-context-checkpoint";
+import { validTaskContextCheckpoint, validTaskQueueCheckpoint, safeTaskQueueCheckpoint, taskContextInputs, taskContextInputDigest, type TaskContextCheckpoint } from "./task-context-checkpoint";
 import { validPortalTaskLink, type PortalTaskLink } from "./portal-task-attempts";
 import { validPortalCommandRecords } from "./portal-command-activity";
 import { validPortalTransferRecords } from "./portal-transfer-activity";
 import { currentChatPlan, submitChatPlan, validChatPlans, type ChatPlan, type ChatWorkflowMode } from "./chat-plan";
+import { assertChatManagerSession, type ChatManagerSession } from "./chat-manager-policy";
 
 export interface ChatContext { id: string; label: string; content: string; }
-export interface QueuedChatInput { id: string; text: string; mode: "steer" | "task"; editToken?: string; attemptId?: string; executionContext?: ChatExecutionContext; portalReview?: PortalReview; }
+export interface RootAgentIdentity { rootId: string; agentId: string; }
+export type QueueTaskStatus = "queued" | "running" | "suspended" | "blocked" | "awaiting-review" | "complete" | "failed" | "cancelled" | "interrupted";
+export interface QueueTask {
+  taskId: string;
+  agent: RootAgentIdentity;
+  priority: number;
+  sequence: number;
+  status: QueueTaskStatus;
+  workerVersion: number;
+  attemptId?: string;
+  dependencies: string[];
+  blocker?: { owner: string; action: string; resumeConditions: string[];
+    kind?: "dependency" | "authorization" | "resource" | "input" | "checkpoint" };
+  checkpoint?: import("./task-context-checkpoint").TaskQueueCheckpoint;
+  terminal?: { status: "complete" | "failed" | "cancelled" | "interrupted"; receiptId: string; eventId: string; at: string };
+  /** Durable provenance only; never an execution grant. */
+  developmentTask?: QueuedChatInput["developmentTask"];
+}
+export class QueueRecipientUnavailableError extends Error {
+  constructor(readonly chatId: string) { super("Queue recipient unavailable; restore the original Chat before retrying delivery."); }
+}
+export interface QueueTaskEvent {
+  schema: "pkm.chat.task-event/v1";
+  eventId: string;
+  source: { agent: RootAgentIdentity; chatId: string; taskId: string; attemptId: string; workerVersion: number };
+  target: { agent: RootAgentIdentity; chatId: string; taskId: string; attemptId: string; workerVersion: number };
+  receiptId: string;
+  outcome: "complete" | "failed" | "cancelled" | "interrupted";
+  createdAt: string;
+  delivery: "pending" | "delivered" | "consumed";
+  /** Absent means legacy terminal callback. Payload never grants execution permission. */
+  envelope?: { kind: "request" | "response" | "blocker" | "progress" | "callback"; logicalId: string;
+    replyTo?: string; delegator: QueueTaskEvent["source"]; text: string;
+    blocker?: QueueTask["blocker"]; executionOutcome?: QueueTaskEvent["outcome"]; reviewerAcceptance?: "pending" | "accepted" | "rejected" };
+  audit?: Array<{ disposition: "received" | "duplicate" | "stale" | "late" | "revoked" | "unrelated" | "applied"; at: string }>;
+  deliveryBlocker?: QueueTask["blocker"];
+  application?: { notification?: true; commandId: string; commandDigest: string; workerVersion: number; transition: "review" | "block" | "resume" | "progress"; reviewerAcceptance: "pending" | "accepted" | "rejected";
+    reconciliation?: { receiptId: string; sourceVersion: number; sourceAttemptId: string } };
+}
+export interface QueuedChatInput {
+  id: string; text: string; mode: "steer" | "task"; editToken?: string; attemptId?: string;
+  executionContext?: ChatExecutionContext; portalReview?: PortalReview; task?: QueueTask;
+  /** Recorded selection only. The live owner revalidates and claims the exact Harness attempt. */
+  developmentTask?: import("./development-task-contract").DevelopmentTaskVersion & {
+    specificationDigest: string; inputDigest: string;
+    chatStateDigest?: string;
+    execution?: { kind: "retry" | "continue"; previousAttemptId: string; replyId: string; inputId: string };
+    parentAttempt?: { projectId: string; workItemId: string; attemptId: string; chatId: string };
+  };
+}
+export type CanonicalQueueCommand =
+  | { operation: "priority"; expectedRevision: number; taskId: string; expectedVersion: number; priority: number }
+  | { operation: "pause" | "resume"; expectedRevision: number };
+const queueKey = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
+const queueNumber = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const queueKeys = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 10000 && value.every(queueKey) && new Set(value).size === value.length;
+const validQueueAgent = (value: RootAgentIdentity): boolean => !!value && typeof value.rootId === "string" && /^[a-f0-9]{64}$/.test(value.rootId) && queueKey(value.agentId);
+const queueTerminal = (value: string): boolean => ["complete", "failed", "cancelled", "interrupted"].includes(value);
+function validQueueTask(task: QueueTask): boolean {
+  return !!task && queueKey(task.taskId) && validQueueAgent(task.agent) && queueNumber(task.priority) && queueNumber(task.sequence)
+    && queueNumber(task.workerVersion) && ["queued", "running", "suspended", "blocked", "awaiting-review", "complete", "failed", "cancelled", "interrupted"].includes(task.status)
+    && (task.attemptId === undefined || queueKey(task.attemptId)) && queueKeys(task.dependencies) && !task.dependencies.includes(task.taskId)
+    && (task.blocker === undefined || !!task.blocker && queueKey(task.blocker.owner) && queueKey(task.blocker.action)
+      && queueKeys(task.blocker.resumeConditions) && task.blocker.resumeConditions.length > 0
+      && (task.blocker.kind === undefined || ["dependency", "authorization", "resource", "input", "checkpoint"].includes(task.blocker.kind)))
+    && (task.status !== "blocked" || !!task.blocker)
+    && (task.checkpoint === undefined || validTaskQueueCheckpoint(task.checkpoint) && task.checkpoint.taskId === task.taskId
+      && task.checkpoint.workerVersion <= task.workerVersion)
+    && (task.status !== "suspended" || !!task.checkpoint)
+    && (task.terminal === undefined ? !queueTerminal(task.status) : !!task.terminal && task.terminal.status === task.status
+      && queueTerminal(task.terminal.status) && queueKey(task.terminal.receiptId) && queueKey(task.terminal.eventId)
+      && typeof task.terminal.at === "string" && Number.isFinite(Date.parse(task.terminal.at)));
+}
+function validQueueEvent(event: QueueTaskEvent): boolean {
+  const endpoint = (value: QueueTaskEvent["source"]) => !!value && validQueueAgent(value.agent) && queueKey(value.chatId)
+    && queueKey(value.taskId) && queueKey(value.attemptId) && queueNumber(value.workerVersion);
+  return !!event && event.schema === "pkm.chat.task-event/v1" && queueKey(event.eventId) && endpoint(event.source) && endpoint(event.target)
+    && event.source.agent.rootId === event.target.agent.rootId && queueKey(event.receiptId) && queueTerminal(event.outcome)
+    && typeof event.createdAt === "string" && Number.isFinite(Date.parse(event.createdAt)) && ["pending", "delivered", "consumed"].includes(event.delivery)
+    && event.source.agent.agentId === event.source.chatId && event.target.agent.agentId === event.target.chatId
+    && (event.envelope === undefined || !!event.envelope && ["request", "response", "blocker", "progress", "callback"].includes(event.envelope.kind)
+      && queueKey(event.envelope.logicalId) && endpoint(event.envelope.delegator)
+      && event.envelope.delegator.agent.rootId === event.source.agent.rootId
+      && event.envelope.delegator.agent.agentId === event.envelope.delegator.chatId
+      && (event.envelope.replyTo === undefined || queueKey(event.envelope.replyTo))
+      && (!["response", "blocker", "progress", "callback"].includes(event.envelope.kind) || queueKey(event.envelope.replyTo))
+      && typeof event.envelope.text === "string" && event.envelope.text.length <= 16000
+      && (event.envelope.executionOutcome === undefined || queueTerminal(event.envelope.executionOutcome))
+      && (event.envelope.reviewerAcceptance === undefined || ["pending", "accepted", "rejected"].includes(event.envelope.reviewerAcceptance))
+      && (event.envelope.blocker === undefined || queueKey(event.envelope.blocker.owner) && queueKey(event.envelope.blocker.action)
+        && queueKeys(event.envelope.blocker.resumeConditions) && event.envelope.blocker.resumeConditions.length > 0)
+      && (event.envelope.kind !== "blocker" || !!event.envelope.blocker))
+    && (event.audit === undefined || Array.isArray(event.audit) && event.audit.length <= 10000 && event.audit.every(a => !!a
+      && ["received", "duplicate", "stale", "late", "revoked", "unrelated", "applied"].includes(a.disposition) && Number.isFinite(Date.parse(a.at))))
+    && (event.deliveryBlocker === undefined || queueKey(event.deliveryBlocker.owner) && queueKey(event.deliveryBlocker.action)
+      && queueKeys(event.deliveryBlocker.resumeConditions) && event.deliveryBlocker.resumeConditions.length > 0)
+    && (event.application === undefined || (event.application.notification === undefined || event.application.notification === true)
+      && queueKey(event.application.commandId) && /^[a-f0-9]{64}$/.test(event.application.commandDigest) && queueNumber(event.application.workerVersion)
+      && ["review", "block", "resume", "progress"].includes(event.application.transition)
+      && ["pending", "accepted", "rejected"].includes(event.application.reviewerAcceptance)
+      && (event.application.reconciliation === undefined || queueKey(event.application.reconciliation.receiptId)
+        && queueNumber(event.application.reconciliation.sourceVersion) && queueKey(event.application.reconciliation.sourceAttemptId)));
+}
+function queueEventIdentity(event: QueueTaskEvent): string {
+  return JSON.stringify({ ...event, delivery: "pending", audit: undefined, application: undefined, deliveryBlocker: undefined });
+}
+function auditQueueEvent(event: QueueTaskEvent, disposition: NonNullable<QueueTaskEvent["audit"]>[number]["disposition"]): void {
+  if ((event.audit?.length || 0) >= 10000) throw new Error("Event audit capacity reached; retain records and reconcile before continuing.");
+  (event.audit ||= []).push({ disposition, at: new Date().toISOString() });
+}
+function validQueueContract(chat: ApiConversation): boolean {
+  if (chat.taskHistory !== undefined && !Array.isArray(chat.taskHistory) || chat.queuedInputs !== undefined && !Array.isArray(chat.queuedInputs)) return false;
+  const tasks = [...(chat.queuedInputs || []).flatMap(input => input?.task ? [input.task] : []), ...(chat.taskHistory || [])];
+  const events = (items: QueueTaskEvent[] | undefined) => items === undefined || Array.isArray(items) && items.length <= 10000
+    && items.every(validQueueEvent) && new Set(items.map(item => item.eventId)).size === items.length;
+  return (chat.taskHistory === undefined || Array.isArray(chat.taskHistory) && chat.taskHistory.length <= 10000)
+    && tasks.every(task => validQueueTask(task) && task.agent.agentId === chat.id) && new Set(tasks.map(task => task.taskId)).size === tasks.length
+    && tasks.filter(task => task.status === "running").length <= 1
+    && (chat.queuedInputs || []).every(input => !input.task || input.id === input.task.taskId)
+    && new Set(tasks.map(task => task.sequence)).size === tasks.length
+    && (chat.taskQueueSequence === undefined || queueNumber(chat.taskQueueSequence) && tasks.every(task => task.sequence < chat.taskQueueSequence!))
+    && events(chat.taskInbox) && events(chat.taskOutbox)
+    && tasks.every(task => !task.terminal || chat.taskOutbox?.some(event => event.eventId === task.terminal!.eventId
+      && event.source.chatId === chat.id && event.source.taskId === task.taskId && event.source.attemptId === task.attemptId
+      && event.source.workerVersion === task.workerVersion && JSON.stringify(event.source.agent) === JSON.stringify(task.agent)
+      && event.receiptId === task.terminal!.receiptId && event.outcome === task.status));
+}
+/** Pure projection: neither a claim nor permission to execute. Blocked dependencies do not hold ready work. */
+export function readyQueuedTasks(chat: ApiConversation, agent: RootAgentIdentity): QueuedChatInput[] {
+  const complete = new Set((chat.taskHistory || []).filter(task => task.status === "complete").map(task => task.taskId));
+  return (chat.queuedInputs || []).filter(input => input.task?.status === "queued" && !input.editToken
+    && input.task.agent.rootId === agent.rootId && input.task.agent.agentId === agent.agentId
+    && input.task.dependencies.every(id => complete.has(id)))
+    .sort((a, b) => a.task!.priority - b.task!.priority || a.task!.sequence - b.task!.sequence);
+}
+
+/** Recorded queue evidence only. Eligibility is not an execution grant or a quiescence claim. */
+export function apiChatQueueSnapshot(chat: ApiConversation) {
+  const inputs = chat.queuedInputs || [], history = chat.taskHistory || [];
+  const agent = inputs.find(input => input.task)?.task?.agent || history[0]?.agent;
+  const eligible = new Set(agent ? readyQueuedTasks(chat, agent).map(input => input.id) : []);
+  const active = inputs.find(input => input.task?.status === "running")?.task;
+  const completed = new Set(history.filter(task => task.status === "complete").map(task => task.taskId));
+  const evidence = (task: QueueTask) => ({ taskId: task.taskId, agent: task.agent, priority: task.priority,
+    sequence: task.sequence, status: task.status, workerVersion: task.workerVersion,
+    attemptId: task.attemptId, dependencies: task.dependencies, blocker: task.blocker,
+    checkpointId: task.checkpoint?.id, terminal: task.terminal });
+  const tasks = inputs.map(input => {
+    const task = input.task;
+    const missing = task?.dependencies.filter(id => !completed.has(id)) || [];
+    const state = !task ? "unknown"
+      : task.status === "running" ? task.blocker?.kind === "checkpoint" ? "checkpoint-needed" : "running"
+      : task.status === "awaiting-review" || task.blocker?.kind === "input" ? "waiting-input"
+      : task.status === "suspended" ? "paused"
+      : task.status === "blocked" || missing.length ? task?.blocker?.kind === "resource" ? "resource-blocked"
+        : task?.blocker?.kind === "authorization" ? "authorization-blocked" : "blocked"
+      : chat.paused ? "paused"
+      : eligible.has(input.id) && !active ? "ready" : task.status === "queued" ? "queued" : "unknown";
+    return { id: input.id, text: input.text, mode: input.mode, current: true, state, task: task ? evidence(task) : undefined,
+      missingDependencies: missing, editing: !!input.editToken,
+      priorityEditable: task?.status === "queued" && !task.attemptId && !input.editToken };
+  }).sort((a, b) => Number(b.task?.status === "running") - Number(a.task?.status === "running")
+    || (a.task?.priority ?? Number.MAX_SAFE_INTEGER) - (b.task?.priority ?? Number.MAX_SAFE_INTEGER)
+    || (a.task?.sequence ?? Number.MAX_SAFE_INTEGER) - (b.task?.sequence ?? Number.MAX_SAFE_INTEGER));
+  return { schema: "pkm.chat.queue-snapshot/v1" as const, authority: "stored-chat" as const,
+    revision: chat.revision || 0, agent,
+    relationship: chat.workerActivity ? { kind: "worker", managerChatId: chat.workerActivity.managerChatId,
+      state: chat.workerActivity.state, attemptId: chat.workerActivity.attemptId } : { kind: "chat" },
+    paused: chat.paused === true, activeTaskId: active?.taskId, tasks,
+    omittedHistory: Math.max(0, history.length - 20),
+    history: history.slice(-20).map(task => ({ ...evidence(task), current: false,
+      state: task.status === "complete" ? "completed" : task.status === "interrupted" ? "unknown" : task.status })) };
+}
 export interface ChatDelegation {
   writeScope?: string[];
   resources?: string[];
@@ -56,6 +229,8 @@ export interface ChatDelegation {
   batchId?: string;
   activityId?: string;
   attemptId?: string;
+  unavailableAttemptId?: string;
+  acknowledgedAttemptId?: string;
   temporary?: boolean;
   archived?: boolean;
 }
@@ -177,6 +352,7 @@ export interface ChatMessage {
 }
 export interface ApiConversation {
   workflowMode?: ChatWorkflowMode;
+  managerSession?: ChatManagerSession;
   plans?: ChatPlan[];
   agentProfileId?: string;
   version: 1;
@@ -198,6 +374,10 @@ export interface ApiConversation {
   updatedAt: string;
   messages: ChatMessage[];
   queuedInputs?: QueuedChatInput[];
+  taskQueueSequence?: number;
+  taskHistory?: QueueTask[];
+  taskInbox?: QueueTaskEvent[];
+  taskOutbox?: QueueTaskEvent[];
   debugRequest?: { inputId: string; status: "investigating" | "completed" | "blocked" | "needs_input"; goal: string; reason?: string; evidenceCallIds?: string[] };
   workGoal?: ChatWorkGoal;
   workGoalHistory?: ChatWorkGoal[];
@@ -504,6 +684,7 @@ export function apiChatHarnessSnapshot(chat: ApiConversation, fullResults = fals
       mode: chat.workflowMode, plan: currentChatPlan(chat), approvalIsNotPermissionOrCompletion: true,
     } } : {}),
     waiting: current.kind === "waiting" ? { kind: /answer|approval|input/i.test(current.label) ? "user" : "dependency", detail: current.label } : undefined,
+    ...(chat.queuedInputs !== undefined || chat.taskHistory !== undefined ? { queue: apiChatQueueSnapshot(chat) } : {}),
     queuedInputs: (chat.queuedInputs || []).map(input => ({ id: input.id, mode: input.mode, text: input.text, ...(input.editToken ? { editToken: input.editToken } : {}) })),
     attempts,
   };
@@ -567,12 +748,12 @@ export class ApiChatStore {
   readonly library: ChatLibrary;
   readonly workerTrees: WorkerTreeStore;
   private readonly history: ChatHistoryStorage;
-  private readonly queueSnapshots = new WeakMap<ApiConversation, { fingerprint: string; inputs: QueuedChatInput[] }>();
+  private readonly queueSnapshots = new WeakMap<ApiConversation, { fingerprint: string; inputs: QueuedChatInput[]; sequence?: number }>();
 
   private rememberQueue(chat: ApiConversation, stored: StoredChat): void {
-    const { revision, updatedAt, queuedInputs, ...state } = stored;
+    const { revision, updatedAt, queuedInputs, taskQueueSequence, ...state } = stored;
     this.queueSnapshots.set(chat, { fingerprint: createHash("sha256").update(JSON.stringify(state)).digest("hex"),
-      inputs: JSON.parse(JSON.stringify(queuedInputs || [])) });
+      inputs: JSON.parse(JSON.stringify(queuedInputs || [])), sequence: taskQueueSequence });
   }
 
   private reconcileQueue(chat: ApiConversation, current: ApiConversation): void {
@@ -586,6 +767,7 @@ export class ApiChatStore {
     if ((current.revision || 0) === (chat.revision || 0)) return;
     const persisted = this.queueSnapshots.get(current);
     if (!snapshot || !persisted || persisted.fingerprint !== snapshot.fingerprint || current.progress?.status !== "running"
+      || (current.taskQueueSequence ?? 0) < (snapshot.sequence ?? 0)
       || !chat.progress?.attemptId || current.progress.attemptId !== chat.progress.attemptId
       || current.progress.ownerPid !== process.pid || current.progress.ownerHost !== hostname()) return;
     const merged = (current.queuedInputs || []).filter(input => !removed.has(input.id));
@@ -594,6 +776,7 @@ export class ApiChatStore {
     }
     if (merged.length > 20) throw new Error("The Chat already has 20 queued inputs.");
     chat.queuedInputs = merged;
+    chat.taskQueueSequence = current.taskQueueSequence;
     chat.revision = current.revision;
     this.queueSnapshots.set(chat, persisted);
   }
@@ -852,6 +1035,13 @@ export class ApiChatStore {
     withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat history", () => this.saveUnlocked(chat, initializeSession, taskTitle));
   }
 
+  async saveAsync(chat: ApiConversation, beforeSave: () => void): Promise<void> {
+    await withCrossProcessLock(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat history", 2000, async () => {
+      beforeSave();
+      this.saveUnlocked(chat, false);
+    });
+  }
+
   bindRecordedRecipe(chat: ApiConversation, binding: HarnessBinding): void {
     const runId = binding.recipeRunId;
     if (!runId) return;
@@ -908,8 +1098,13 @@ export class ApiChatStore {
 
   private saveUnlocked(chat: ApiConversation, initializeSession: boolean, taskTitle?: string): void {
     if (this.library.read().placements[chat.id]?.trashedAt) throw new Error("Restore this Chat from Trash before changing it.");
+    if (chat.managerSession !== undefined) assertChatManagerSession(chat.managerSession, chat.id);
     if (chat.activityCreditLimit !== undefined && !validActivityCreditLimit(chat.activityCreditLimit)) throw new Error("Invalid Chat activity credit limit.");
     this.validateImages(chat);
+    if (!validQueueContract(chat) || [...(chat.queuedInputs || []).flatMap(i => i.task ? [i.task] : []), ...(chat.taskHistory || [])]
+      .some(task => task.agent.rootId !== this.queueAgent(chat.id).rootId)
+      || chat.taskInbox?.some(event => event.target.chatId !== chat.id || event.target.agent.rootId !== this.queueAgent(chat.id).rootId)
+      || chat.taskOutbox?.some(event => event.source.chatId !== chat.id || event.source.agent.rootId !== this.queueAgent(chat.id).rootId)) throw new Error("Invalid persistent task queue contract.");
     const file = this.file(chat.id);
     if (!fs.existsSync(file) && chat.revision !== undefined) throw new Error("This Chat was deleted in another window. Choose another Chat.");
     const previousChat = fs.existsSync(file) ? this.observe(chat) : undefined;
@@ -1039,6 +1234,7 @@ export class ApiChatStore {
     const before = !recoverInterrupted ? ApiChatStore.fileStamp(file) : undefined;
     const stored = JSON.parse(fs.readFileSync(file, "utf8")) as StoredChat;
     const chat = this.history.unpack(stored);
+    if (chat?.managerSession !== undefined) assertChatManagerSession(chat.managerSession, chat.id);
     const contextsValid = (items: ChatContext[]) => Array.isArray(items) && items.every(item => item && typeof item.id === "string" && typeof item.label === "string" && typeof item.content === "string");
     const progressValid = (run: ApiChatProgress) => run && Number.isFinite(run.startedAt) && (run.finishedAt === undefined || Number.isFinite(run.finishedAt)) && ["running", "complete", "cancelled", "failed"].includes(run.status) && typeof run.model === "string"
       && (run.executionContext === undefined || validStoredExecutionContext(run.executionContext))
@@ -1102,6 +1298,8 @@ export class ApiChatStore {
           || record.batchId !== undefined && !/^[a-f0-9-]{36}$/.test(record.batchId)
           || record.activityId !== undefined && !/^[a-f0-9-]{36}$/.test(record.activityId)
           || record.attemptId !== undefined && !/^[a-f0-9-]{36}$/.test(record.attemptId)
+          || record.acknowledgedAttemptId !== undefined && (typeof record.acknowledgedAttemptId !== "string"
+            || !/^[a-f0-9-]{36}$/.test(record.acknowledgedAttemptId) || record.acknowledgedAttemptId !== record.attemptId)
           || record.temporary !== undefined && typeof record.temporary !== "boolean"
           || !validWorkerScope(record)
           || record.archived !== undefined && typeof record.archived !== "boolean"))
@@ -1117,6 +1315,7 @@ export class ApiChatStore {
       || chat.workspaceNamespace !== undefined && chat.workspaceNamespace !== path.basename(path.dirname(file))
       || chat.customTitle !== undefined && typeof chat.customTitle !== "boolean"
       || chat.queuedInputs !== undefined && (!Array.isArray(chat.queuedInputs) || chat.queuedInputs.length > 20 || chat.queuedInputs.some(input => !input || typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id) || typeof input.text !== "string" || !input.text.trim() || input.text.length > 16_000 || !["steer", "task"].includes(input.mode) || input.editToken !== undefined && (typeof input.editToken !== "string" || !/^[a-f0-9-]{36}$/.test(input.editToken)) || input.attemptId !== undefined && (typeof input.attemptId !== "string" || input.attemptId.length > 80) || input.executionContext !== undefined && !validStoredExecutionContext(input.executionContext) || input.portalReview !== undefined && !validPortalReview(input.portalReview)) || new Set(chat.queuedInputs.map(input => input.id)).size !== chat.queuedInputs.length)
+      || !validQueueContract(chat)
       || chat.workGoal !== undefined && !validWorkGoal(chat.workGoal)
       || chat.workGoalHistory !== undefined && (!Array.isArray(chat.workGoalHistory)
         || chat.workGoalHistory.some(goal => !validWorkGoal(goal) || goal.status === "active" || goal.id === chat.workGoal?.id)
@@ -1285,13 +1484,376 @@ export class ApiChatStore {
     }
   }
 
-  enqueueInput(chat: ApiConversation, input: QueuedChatInput): ApiConversation {
+  /** Stable Root identity is local-store scoped; callers must not treat it as a grant. */
+  queueAgent(agentId: string): RootAgentIdentity {
+    if (!queueKey(agentId)) throw new Error("Invalid Agent identity.");
+    return { rootId: createHash("sha256").update(fs.realpathSync(this.stateDirectory)).digest("hex"), agentId };
+  }
+
+  /** Caller supplies live account authority; the lock fences the exact authorized snapshot. */
+  controlQueue(chatId: string, command: CanonicalQueueCommand): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat queue control", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      if (!command || !queueNumber(command.expectedRevision) || command.expectedRevision !== (current.revision || 0)) {
+        throw new Error("Stale queue snapshot. Refresh before changing the queue.");
+      }
+      const tasks = (current.queuedInputs || []).filter(input => input.task);
+      const agent = this.queueAgent(chatId);
+      if (!tasks.length || tasks.some(input => input.task!.agent.rootId !== agent.rootId || input.task!.agent.agentId !== agent.agentId)) {
+        throw new Error("The current canonical Agent queue is unavailable.");
+      }
+      if (command.operation === "priority") {
+        const input = tasks.find(input => input.task!.taskId === command.taskId), task = input?.task;
+        if (!task || !queueNumber(command.expectedVersion) || task.workerVersion !== command.expectedVersion
+          || task.status !== "queued" || task.attemptId || input!.editToken || !queueNumber(command.priority)) {
+          throw new Error("Stale or claimed task. Only unclaimed, unedited queued tasks can change priority.");
+        }
+        input!.task = { ...task, priority: command.priority, workerVersion: task.workerVersion + 1 };
+      } else if (command.operation === "pause" || command.operation === "resume") {
+        // Admission pause never interrupts or certifies the safety of a running attempt.
+        current.paused = command.operation === "pause";
+      } else throw new Error("Unsupported queue control. Cancellation and preemption require runtime receipts.");
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** Missing quiescence is an observation, not a new worker transition or attempt fence. */
+  markQueueCheckpointNeeded(chatId: string, taskId: string, expectedVersion: number): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat queue checkpoint observation", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      const task = current.queuedInputs?.find(input => input.task?.taskId === taskId)?.task;
+      const agent = this.queueAgent(chatId);
+      if (!task || task.workerVersion !== expectedVersion || task.status !== "running"
+        || task.agent.rootId !== agent.rootId || task.agent.agentId !== agent.agentId) throw new Error("Stale checkpoint observation.");
+      const blocker: NonNullable<QueueTask["blocker"]> = { kind: "checkpoint", owner: "runtime",
+        action: "Reconcile effects and prove quiescence", resumeConditions: ["durable-quiescent-boundary"] };
+      if (JSON.stringify(task.blocker) === JSON.stringify(blocker)) return current;
+      task.blocker = blocker;
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** One locked canonical save. Admission also fences the snapshot checked by live authority. */
+  updateQueueTask(chatId: string, taskId: string, expectedVersion: number, next: QueueTask, expectedRevision?: number): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task transition", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      if (expectedRevision !== undefined && (!queueNumber(expectedRevision) || expectedRevision !== (current.revision || 0))) {
+        throw new Error("Stale queue snapshot. Reauthorize the current queue before transitioning a task.");
+      }
+      const input = current.queuedInputs?.find(item => item.task?.taskId === taskId);
+      const task = input?.task;
+      if (task?.status === "running" && next.status === "suspended"
+        && (!next.checkpoint || !safeTaskQueueCheckpoint(next.checkpoint))) {
+        throw new Error("Automatic suspension requires a safe checkpoint: objective/input/grant, boundary, child/process/resource references must be consistent and effects resolved.");
+      }
+      if (!task || task.workerVersion !== expectedVersion || next.taskId !== taskId
+        || next.sequence !== task.sequence || JSON.stringify(next.agent) !== JSON.stringify(task.agent)
+        || task.agent.rootId !== this.queueAgent(chatId).rootId || next.workerVersion !== expectedVersion + 1
+        || next.terminal || queueTerminal(next.status) || !validQueueTask(next)) throw new Error("Invalid or stale task transition.");
+      const transitions: Record<string, string[]> = {
+        queued: ["queued", "running", "blocked"], running: ["running", "suspended", "blocked", "awaiting-review"],
+        suspended: ["suspended", "queued", "running", "blocked"], blocked: ["blocked", "queued"], "awaiting-review": ["awaiting-review", "queued"],
+      };
+      if (!transitions[task.status]?.includes(next.status)) throw new Error("Invalid task status transition.");
+      if (task.status !== "running" && next.status === "running" && current.paused)
+        throw new Error("This Chat is paused. Resume admission before claiming a task.");
+      if (next.status === "running" && (task.status === "queued" && readyQueuedTasks(current, task.agent)[0]?.id !== input?.id
+        || !next.attemptId || current.queuedInputs?.some(item => item.task?.status === "running" && item.task.taskId !== taskId
+          && item.task.agent.rootId === task.agent.rootId && item.task.agent.agentId === task.agent.agentId))) throw new Error("Task is not ready or Agent is already running.");
+      if (next.attemptId !== task.attemptId && !(task.status === "queued" && next.status === "running" && !task.attemptId)
+        && !(task.status === "suspended" && ["queued", "running"].includes(next.status))) throw new Error("An attempt can change only on initial claim or linked restore.");
+      if (task.checkpoint && JSON.stringify({ ...next.checkpoint, restore: undefined }) !== JSON.stringify({ ...task.checkpoint, restore: undefined })
+        && !(task.status === "running" && next.status === "suspended")) throw new Error("A retained checkpoint cannot be removed or rewritten.");
+      if (task.checkpoint?.restore && task.status !== "running" && next.status !== "suspended"
+        && JSON.stringify(next.checkpoint?.restore) !== JSON.stringify(task.checkpoint.restore)) throw new Error("Restore linkage cannot be rewritten.");
+      if (next.status === "suspended" && task.status === "running" && (!next.checkpoint || next.checkpoint.attemptId !== task.attemptId
+        || next.checkpoint.workerVersion !== expectedVersion || !safeTaskQueueCheckpoint(next.checkpoint)
+        || task.checkpoint?.completedToolReceipts.some(receipt => !next.checkpoint!.completedToolReceipts.some(item => item.toolCallId === receipt.toolCallId && item.receiptId === receipt.receiptId)))) throw new Error("Automatic suspension requires a safe checkpoint without uncertain effects and retains completed receipts.");
+      if (task.status === "suspended" && ["queued", "running"].includes(next.status)) {
+        const checkpoint = next.checkpoint;
+        if (!checkpoint?.restore || !safeTaskQueueCheckpoint(checkpoint) || next.attemptId !== checkpoint.restore.attemptId
+          || JSON.stringify({ ...checkpoint, restore: undefined }) !== JSON.stringify(task.checkpoint)) throw new Error("Restore must link a new attempt to the unchanged safe checkpoint.");
+      }
+      input!.task = JSON.parse(JSON.stringify(next));
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** Terminal outcome and callback are in the same canonical Chat snapshot, never two writes. */
+  finishQueueTask(chatId: string, event: QueueTaskEvent): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task completion", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      if (!validQueueEvent(event) || event.delivery !== "pending" || event.source.chatId !== chatId || event.audit || event.application
+        || event.envelope && (event.envelope.kind !== "callback" || event.envelope.executionOutcome !== event.outcome)
+        || event.source.agent.rootId !== this.queueAgent(chatId).rootId) throw new Error("Invalid terminal callback.");
+      if (event.envelope) {
+        const request = current.taskInbox?.find(e => e.eventId === event.envelope!.replyTo && e.envelope?.kind === "request");
+        if (!request || request.target.taskId !== event.source.taskId || request.target.attemptId !== event.source.attemptId
+          || request.envelope!.logicalId !== event.envelope.logicalId
+          || JSON.stringify(request.source) !== JSON.stringify(event.target)
+          || JSON.stringify(request.source) !== JSON.stringify(event.envelope.delegator)) throw new Error("Unrelated terminal delegator.");
+      }
+      const prior = current.taskOutbox?.find(item => item.eventId === event.eventId);
+      if (prior) {
+        if (JSON.stringify({ ...prior, delivery: "pending" }) !== JSON.stringify(event)) throw new Error("Callback identity conflict.");
+        return current;
+      }
+      const input = current.queuedInputs?.find(item => item.task?.taskId === event.source.taskId);
+      const task = input?.task;
+      if (!task || task.attemptId !== event.source.attemptId || task.workerVersion !== event.source.workerVersion
+        || JSON.stringify(task.agent) !== JSON.stringify(event.source.agent)) throw new Error("Stale terminal callback.");
+      const terminal: QueueTask = { ...task, status: event.outcome,
+        terminal: { status: event.outcome, receiptId: event.receiptId, eventId: event.eventId, at: event.createdAt } };
+      (current.taskHistory ||= []).push(terminal);
+      current.queuedInputs = current.queuedInputs!.filter(item => item !== input);
+      (current.taskOutbox ||= []).push(JSON.parse(JSON.stringify(event)));
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** Only absence/explicit lifecycle unavailability is recoverable; corrupt identities still throw. */
+  loadQueueRecipient(chatId: string): ApiConversation {
+    if (!fs.existsSync(this.file(chatId))) throw new QueueRecipientUnavailableError(chatId);
+    const chat = this.load(chatId, false);
+    if (this.library.read().placements[chatId]?.trashedAt) throw new QueueRecipientUnavailableError(chatId);
+    if (chat.sessionId) {
+      const file = path.join(this.stateDirectory, "agent-sessions", `${chat.sessionId}.json`);
+      if (fs.existsSync(path.join(this.stateDirectory, "agent-sessions-trash", `${chat.sessionId}.json`)) || !fs.existsSync(file))
+        throw new QueueRecipientUnavailableError(chatId);
+      if (JSON.parse(fs.readFileSync(file, "utf8")).status === "stopped") throw new QueueRecipientUnavailableError(chatId);
+    }
+    this.assertAvailable(chat);
+    return chat;
+  }
+
+  blockQueueDelivery(chatId: string, eventId: string): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat delivery blocker", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      const event = current.taskOutbox?.find(e => e.eventId === eventId);
+      if (!event || !validQueueEvent(event)) throw new Error("Invalid delivery event identity.");
+      if (event.delivery !== "pending") return current;
+      try { this.loadQueueRecipient(event.target.chatId); return current; }
+      catch (error) { if (!(error instanceof QueueRecipientUnavailableError)) throw error; }
+      const blocker = { owner: event.target.chatId, action: "Restore original recipient and retry delivery",
+        resumeConditions: ["original-recipient-available", "current-event-authorization"] };
+      if (JSON.stringify(event.deliveryBlocker) !== JSON.stringify(blocker)) {
+        event.deliveryBlocker = blocker;
+        this.saveUnlocked(current, false);
+      }
+      return current;
+    });
+  }
+
+  /** Persist before acknowledging delivery. Correlation checks are not permission checks: B/C must authorize sender. */
+  receiveQueueEvent(chatId: string, event: QueueTaskEvent, options: {
+    disposition?: "revoked"; requestInput?: { text: string; executionContext: ChatExecutionContext; priority?: number; dependencies?: string[] };
+  } = {}): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task inbox", () => {
+      if (!validQueueEvent(event) || event.target.chatId !== chatId || event.target.agent.rootId !== this.queueAgent(chatId).rootId
+        || event.application || event.audit || event.deliveryBlocker) throw new Error("Invalid, forged or cross-Root task inbox event.");
+      const current = this.loadQueueRecipient(chatId);
+      const source = this.load(event.source.chatId, false);
+      const persisted = source.taskOutbox?.find(item => item.eventId === event.eventId);
+      if (!persisted || queueEventIdentity(persisted) !== queueEventIdentity(event)) throw new Error("Forged or conflicting source event: durable source outbox required.");
+      const prior = current.taskInbox?.find(item => item.eventId === event.eventId);
+      if (prior) {
+        if (queueEventIdentity(prior) !== queueEventIdentity(event)) throw new Error("Inbox event identity conflict.");
+        auditQueueEvent(prior, "duplicate");
+        if (options.disposition) auditQueueEvent(prior, options.disposition);
+        else if (current.taskHistory?.some(t => t.taskId === event.target.taskId)) auditQueueEvent(prior, "late");
+        else if (current.queuedInputs?.some(i => i.task?.taskId === event.target.taskId
+          && (i.task.workerVersion !== event.target.workerVersion || i.task.attemptId !== event.target.attemptId))) auditQueueEvent(prior, "stale");
+        this.saveUnlocked(current, false);
+        return current;
+      }
+      let task = current.queuedInputs?.find(item => item.task?.taskId === event.target.taskId)?.task;
+      const received: QueueTaskEvent = { ...JSON.parse(JSON.stringify(event)), delivery: "delivered" };
+      if (!task && event.envelope?.kind === "request" && options.requestInput && !options.disposition
+        && !(current.taskHistory || []).some(t => t.taskId === event.target.taskId)) {
+        const input = options.requestInput;
+        if ((current.queuedInputs?.length || 0) >= 20 || current.queuedInputs?.some(i => i.task?.status === "running")
+          || !/^[a-f0-9-]{36}$/.test(event.target.taskId) || event.target.workerVersion !== 0
+          || input.text !== event.envelope.text || !input.text.trim() || input.text.length > 16000) throw new Error("Invalid or non-idle request recipient.");
+        this.assertExecutionContext(input.executionContext);
+        const sequence = current.taskQueueSequence ?? Math.max(-1, ...[...(current.queuedInputs || []).flatMap(i => i.task ? [i.task.sequence] : []), ...(current.taskHistory || []).map(t => t.sequence)]) + 1;
+        task = { taskId: event.target.taskId, agent: event.target.agent, attemptId: event.target.attemptId,
+          workerVersion: 0, sequence, priority: input.priority ?? 2, dependencies: input.dependencies || [], status: "blocked",
+          blocker: { owner: "runtime", action: "Validate current grants and request inputs", resumeConditions: ["runtime-authorized-request"] } };
+        if (!validQueueTask(task)) throw new Error("Invalid request task.");
+        (current.queuedInputs ||= []).push({ id: task.taskId, text: input.text, mode: "task", executionContext: input.executionContext, task });
+        current.taskQueueSequence = sequence + 1;
+      }
+      const terminal = current.taskHistory?.find(t => t.taskId === event.target.taskId);
+      const request = event.envelope?.replyTo ? current.taskOutbox?.find(e => e.eventId === event.envelope!.replyTo && e.envelope?.kind === "request") : undefined;
+      const unrelatedReply = event.envelope && event.envelope.kind !== "request" && (!request
+        || request.envelope!.logicalId !== event.envelope.logicalId
+        || JSON.stringify(request.source) !== JSON.stringify(event.envelope.delegator)
+        || JSON.stringify(request.source) !== JSON.stringify(event.target)
+        || JSON.stringify(request.target.agent) !== JSON.stringify(event.source.agent)
+        || request.target.taskId !== event.source.taskId || request.target.chatId !== event.source.chatId
+        || request.target.attemptId !== event.source.attemptId);
+      const disposition = options.disposition || (unrelatedReply ? "unrelated" : terminal || !task && !!request ? "late" : !task ? "unrelated"
+        : task.workerVersion !== event.target.workerVersion || task.attemptId !== event.target.attemptId ? "stale" : "received");
+      auditQueueEvent(received, disposition);
+      (current.taskInbox ||= []).push(received);
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** Runtime authorizes the sender. Storage proves only canonical source correlation, not grants. */
+  postQueueEvent(chatId: string, event: QueueTaskEvent): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task outbox", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      if (!validQueueEvent(event) || !event.envelope || event.envelope.kind === "callback" || event.delivery !== "pending"
+        || event.audit || event.application || event.source.chatId !== chatId || event.source.agent.rootId !== this.queueAgent(chatId).rootId) throw new Error("Invalid collaboration outbox event.");
+      const prior = current.taskOutbox?.find(e => e.eventId === event.eventId);
+      if (prior) {
+        if (queueEventIdentity(prior) !== queueEventIdentity(event)) throw new Error("Outbox event identity conflict.");
+        return current;
+      }
+      const task = current.queuedInputs?.find(i => i.task?.taskId === event.source.taskId)?.task;
+      if (!task || task.attemptId !== event.source.attemptId || task.workerVersion !== event.source.workerVersion) throw new Error("Stale source task.");
+      if (event.envelope.kind === "request") {
+        if (JSON.stringify(event.envelope.delegator) !== JSON.stringify(event.source)) throw new Error("Conflicting request delegator.");
+      } else {
+        const request = current.taskInbox?.find(e => e.eventId === event.envelope!.replyTo && e.envelope?.kind === "request");
+        if (!request || request.target.taskId !== event.source.taskId || request.target.attemptId !== event.source.attemptId
+          || request.envelope!.logicalId !== event.envelope.logicalId
+          || JSON.stringify(request.source) !== JSON.stringify(event.envelope.delegator)
+          || JSON.stringify(request.source) !== JSON.stringify(event.target)) throw new Error("Unrelated collaboration reply.");
+      }
+      (current.taskOutbox ||= []).push(JSON.parse(JSON.stringify(event)));
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  /** Inbox application and its task transition commit together. Authorization/receipts remain runtime-owned. */
+  applyQueueEvent(chatId: string, eventId: string, command: {
+    commandId: string; expectedVersion: number; transition: "review" | "block" | "resume" | "progress";
+    /** Consume into a non-executing notification on this original event; never create a replacement task. */
+    notification?: true;
+    reviewerAcceptance?: "pending" | "accepted" | "rejected"; blocker?: QueueTask["blocker"];
+    /** Runtime attests current grants, source receipts and unchanged logical child binding. Not authorization itself. */
+    reconciliation?: { receiptId: string; sourceVersion: number; sourceAttemptId: string };
+  }): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task inbox application", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      const event = current.taskInbox?.find(e => e.eventId === eventId);
+      if (!event || !queueKey(command.commandId) || !queueNumber(command.expectedVersion)) throw new Error("Unknown event or invalid application command.");
+      const application = { commandId: command.commandId,
+        commandDigest: createHash("sha256").update(JSON.stringify([command.commandId, command.expectedVersion, command.transition,
+          command.reviewerAcceptance || "pending", command.blocker || null, ...(command.reconciliation ? [command.reconciliation] : []),
+          ...(command.notification ? ["notification"] : [])])).digest("hex"), workerVersion: command.expectedVersion + (command.notification ? 0 : 1),
+        ...(command.notification ? { notification: true as const } : {}),
+        transition: command.transition, reviewerAcceptance: command.reviewerAcceptance || "pending" as const,
+        ...(command.reconciliation ? { reconciliation: command.reconciliation } : {}) };
+      if (event.application) {
+        if (JSON.stringify(event.application) !== JSON.stringify(application)) throw new Error("Conflicting or duplicate application command.");
+        return current;
+      }
+      if (event.delivery === "consumed") throw new Error("Legacy consumed event cannot be reapplied without its original application receipt.");
+      if (current.taskInbox?.some(e => e.application?.commandId === command.commandId)) throw new Error("Application identity already used.");
+      const task = current.queuedInputs?.find(i => i.task?.taskId === event.target.taskId)?.task;
+      const reconciliation = command.reconciliation;
+      if (reconciliation) {
+        const source = this.load(event.source.chatId, false);
+        const sourceTask = [...(source.queuedInputs || []).flatMap(i => i.task ? [i.task] : []), ...(source.taskHistory || [])]
+          .find(t => t.taskId === event.source.taskId);
+        const persisted = source.taskOutbox?.find(e => e.eventId === eventId);
+        if (!queueKey(reconciliation.receiptId) || !sourceTask || !persisted
+          || queueEventIdentity(persisted) !== queueEventIdentity(event)
+          || sourceTask.workerVersion !== reconciliation.sourceVersion || sourceTask.attemptId !== reconciliation.sourceAttemptId
+          || event.source.attemptId !== reconciliation.sourceAttemptId || event.source.workerVersion !== reconciliation.sourceVersion
+          || !event.envelope || event.envelope.kind === "request") throw new Error("Invalid current-runtime reconciliation or stale source.");
+      }
+      if (command.notification) {
+        if (task && !queueTerminal(task.status) || !reconciliation || command.transition !== "review" || command.blocker
+          || command.expectedVersion !== event.target.workerVersion
+          || !event.envelope || !["callback", "response"].includes(event.envelope.kind)
+          || event.audit?.some(a => ["revoked", "unrelated"].includes(a.disposition)))
+          throw new Error("Invalid or unauthorized original callback notification.");
+      } else if (!task || task.workerVersion !== command.expectedVersion || task.attemptId !== event.target.attemptId
+        || event.audit?.some(a => ["late", "revoked", "unrelated"].includes(a.disposition))
+        || (!reconciliation && (task.workerVersion !== event.target.workerVersion || event.audit?.some(a => a.disposition === "stale")))) {
+        throw new Error("Stale, revoked or unrelated inbox application.");
+      }
+      if (event.envelope && event.envelope.kind !== "request") {
+        const request = current.taskOutbox?.find(e => e.eventId === event.envelope!.replyTo && e.envelope?.kind === "request");
+        if (!request || request.envelope!.logicalId !== event.envelope.logicalId
+          || JSON.stringify(request.source) !== JSON.stringify(event.envelope.delegator)
+          || JSON.stringify(request.source) !== JSON.stringify(event.target)
+          || JSON.stringify(request.target.agent) !== JSON.stringify(event.source.agent)
+          || request.target.taskId !== event.source.taskId || request.target.chatId !== event.source.chatId
+          || request.target.attemptId !== event.source.attemptId) throw new Error("Unrelated reply correlation.");
+      }
+      if (command.notification) {
+        event.application = application;
+        event.delivery = "consumed";
+        auditQueueEvent(event, "applied");
+        this.saveUnlocked(current, false);
+        return current;
+      }
+      // Notification application returned above without touching an obsolete task.
+      // Keep an explicit live-task guard here for both runtime safety and type narrowing.
+      if (!task) throw new Error("Missing live target for task transition.");
+      const next = JSON.parse(JSON.stringify(task)) as QueueTask;
+      if (command.transition === "review" && ["running", "blocked", "awaiting-review"].includes(task.status)
+        && (!event.envelope || ["response", "callback"].includes(event.envelope.kind))) next.status = "awaiting-review";
+      else if (command.transition === "block" && command.blocker && task.status !== "suspended") { next.status = "blocked"; next.blocker = command.blocker; }
+      else if (command.transition === "resume" && ["blocked", "awaiting-review"].includes(task.status)) { next.status = "queued"; delete next.blocker; }
+      else if (command.transition !== "progress" || event.envelope?.kind !== "progress") throw new Error("Disallowed inbox business transition.");
+      next.workerVersion++;
+      if (!validQueueTask(next)) throw new Error("Invalid inbox task transition.");
+      Object.assign(task, next);
+      if (!next.blocker) delete task.blocker;
+      event.application = application;
+      event.delivery = "consumed";
+      auditQueueEvent(event, "applied");
+      this.saveUnlocked(current, false);
+      return current;
+    });
+  }
+
+  acknowledgeQueueEvent(chatId: string, eventId: string, side: "inbox" | "outbox"): ApiConversation {
+    return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat task acknowledgement", () => {
+      const current = this.load(chatId, false);
+      this.assertAvailable(current);
+      const event = (side === "inbox" ? current.taskInbox : current.taskOutbox)?.find(item => item.eventId === eventId);
+      if (!event) throw new Error("Unknown task event.");
+      if (side === "inbox" && !event.application) throw new Error("Inbox consumption requires atomic applyQueueEvent.");
+      if (side === "outbox") {
+        const target = this.load(event.target.chatId, false);
+        if (!target.taskInbox?.some(item => item.eventId === eventId && queueEventIdentity(item) === queueEventIdentity(event))) throw new Error("Durable target delivery is required before acknowledgement.");
+      }
+      const delivery = side === "inbox" ? "consumed" : "delivered";
+      if (event.delivery !== delivery || event.deliveryBlocker) {
+        event.delivery = delivery; delete event.deliveryBlocker; this.saveUnlocked(current, false);
+      }
+      return current;
+    });
+  }
+
+  enqueueInput(chat: ApiConversation, input: QueuedChatInput, queueMode: "canonical" | "legacy" = "canonical"): ApiConversation {
     return withCrossProcessLockSync(path.join(this.stateDirectory, "api-chats", "chats.lock"), "Chat history", () => {
       const current = this.load(chat.id, false);
       this.assertAvailable(current);
       if (!input.executionContext || !/^[a-f0-9-]{36}$/.test(input.id) || !input.text.trim() || input.text.length > 16_000 || !["steer", "task"].includes(input.mode)) throw new Error("Choose a valid input with sending-window context.");
       if (input.portalReview !== undefined && !validPortalReview(input.portalReview)) throw new Error("Invalid Portal status event.");
       if (input.editToken !== undefined) throw new Error("New queued messages cannot claim an editor.");
+      if (!["canonical", "legacy"].includes(queueMode) || queueMode === "legacy" && input.task) throw new Error("Legacy input admission cannot downgrade a canonical task.");
       this.assertExecutionContext(input.executionContext);
       if (input.mode === "steer" && newWorkGoal.test(input.text)) throw new Error("A new task must be submitted as a separate task, not as steering.");
       if (current.paused && !input.portalReview) throw new Error("This Chat is paused. Resume it before sending another request.");
@@ -1305,7 +1867,17 @@ export class ApiChatStore {
 
       const priorReview = input.portalReview ? current.queuedInputs?.findIndex(item => item.portalReview?.pairId === input.portalReview!.pairId && item.portalReview.requestId === input.portalReview!.requestId) ?? -1 : -1;
       if (priorReview < 0 && (current.queuedInputs?.length || 0) >= 20) throw new Error("The Chat already has 20 queued inputs.");
-      const queued = { ...input, ...(input.mode === "steer" ? { attemptId: current.progress?.attemptId } : {}) };
+      const queued: QueuedChatInput = { ...input, ...(input.mode === "steer" ? { attemptId: current.progress?.attemptId } : {}) };
+      if (input.mode === "task" && !input.portalReview && queueMode === "canonical") {
+        const sequence = current.taskQueueSequence ?? Math.max(-1, ...[...(current.queuedInputs || []).flatMap(item => item.task ? [item.task.sequence] : []), ...(current.taskHistory || []).map(task => task.sequence)]) + 1;
+        queued.task = { taskId: input.task?.taskId || input.id, agent: input.task?.agent || this.queueAgent(current.id),
+          priority: input.task?.priority ?? 2, sequence, status: "queued", workerVersion: 0, dependencies: input.task?.dependencies || [],
+          ...(input.developmentTask ? { developmentTask: structuredClone(input.developmentTask) } : {}) };
+        if (queued.task.taskId !== input.id || queued.task.agent.agentId !== current.id
+          || queued.task.agent.rootId !== this.queueAgent(current.id).rootId || !validQueueTask(queued.task)
+          || [...(current.queuedInputs || []).flatMap(item => item.task ? [item.task.taskId] : []), ...(current.taskHistory || []).map(task => task.taskId)].includes(queued.task.taskId)) throw new Error("Invalid or duplicate queued task identity.");
+        current.taskQueueSequence = sequence + 1;
+      } else if (input.task) throw new Error("Steering and Portal review are not separate queue tasks.");
       if (priorReview >= 0) current.queuedInputs![priorReview] = queued;
       else (current.queuedInputs ||= []).push(queued);
       current.updatedAt = new Date().toISOString();
@@ -1321,6 +1893,8 @@ export class ApiChatStore {
       this.assertAvailable(current);
       const input = current.queuedInputs?.find(input => input.id === id);
       if (!input || input.portalReview) throw new Error("This queued message is no longer editable.");
+      if (input.task && (input.task.status !== "queued" || input.task.attemptId || input.task.checkpoint))
+        throw new Error("A claimed or attempted canonical task cannot be edited. Its original input must remain unchanged.");
       if (input.editToken && input.editToken !== token) throw new Error("This queued message is being edited in another window.");
       if (operation === "begin") input.editToken = token;
       else {
@@ -1335,6 +1909,7 @@ export class ApiChatStore {
       current.updatedAt = new Date().toISOString();
       this.saveUnlocked(current, false);
       chat.queuedInputs = current.queuedInputs;
+      chat.taskQueueSequence = current.taskQueueSequence;
       chat.revision = current.revision;
       this.queueSnapshots.set(chat, this.queueSnapshots.get(current)!);
       return current;

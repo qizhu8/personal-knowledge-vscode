@@ -95,12 +95,23 @@ export interface PyEnvDeleteResult {
   error?: string;
 }
 
-export function pyenvDelete(id: string, removeFiles = false): Promise<PyEnvDeleteResult> {
+export interface PyenvLifecycleWorkflow {
+  assertCurrent(): void;
+  execute(program: string, args: string[], timeout: number, done: (error: Error | null, output: string) => void): void;
+}
+
+export function pyenvDelete(id: string, removeFiles = false, workflow?: PyenvLifecycleWorkflow): Promise<PyEnvDeleteResult> {
   return new Promise(resolve => {
+    workflow?.assertCurrent();
     const env = pyenvGet(id);
     if (!env) return resolve({ ok: false, id, path: "", unregistered: false, filesRequested: removeFiles, filesRemoved: false, pathStillExists: false, error: "Environment is not registered." });
     const envPath = env.path || "";
     const finish = (filesRemoved: boolean) => {
+      try { workflow?.assertCurrent(); }
+      catch (error) {
+        resolve({ ok: false, id, path: envPath, unregistered: false, filesRequested: removeFiles,
+          filesRemoved, pathStillExists: !!envPath && fs.existsSync(envPath), error: String(error) }); return;
+      }
       writeReg(readReg().filter(e => e.id !== id));
       try { fs.rmSync(pkgCachePath(id), { force: true }); } catch { /* ignore */ }
       const pathStillExists = !!envPath && fs.existsSync(envPath);
@@ -118,15 +129,17 @@ export function pyenvDelete(id: string, removeFiles = false): Promise<PyEnvDelet
       if (!env.path || !/[\\/]envs[\\/]/.test(env.path)) {
         return resolve({ ok: false, id, path: envPath, unregistered: false, filesRequested: true, filesRemoved: false, pathStillExists: !!envPath && fs.existsSync(envPath), error: "Refusing to delete a conda base/root environment from disk." });
       }
-      execFile("conda", ["env", "remove", "-y", "-p", env.path], { timeout: 120000, windowsHide: process.platform === "win32" }, (err) => {
+      const completed = (err: Error | null) => {
         if (err) return resolve({ ok: false, id, path: envPath, unregistered: false, filesRequested: true, filesRemoved: false, pathStillExists: fs.existsSync(env.path), error: `conda env remove failed: ${err.message}` });
         finish(true);
-      });
+      };
+      if (workflow) workflow.execute("conda", ["env", "remove", "-y", "-p", env.path], 120000, completed);
+      else execFile("conda", ["env", "remove", "-y", "-p", env.path], { timeout: 120000, windowsHide: process.platform === "win32" }, completed);
     } else if (env.path) {
       // Safety: only delete something that actually looks like a virtualenv.
       const looksVenv = fs.existsSync(path.join(env.path, "pyvenv.cfg")) || fs.existsSync(path.join(env.path, "bin", "python")) || fs.existsSync(path.join(env.path, "Scripts", "python.exe"));
       if (!looksVenv) return resolve({ ok: false, id, path: envPath, unregistered: false, filesRequested: true, filesRemoved: false, pathStillExists: fs.existsSync(env.path), error: "Path does not look like a virtualenv; files were not deleted." });
-      try { fs.rmSync(env.path, { recursive: true, force: true }); finish(true); }
+      try { workflow?.assertCurrent(); fs.rmSync(env.path, { recursive: true, force: true }); finish(true); }
       catch (e: any) { resolve({ ok: false, id, path: envPath, unregistered: false, filesRequested: true, filesRemoved: false, pathStillExists: fs.existsSync(env.path), error: String(e?.message || e) }); }
     } else {
       finish(false);
@@ -137,27 +150,35 @@ export function pyenvDelete(id: string, removeFiles = false): Promise<PyEnvDelet
 /** Create a new conda / venv / uv environment, then register it. */
 export function pyenvCreate(input: {
   manager: EnvManager; name: string; pythonVersion?: string; parentDir?: string; baseInterpreter?: string; description?: string;
-}): Promise<{ ok: boolean; env?: PyEnv; error?: string; log?: string }> {
+}, workflow?: PyenvLifecycleWorkflow): Promise<{ ok: boolean; env?: PyEnv; error?: string; log?: string }> {
   return new Promise(resolve => {
+    workflow?.assertCurrent();
     const name = String(input.name || "").trim();
     if (!name) return resolve({ ok: false, error: "name is required" });
     if (!/^[A-Za-z0-9._-]+$/.test(name)) return resolve({ ok: false, error: "name may only contain letters, digits, . _ -" });
     const ver = String(input.pythonVersion || "").trim();
     const desc = input.description ? String(input.description).trim() : undefined;
-    const run = (cmd: string, args: string[], then: (err: any, out: string) => void) =>
-      execFile(cmd, args, { timeout: 600000, maxBuffer: 1 << 24, windowsHide: process.platform === "win32" }, (err, so, se) => then(err, String(so || "") + String(se || "")));
+    const run = (cmd: string, args: string[], then: (err: any, out: string) => void) => {
+      if (workflow) workflow.execute(cmd, args, 600000, then);
+      else execFile(cmd, args, { timeout: 600000, maxBuffer: 1 << 24, windowsHide: process.platform === "win32" }, (err, so, se) => then(err, String(so || "") + String(se || "")));
+    };
 
     if (input.manager === "conda") {
       const args = ["create", "-y", "-n", name, ver ? `python=${ver}` : "python"];
       run("conda", args, (err, out) => {
         if (err) return resolve({ ok: false, error: `conda create failed: ${err.message}`, log: out });
-        execFile("conda", ["env", "list", "--json"], { timeout: 8000, windowsHide: process.platform === "win32" }, (_e, so) => {
+        const registered = (_e: Error | null, so: string) => {
+          if (workflow && _e) return resolve({ ok: false, error: `conda environment discovery failed: ${_e.message}`, log: out });
           let prefix = "";
           try { const j = JSON.parse(String(so || "{}")); prefix = (j.envs || []).find((p: string) => path.basename(p) === name) || ""; } catch { /* ignore */ }
+          if (workflow && !prefix) return resolve({ ok: false, error: "Created conda environment prefix was not confirmed.", log: out });
+          try { workflow?.assertCurrent(); } catch (error) { return resolve({ ok: false, error: String(error), log: out }); }
           const python = prefix ? path.join(prefix, "bin", "python") : "";
           const env = pyenvAdd({ name, manager: "conda", path: prefix, python, condaName: name, description: desc });
           resolve({ ok: true, env, log: out });
-        });
+        };
+        if (workflow) workflow.execute("conda", ["env", "list", "--json"], 8000, registered);
+        else execFile("conda", ["env", "list", "--json"], { timeout: 8000, windowsHide: process.platform === "win32" }, (_e, so) => registered(_e, String(so || "")));
       });
     } else if (input.manager === "venv" || input.manager === "uv") {
       const parent = String(input.parentDir || "").trim();
@@ -167,6 +188,7 @@ export function pyenvCreate(input: {
       if (fs.existsSync(dir)) return resolve({ ok: false, error: `target already exists: ${dir}` });
       const finish = (err: any, out: string) => {
         if (err) return resolve({ ok: false, error: `${input.manager} create failed: ${err.message}`, log: out });
+        try { workflow?.assertCurrent(); } catch (error) { return resolve({ ok: false, error: String(error), log: out }); }
         const python = process.platform === "win32" ? path.join(dir, "Scripts", "python.exe") : path.join(dir, "bin", "python");
         const env = pyenvAdd({ name, manager: input.manager, path: dir, python, description: desc });
         resolve({ ok: true, env, log: out });
@@ -280,6 +302,17 @@ export interface PyenvRefreshWorkflow {
 }
 
 /** Read/refresh packages. A scoped workflow supplies its own registry and effect fences. */
+/** Cache-only access never falls through to interpreter execution. */
+export function pyenvCachedPackages(id: string): { packages: Pkg[]; capturedAt: string; cached: boolean; error?: string } {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id) || !pyenvGet(id))
+    return { packages: [], capturedAt: "", cached: false, error: "unknown environment" };
+  try {
+    const value = JSON.parse(fs.readFileSync(pkgCachePath(id), "utf8"));
+    if (!Array.isArray(value.packages)) throw new Error("Invalid package cache.");
+    return { packages: value.packages, capturedAt: typeof value.capturedAt === "string" ? value.capturedAt : "", cached: true };
+  } catch { return { packages: [], capturedAt: "", cached: false, error: "No usable cached package snapshot; explicit supervised refresh is required." }; }
+}
+
 export function pyenvPackages(id: string, refresh = false, workflow?: PyenvRefreshWorkflow): Promise<{ packages: Pkg[]; capturedAt: string; cached: boolean; error?: string }> {
   return new Promise(resolve => {
     const env = workflow ? workflow.get(id) : pyenvGet(id);
@@ -287,8 +320,8 @@ export function pyenvPackages(id: string, refresh = false, workflow?: PyenvRefre
     const cacheFile = pkgCachePath(id);
     if (workflow && !refresh) return resolve({ packages: [], capturedAt: "", cached: false, error: "Scoped package queries require a refresh intent." });
     if (!workflow && !refresh && fs.existsSync(cacheFile)) {
-      try { const j = JSON.parse(fs.readFileSync(cacheFile, "utf-8")); return resolve({ packages: j.packages || [], capturedAt: j.capturedAt || "", cached: true }); }
-      catch { /* fall through to refresh */ }
+      const cached = pyenvCachedPackages(id);
+      if (cached.cached) return resolve(cached);
     }
     const done = async (packages: Pkg[], error?: string) => {
       const capturedAt = new Date().toISOString();

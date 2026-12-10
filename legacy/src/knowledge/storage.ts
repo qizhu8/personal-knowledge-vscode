@@ -1,5 +1,5 @@
 import { join, extname, resolve, relative, sep } from "path";
-import { existsSync, readdirSync, statSync, realpathSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, copyFileSync, cpSync } from "fs";
+import { existsSync, readdirSync, statSync, lstatSync, realpathSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, copyFileSync, cpSync } from "fs";
 import { createHash, randomBytes } from "crypto";
 import { parsePkmLocator, PkmLocatorError } from "./knowledge-locator";
 import { withMarkdownAssetMutation } from "./markdown-assets";
@@ -10,6 +10,8 @@ let _storePath = "";
 
 export function setStorePath(p: string): void {
   _storePath = p?.trim() || "";
+  // Pin an existing alias before any fenced write can follow a retargeted link.
+  if (_storePath && existsSync(_storePath)) _storePath = realpathSync(_storePath);
 }
 
 function safeReadDir(dir: string): string[] {
@@ -290,7 +292,7 @@ function scriptIdentityUnlocked(fullPath: string, relPath: string): ScriptIdenti
   return identity;
 }
 
-function resolveScriptReference(reference: string): string | null {
+export function resolveScriptReference(reference: string): string | null {
   if (reference.startsWith("pkm://")) {
     const parsed = parsePkmLocator(reference);
     if (parsed.kind !== "script" && parsed.kind !== "script-path") {
@@ -302,6 +304,7 @@ function resolveScriptReference(reference: string): string | null {
   const matches = scriptList().filter(row => {
     const sidecar = scriptIdentityFile(row.path);
     if (!existsSync(sidecar)) return false;
+    assertScriptEditorPath(row.path);
     const identity = scriptIdentity(join(_storePath, "scripts", row.path), row.path);
     return (isUri && reference === `pkm://script/${identity.knowledgeId}`)
       || identity.aliases.includes(isUri ? reference : legacyUri);
@@ -372,6 +375,50 @@ export function scriptGet(relPath: string, _legacy?: string) {
     if (existsSync(full)) throw error;
     return null;
   }
+}
+
+function scriptEditorPath(relPath: string): string {
+  if (!relPath || relPath.length > 1024 || relPath.includes("\\") || /[:\u0000-\u001f]/.test(relPath)
+    || relPath.split("/").some(part => !part || part.startsWith("."))) throw new Error("Provide a bounded Scripts-relative file path.");
+  let current = _storePath;
+  const parts = ["scripts", ...relPath.split("/")];
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    if (!existsSync(current)) continue;
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink() || index < parts.length - 1 && !stat.isDirectory()
+      || index === parts.length - 1 && (!stat.isFile() || stat.nlink !== 1))
+      throw new Error("Scripts editor paths must be unlinked canonical files/directories.");
+  }
+  return current;
+}
+
+export function assertScriptEditorPath(relPath: string): void {
+  scriptEditorPath(relPath);
+}
+
+export function scriptRead(relPath: string): ReturnType<typeof scriptGet> {
+  const filename = scriptEditorPath(relPath);
+  if (!existsSync(filename)) return null;
+  if (statSync(filename).size > 1024 * 1024) throw new Error("Script exceeds the editor's one MiB text budget.");
+  return scriptGet(relPath);
+}
+
+/** Shared canonical editor write; source identity sidecars remain owned by storage. */
+export function scriptSave(relPath: string, content: string, options: { expectedDigest?: string; create?: boolean } = {}): void {
+  if (typeof content !== "string" || Buffer.byteLength(content) > 1024 * 1024) throw new Error("Provide bounded Script text content.");
+  withMarkdownAssetMutation(_storePath, () => {
+    const parts = relPath.split("/");
+    const target = scriptEditorPath(relPath);
+    const previous = existsSync(target) ? readFileSync(target, "utf8") : undefined;
+    if (previous === undefined && !options.create) throw new Error("Script not found.");
+    const digest = previous === undefined ? "absent" : createHash("sha256").update(previous).digest("hex");
+    if (options.expectedDigest !== undefined && options.expectedDigest !== digest)
+      throw new Error("Script changed; reread and review before writing.");
+    const category = parts.slice(0, -1).join("/"), file = parts[parts.length - 1];
+    if (scriptImportUnlocked([{ category, file, content }]) !== 1 || readFileSync(target, "utf8") !== content)
+      throw new Error("Canonical Script save was not confirmed; no retry was attempted.");
+  });
 }
 
 /** Detect the coding language(s) of a script — returns one tag per language. */

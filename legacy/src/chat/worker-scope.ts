@@ -26,10 +26,17 @@ export function assertIndependentWorkerScopes(tasks: WorkerScope[], active: Work
   const scopes = tasks.map(workerScope), existing = active.map(workerScope);
   for (let index = 0; index < scopes.length; index++) {
     const candidate = scopes[index];
-    for (const prior of [...existing, ...scopes.slice(0, index)]) {
-      if (candidate.writeScope?.some(file => prior.writeScope?.some(other => containsPath(file, other) || containsPath(other, file)))
-        || candidate.resources?.some(resource => prior.resources?.includes(resource))) {
-        throw new Error("Worker write scopes or exclusive resources overlap. Wait for the original handoff; do not dispatch competing work.");
+    for (const [priorIndex, prior] of [...existing, ...scopes.slice(0, index)].entries()) {
+      const file = candidate.writeScope?.find(file => prior.writeScope?.some(other => containsPath(file, other) || containsPath(other, file)));
+      const other = file && prior.writeScope?.find(other => containsPath(file, other) || containsPath(other, file));
+      const resource = candidate.resources?.find(resource => prior.resources?.includes(resource));
+      if (file || resource) {
+        const owner = priorIndex < existing.length ? `active reservation ${priorIndex + 1}` : `task ${priorIndex - existing.length + 1} in this batch`;
+        throw new Error(`Worker write scopes or exclusive resources overlap: task ${index + 1} conflicts with ${owner} on ${
+          file ? `writeScope ${JSON.stringify(file)} / ${JSON.stringify(other)}` : `resource ${JSON.stringify(resource)}`}. ${
+          priorIndex < existing.length ? "Wait for the original handoff; do not dispatch competing work."
+            : "Narrow the sibling declarations to disjoint actual paths/resources before submitting a corrected batch."
+        } This admission was rejected before reserving or dispatching any task.`);
       }
     }
   }

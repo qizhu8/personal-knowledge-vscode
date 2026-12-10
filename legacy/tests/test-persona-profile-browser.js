@@ -19,6 +19,7 @@ try {
   ({ ApiChatView } = require("../dist/chat/api-chat-view"));
   ({ configureUserProfile } = require("../dist/chat/persona-profile-ui"));
 } finally { Module._load = originalLoad; }
+ApiChatView = require("./fixtures/chat-controller-runtime").bindChatControllerRuntime(ApiChatView, host);
 const { ApiChatStore } = require("../dist/chat/api-chat-store");
 const root = path.join(__dirname, ".."), assets = path.join(root, "dist", "webview");
 const source = fs.readFileSync(path.join(root, "src/webview/panel/15-projects.js"), "utf8");

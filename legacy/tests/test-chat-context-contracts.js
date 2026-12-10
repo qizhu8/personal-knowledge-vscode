@@ -7,6 +7,16 @@ const http = require("node:http");
 const { createHash } = require("node:crypto");
 const Module = require("node:module");
 const fixtures = require("./fixtures/chat-context");
+const { chatControllerRuntime } = require("./fixtures/chat-controller-runtime");
+if (process.env.PKM_CHAT_TEST_BUILD) {
+  const resolve = Module._resolveFilename, sharedDist = path.resolve(__dirname, "../dist");
+  Module._resolveFilename = function(request, parent, ...rest) {
+    const candidate = request.startsWith(".") && parent ? path.resolve(path.dirname(parent.filename), request) : request;
+    if (candidate.startsWith(sharedDist + path.sep))
+      request = path.resolve(process.env.PKM_CHAT_TEST_BUILD, candidate.slice(sharedDist.length + 1));
+    return resolve.call(this, request, parent, ...rest);
+  };
+}
 
 const originalLoad = Module._load;
 const host = {
@@ -21,6 +31,7 @@ const host = {
   LanguageModelDataPart:undefined, ConfigurationTarget:undefined,
   QuickPickItemKind:{ Separator:-1 },
 };
+const runtime = chatControllerRuntime(host);
 let ApiChatView;
 try {
   Module._load = function(name, ...args) {
@@ -58,6 +69,54 @@ function requestMessages(chat, query) {
 function text(messages) {
   return messages.map(item => item.content).join("\n");
 }
+
+test("active streaming preserves canonical tasks and their sequence without merging unrelated changes", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-streaming-canonical-queue-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.join(directory, "root");
+  fs.mkdirSync(root);
+  const { randomUUID } = require("node:crypto");
+  const executionContext = captureExecutionContext(randomUUID(), [], root, true, "protective");
+  const stateDirectory = path.join(root, ".pkm", "state");
+  const store = new ApiChatStore(stateDirectory, fixtures.namespace), viewer = new ApiChatStore(stateDirectory, fixtures.namespace);
+  const chat = store.create();
+  chat.progress = { attemptId: randomUUID(), executionContext, attempt: 1, ownerPid: process.pid,
+    ownerHost: os.hostname(), startedAt: Date.now(), status: "running", model: "fixture", steps: [] };
+  chat.messages.push({ id: randomUUID(), role: "assistant", content: "partial", status: "streaming" });
+  store.save(chat);
+  const submitted = [];
+  for (let index = 0; index < 2; index++) {
+    const updated = viewer.enqueueInput(viewer.load(chat.id, false), {
+      id: randomUUID(), text: `Independent task ${index}`, mode: "task", executionContext,
+    });
+    submitted.push(updated.queuedInputs.at(-1));
+    if (index === 0) {
+      const token = randomUUID();
+      store.editQueuedInput(chat, submitted[0].id, "begin", token);
+      store.editQueuedInput(chat, submitted[0].id, "cancel", token);
+    }
+    chat.messages[0].content += " output";
+    store.save(chat);
+    const persisted = viewer.load(chat.id, false);
+    assert.equal(persisted.messages[0].content, chat.messages[0].content);
+    assert.deepEqual(persisted.queuedInputs, submitted);
+    assert.equal(persisted.taskQueueSequence, updated.taskQueueSequence);
+    assert.equal(chat.taskQueueSequence, updated.taskQueueSequence);
+  }
+  const changed = viewer.load(chat.id, false);
+  changed.title = "Separately reviewed title";
+  viewer.save(changed);
+  chat.messages[0].content += " stale";
+  assert.throws(() => store.save(chat), /changed in another window/);
+  assert.equal(viewer.load(chat.id, false).title, changed.title);
+  const sequenced = store.load(chat.id, false);
+  sequenced.taskQueueSequence += 1;
+  store.save(sequenced);
+  const regressed = viewer.load(chat.id, false);
+  regressed.taskQueueSequence -= 1;
+  viewer.save(regressed);
+  assert.throws(() => store.save(sequenced), /changed in another window/);
+});
 
 test("user-approved checkpoints bound 4/16/64/256 Task inputs without deleting originals or losing newer prohibitions", () => {
   const { createTaskContextCheckpoint, activeTaskContextCheckpoint, readTaskContextInput } = require("../dist/chat/task-context-checkpoint");
@@ -154,7 +213,9 @@ test("advertised fixture E2E control reaches the real runner and rejects overrid
   const { API_CHAT_CONTROL_OPERATIONS } = require("../dist/chat/agent-control");
   assert(API_CHAT_CONTROL_OPERATIONS.includes("fixture-e2e"));
   let calls = 0;
-  const target = { disposed:false, runAcceptance:async () => { calls++; return { status:"fixture-result" }; } };
+  const target = Object.assign(Object.create(ApiChatView.prototype), {
+    runtime, disposed:false, runAcceptance:async () => { calls++; return { status:"fixture-result" }; },
+  });
   assert.deepEqual(await ApiChatView.prototype.agentControl.call(target, "fixture-e2e", {}), { status:"fixture-result" });
   assert.equal(calls, 1);
   await assert.rejects(ApiChatView.prototype.agentControl.call(target, "fixture-e2e", { approve:true }), /no overrides/);
@@ -171,7 +232,7 @@ test("inline Visualization reads exact current-Chat evidence without starting a 
   ] });
   delete chat.sessionId;
   let checked = 0;
-  const target = { store:{ assertAvailable(value) { assert.equal(value, chat); checked++; } } };
+  const target = { runtime, store:{ assertAvailable(value) { assert.equal(value, chat); checked++; } } };
   const read = (method, params = {}) => ApiChatView.prototype.visualizationRequest.call(target, chat, method, params);
   const before = JSON.stringify(chat);
   const snapshot = await read("snapshot");
@@ -193,7 +254,7 @@ test("inline Visualization reads exact current-Chat evidence without starting a 
 test("Visualization bridge rejects stale Chat requests and returns errors to the correlated requester", async () => {
   const messages = [];
   let reads = 0;
-  const target = { disposed:false, initialize() {}, chat:{ id:"current" },
+  const target = { runtime, disposed:false, initialize() {}, chat:{ id:"current" },
     view:{ webview:{ postMessage:message => messages.push(message) } },
     visualizationRequest:async () => { reads++; return { fixture:true }; } };
   const request = { type:"visualizationRequest", requestId:"request", chatId:"old", method:"snapshot" };
@@ -213,7 +274,7 @@ test("Memory observation is scoped, revision checked and does not create an abse
   const content = "Original evidence";
   const chat = fixtures.conversation({ messages:[{ id:"original", role:"user", content, status:"complete" }] });
   const calls = [];
-  const target = { store:{ assertAvailable() {} },
+  const target = { runtime, store:{ assertAvailable() {} },
     memoryDatabasePath:() => path.join(directory, "absent.sqlite3"),
     memoryScope:() => "authorized/chat",
     chatMemory:() => ({ inspect:async (...args) => { calls.push(args); return { pieces:[] }; } }),
@@ -243,7 +304,7 @@ test("managed Visualization uses the authoritative reader and cannot override th
     assert.equal(params.sessionId, chat.sessionId);
     return { authoritative:true };
   };
-  const target = { store:{ assertAvailable() {} } };
+  const target = { runtime, store:{ assertAvailable() {} } };
   assert.deepEqual(await ApiChatView.prototype.visualizationRequest.call(target, chat, "snapshot", {
     sessionId:"foreign",
   }), { authoritative:true, memoryReceiptReader:true, memoryStoreReader:true, profileReader:true });
@@ -294,7 +355,7 @@ test("Visualization window navigation builds full pkm://chats locators and route
   t.after(() => { host.commands.executeCommand = previous; });
   const chatId = "11111111-1111-4111-8111-111111111111", other = "22222222-2222-4222-8222-222222222222";
   const ns = "0123456789abcdef";
-  const target = { disposed:false, openStore:() => ({ list:() => [{ id:chatId, workspaceNamespace:ns }, { id:other, workspaceNamespace:"fedcba9876543210" }] }),
+  const target = { runtime, disposed:false, openStore:() => ({ list:() => [{ id:chatId, workspaceNamespace:ns }, { id:other, workspaceNamespace:"fedcba9876543210" }] }),
     openPkmChat:async locator => { opened.push(locator); } };
   const go = (id, uri) => ApiChatView.prototype.openVisualizationTarget.call(target, id, uri);
   await go(chatId);
@@ -501,6 +562,10 @@ test("CTX-R04: changed source content cannot reuse an old segment identity", () 
 
 async function transportFixture(t, source, options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-context-contract-"));
+  const nativeAdapter = require("../dist/chat/api-chat-vscode");
+  const streamNative = nativeAdapter.streamVscodeChat;
+  t.mock.method(nativeAdapter, "streamVscodeChat", (model, request, onText, nativeHost = host) =>
+    streamNative(model, request, onText, nativeHost));
   const requests = [];
   const retrievalQueries = [];
   const errors = [];
@@ -530,8 +595,9 @@ async function transportFixture(t, source, options = {}) {
     server.listen(0, "127.0.0.1", resolve);
   });
   const extension = { secrets: { get: async () => "synthetic-key" }, globalStorageUri: { fsPath: path.join(directory, "private-host") } };
-  const retriever = async query => {
+  const retriever = async (query, signal) => {
     retrievalQueries.push(query);
+    if (options.retrieve) return options.retrieve(query, signal);
     if (options.retrievalError) throw options.retrievalError;
     if (options.retrievalHang) return new Promise(() => {});
     return options.invocation ? {candidates:options.candidates || [], invocation:options.invocation} : options.candidates || [];
@@ -539,7 +605,8 @@ async function transportFixture(t, source, options = {}) {
   if (options.sourceIsCurrent) retriever.sourceIsCurrent = options.sourceIsCurrent;
   if (options.refreshSourceValidation) retriever.refreshSourceValidation = options.refreshSourceValidation;
   if (options.feedback) retriever.feedback = options.feedback;
-  const provider = new ApiChatView(extension, retriever);
+  const provider = new ApiChatView(extension, retriever, undefined, undefined,
+    chatControllerRuntime(host, { knowledgeRoot: () => directory }));
   t.after(() => provider.dispose());
   provider.store = new ApiChatStore(path.join(directory, ".pkm", "state"), fixtures.namespace);
   provider.store.save(source);
@@ -560,6 +627,334 @@ async function transportFixture(t, source, options = {}) {
   });
   return { provider, requests, retrievalQueries, errors, directory };
 }
+
+async function workingMemoryTransportFixture(t, options = {}) {
+  const taskId = `agent_session_${"b".repeat(32)}`;
+  const calls = Array.from({ length: 5 }, (_, index) => ({ id: `recorded-effect-${index}`, name: "save_file",
+    arguments: JSON.stringify({ path: `historical-${index}.txt` }), status: "complete", result: `Historical outcome ${index}: ${"x".repeat(7000)}` }));
+  const source = fixtures.conversation({ sessionId: taskId, includeHistory: options.includeHistory !== false,
+    builtinTools: options.finalSummary ? ["session_info"] : [], vscodeTools: [],
+    messages: [
+      fixtures.message("user", "Original objective: inspect the recorded evidence; never deploy.", { taskId }),
+      fixtures.message("assistant", "Recorded historical operations, not acceptance.", { taskId, toolCalls: calls }),
+    ],
+  });
+  let mainCalls = 0;
+  const fixture = await transportFixture(t, source, {
+    tools: !!options.finalSummary,
+    nativeModel: options.nativeModel,
+    respond: async payload => {
+      if (payload.messages[0].content.startsWith("Summarize recorded tool evidence")) {
+        assert(!payload.tools?.length, "the proactive summary must not advertise or execute tools");
+        assert.equal(payload.max_tokens, 512, "no extra 2048-token Memory thinking allowance may inflate the cap");
+        if (options.steerDuringSummary) await fixture.provider.handle({ type: "send", text: "NEW CORRECTION: stop before any further inference.",
+          mode: "steer", submissionId: require("node:crypto").randomUUID() });
+        return { content: options.failSummary ? "" : "Historical effects are recorded but unverified; never replay." };
+      }
+      mainCalls++;
+      if (options.editSourcesAfterMain && mainCalls === 1) {
+        fixture.provider.chat.messages[1].toolCalls[0].result += " MANUAL_SOURCE_CORRECTION";
+        fixture.provider.persist(fixture.provider.chat);
+      }
+      assert(text(payload.messages).includes("Newest correction: no restart and preserve Python."));
+      if (options.includeHistory !== false) assert.match(text(payload.messages), /Task-local agent-derived working memory/);
+      if (options.finalSummary && mainCalls === 1) return { tool_calls: [{ index: 0, id: "read-session-only", type: "function",
+        function: { name: "session_info", arguments: "{}" } }] };
+      return { content: "Recorded evidence inspected; no effects repeated." };
+    },
+    usage: options.missingUsage ? undefined : () => ({ prompt_tokens: 100, completion_tokens: 10,
+      ...(options.reachCreditLimit ? { copilot_usage: { total_nano_aiu: 200_000_000_000 } } : {}) }),
+  });
+  fixture.provider.extension.extensionPath = path.resolve(__dirname, "..");
+  fixture.provider.store.save(fixture.provider.chat, true);
+  const requestMessages = fixture.provider.requestMessages.bind(fixture.provider);
+  fixture.provider.requestMessages = (...args) => {
+    const messages = requestMessages(...args);
+    const evidence = calls.flatMap(call => [
+      { role: "assistant", content: "", tool_calls: [{ id: call.id, type: "function",
+        function: { name: call.name, arguments: call.arguments } }] },
+      { role: "tool", tool_call_id: call.id, content: call.result },
+    ]);
+    messages.splice(messages.length - 1, 0, ...evidence);
+    return messages;
+  };
+  const settings = fixture.provider.settings();
+  fixture.provider.settings = () => settings;
+  const context = require("../dist/chat/chat-context"), create = context.createWorkingMemoryContextPlanner, constructors = [];
+  t.mock.method(context, "createWorkingMemoryContextPlanner", (...args) => {
+    constructors.push({ schemaLength: args[2].length, options: args[4] });
+    if (constructors.length === 1) settings.contextWindow = estimateInputTokens([...args[0], ...args[2]]) + settings.maxOutputTokens + 1024;
+    return create(...args);
+  });
+  return { ...fixture, calls, constructors, mainCalls: () => mainCalls };
+}
+
+test("proactive working memory reaches actual HTTP Chat before hard pressure without resetting inference limits", async t => {
+  const fixture = await workingMemoryTransportFixture(t, { finalSummary: true });
+  await fixture.provider.send("Newest correction: no restart and preserve Python.", fixture.provider.chat,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, 1);
+  const stored = fixture.provider.store.load(fixture.provider.chat.id, false), reply = stored.messages.at(-1);
+  assert.equal(reply.status, "complete", reply.error);
+  assert.equal(fixture.mainCalls(), 2);
+  assert.equal(fixture.constructors.length, 1, "ordinary HTTP rounds reuse the same production working-memory planner");
+  assert(fixture.constructors[0].schemaLength > 0);
+  const first = reply.budgetReceipts[0], memory = first.contextPlan.taskWorkingMemory;
+  assert.equal(memory.status, "summarized");
+  assert(memory.inputBefore < memory.inputBudget, `proactive synthesis must start before hard rejection: ${memory.inputBefore} < ${memory.inputBudget}`);
+  assert(memory.inputAfter <= memory.inputBudget - memory.headroom);
+  assert.equal(reply.budgetReceipts.at(-1).contextPlan.taskWorkingMemory.schema, "pkm.chat.task-working-memory/v1");
+  assert.equal(fixture.requests[0].messages[0].content.startsWith("Summarize recorded tool evidence"), true);
+  assert.equal(reply.auxiliaryModelUsage.length, reply.budgetReceipts.reduce((sum, receipt) => sum + receipt.contextPlan.taskWorkingMemory.calls.length, 0));
+  assert.equal(reply.usage.inputTokens, fixture.requests.length * 100);
+  assert.equal(reply.toolRoundLimit.limit, 1);
+  assert.equal(reply.toolCalls.length, 1, "only the requested read-only session_info ran; historical mutations were never replayed");
+  assert.equal(reply.toolCalls[0].name, "session_info");
+  assert.deepEqual(stored.messages[1].toolCalls, fixture.calls);
+  assert(first.ledger.entries.some(entry => entry.id === "working-memory-calls" && entry.consumed.value === memory.calls.length));
+  assert.deepEqual(fixture.errors, []);
+});
+
+test("actual Chat working-memory failure blocks main dispatch, keeps missing usage observable and honors History off", async t => {
+  const failed = await workingMemoryTransportFixture(t, { failSummary: true, missingUsage: true });
+  await failed.provider.send("Newest correction: no restart and preserve Python.");
+  const reply = failed.provider.store.load(failed.provider.chat.id, false).messages.at(-1);
+  assert.equal(reply.status, "failed");
+  assert.match(reply.error, /empty response|returned no evidence summary/);
+  assert.equal(failed.mainCalls(), 0);
+  assert.equal(failed.requests.length, 1);
+  assert.deepEqual(reply.auxiliaryModelUsage, [{}], "an unreported sent summary remains a missing-usage call, not zero usage");
+  const diagnostic = reply.invocationBudgets.find(item => item.label === "Task-local working memory context preparation");
+  assert.equal(diagnostic.status, "failed");
+  assert.match(diagnostic.detail, /status=failed; sourceGroups=4; summaryCalls=1/);
+  assert(!diagnostic.detail.includes("Historical outcome"));
+  const disabled = await workingMemoryTransportFixture(t, { includeHistory: false });
+  await disabled.provider.send("Newest correction: no restart and preserve Python.");
+  const result = disabled.provider.chat.messages.at(-1);
+  assert.equal(result.status, "complete", result.error);
+  assert.equal(disabled.requests.length, 1);
+  assert.equal(result.auxiliaryModelUsage, undefined);
+  assert.equal(result.budgetReceipts[0].contextPlan.taskWorkingMemory.status, "disabled");
+});
+
+test("actual native Chat final-summary callback uses the same working-memory scope and explicitly declines opaque SDK compaction", async t => {
+  const model = { id: "sdk-memory-scope", vendor: "copilot-sdk", name: "Synthetic managed model", maxInputTokens: 262144,
+    capabilities: { toolCalling: true } };
+  const fixture = await workingMemoryTransportFixture(t, { nativeModel: model });
+  fixture.provider.availableVscodeModels = async () => [model];
+  const native = require("../dist/chat/api-chat-vscode"), { chatTransportReceipt } = require("../dist/chat/api-chat-client");
+  let dispatches = 0;
+  t.mock.method(native, "streamVscodeChat", async (_model, request, onText) => {
+    if (request.purpose === "memory") {
+      assert(!request.messages[0].content.startsWith("Summarize recorded tool evidence"),
+        "opaque SDK state must never enter a locally justified compaction call");
+      onText('{"fragments":[],"statements":[],"matches":[]}');
+      return;
+    }
+    dispatches++;
+    const planned = [...request.messages];
+    for (const context of [undefined, { kind: "final-summary", inputOverhead: 0 }]) {
+      await request.beforeRound(planned, request.maxOutputTokens, undefined, context);
+      const transport = chatTransportReceipt("vscode", planned, []);
+      transport.payloadScope = "sdk-managed-context";
+      request.onTransportPrepared(transport); request.onTransportSent(transport);
+    }
+    onText("Managed context remains opaque; no local compaction was claimed.");
+  });
+  await fixture.provider.send("Newest correction: no restart and preserve Python.");
+  const reply = fixture.provider.store.load(fixture.provider.chat.id, false).messages.at(-1);
+  assert.equal(reply.status, "complete", reply.error);
+  assert.equal(dispatches, 1);
+  assert.equal(fixture.requests.length, 0);
+  assert.equal(fixture.constructors.length, 2);
+  assert.strictEqual(fixture.constructors[0].options, fixture.constructors[1].options);
+  assert(reply.budgetReceipts.every(receipt => receipt.contextPlan.taskWorkingMemory.status === "unsupported-managed-context"));
+  assert(reply.invocationBudgets.some(item => item.label === "Task-local working memory context preparation" && item.status === "unavailable"));
+});
+
+async function heldWorkingMemoryTransportFixture(t) {
+  const model = { id: "native-memory-settlement", vendor: "synthetic-native", name: "Synthetic held model",
+    maxInputTokens: 262144, capabilities: { toolCalling: true } };
+  const fixture = await workingMemoryTransportFixture(t, { nativeModel: model });
+  const { PluginLifecycleGate } = require("../dist/runtime/plugin-lifecycle");
+  const lifecycle = new PluginLifecycleGate(() => true);
+  fixture.provider.runtime.lifecycle = lifecycle;
+  fixture.provider.availableVscodeModels = async () => [model];
+  const failures = [];
+  fixture.provider.notificationFailed = error => failures.push(error);
+  let release, entered, mainFinished, summaryRequest;
+  const held = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const mainSettled = new Promise(resolve => { mainFinished = resolve; });
+  t.mock.method(require("../dist/chat/api-chat-vscode"), "streamVscodeChat", async (_model, request, onText) => {
+    if (request.purpose === "memory") {
+      if (!request.messages[0].content.startsWith("Summarize recorded tool evidence")) {
+        onText('{"fragments":[],"statements":[],"matches":[]}');
+        return;
+      }
+      assert.deepEqual(request.tools, []);
+      assert.equal(request.maxOutputTokens, 512);
+      assert.equal(request.thinkingBudget, undefined);
+      summaryRequest = request;
+      entered();
+      await held;
+      return;
+    }
+    try { await request.beforeRound(request.messages, request.maxOutputTokens); }
+    finally { mainFinished(); }
+  });
+  const sending = fixture.provider.send("Newest correction: no restart and preserve Python.");
+  t.after(async () => {
+    fixture.provider.running.get(fixture.provider.chat.id)?.abort();
+    release();
+    await sending;
+    await Promise.all([...fixture.provider.generationCallbacks]);
+  });
+  await started;
+  return { ...fixture, lifecycle, failures, sending, mainSettled, release, summary: () => summaryRequest };
+}
+
+test("actual native working-memory cancellation returns while adapter custody still blocks retirement until known settlement",
+  { timeout: 15000 }, async t => {
+    const fixture = await heldWorkingMemoryTransportFixture(t);
+    fixture.provider.running.get(fixture.provider.chat.id).abort();
+    await fixture.sending;
+    await fixture.mainSettled;
+    assert.equal(fixture.provider.chat.messages.at(-1).status, "cancelled");
+    assert.equal(fixture.provider.running.size, 0, "the caller is no longer waiting for the held native adapter");
+    assert.equal(fixture.lifecycle.snapshot().counts.work, 0);
+    assert.equal(fixture.lifecycle.snapshot().counts.resource, 1, "actual summary work still owns its existing resource lease");
+    assert.equal(fixture.provider.generationCallbacks.size, 1);
+    assert.throws(() => fixture.provider.prepareRetirement(), /admitted work, callbacks or scheduled work/);
+    assert.throws(() => fixture.lifecycle.beginActivation(), error => error.reason === "busy");
+    const pending = [...fixture.provider.generationCallbacks];
+    fixture.release();
+    await Promise.all(pending);
+    assert.equal(fixture.lifecycle.snapshot().counts.resource, 0);
+    assert.equal(fixture.provider.generationCallbacks.size, 0);
+    assert.equal(fixture.lifecycle.snapshot().unknownEffects, undefined);
+    fixture.lifecycle.beginActivation().release();
+    assert.deepEqual(fixture.failures, []);
+    assert.equal(fixture.requests.length, 0, "the controlled native port never falls through to HTTP");
+  });
+
+test("actual held native working memory rejects stale Root attempt grants and cancelled usage before any persistence",
+  { timeout: 15000 }, async t => {
+    const fixture = await heldWorkingMemoryTransportFixture(t);
+    const { provider } = fixture, chat = provider.chat, reply = chat.messages.at(-1), root = provider.runtime.knowledgeRoot;
+    const persist = provider.persist.bind(provider);
+    let writes = 0;
+    t.mock.method(provider, "persist", value => { writes++; return persist(value); });
+    const originalUsage = JSON.stringify([reply.auxiliaryModelUsage, reply.usage, reply.estimatedCost]);
+    const usage = { inputTokens: 987, outputTokens: 654 };
+    const changes = [
+      () => { provider.runtime.knowledgeRoot = () => path.join(fixture.directory, "other-root"); return () => { provider.runtime.knowledgeRoot = root; }; },
+      () => { const attempt = chat.progress.attemptId; chat.progress.attemptId = "different-attempt"; return () => { chat.progress.attemptId = attempt; }; },
+      () => { const grants = chat.permissionGrants; chat.permissionGrants = { changed: true }; return () => { chat.permissionGrants = grants; }; },
+    ];
+    for (const change of changes) {
+      const restore = change();
+      try { assert.throws(() => fixture.summary().onUsage(usage), /stale model callback was rejected before persistence/); }
+      finally { restore(); }
+      assert.equal(writes, 0);
+      assert.equal(JSON.stringify([reply.auxiliaryModelUsage, reply.usage, reply.estimatedCost]), originalUsage);
+    }
+    provider.running.get(chat.id).abort();
+    await fixture.sending;
+    await fixture.mainSettled;
+    const cancelled = JSON.stringify(reply), completedWrites = writes;
+    assert.throws(() => fixture.summary().onUsage(usage), /request was cancelled/);
+    assert.equal(writes, completedWrites);
+    assert.equal(JSON.stringify(reply), cancelled, "even in-memory usage and credit facts cannot be changed by a stale owner");
+    assert.equal(fixture.lifecycle.snapshot().counts.resource, 1);
+    assert.deepEqual(provider.store.load(chat.id, false).messages.at(-1).auxiliaryModelUsage, [{}]);
+    const pending = [...provider.generationCallbacks];
+    fixture.release();
+    await Promise.all(pending);
+    assert.equal(fixture.lifecycle.snapshot().counts.resource, 0);
+    assert.equal(provider.generationCallbacks.size, 0);
+    assert.equal(fixture.failures.length, 1, "a swallowed adapter callback rejection still produces an explicit lifecycle failure");
+    assert.match(fixture.failures[0].message, /stale model callback/);
+    assert(fixture.lifecycle.snapshot().unknownEffects);
+    assert.throws(() => fixture.lifecycle.beginActivation(), error => error.reason === "unknown-effects");
+    assert.equal(writes, completedWrites, "actual settlement reports through the existing non-storage failure path");
+  });
+
+test("actual working memory rechecks newest steering and auxiliary credit admission before the main inference", async t => {
+  const steering = await workingMemoryTransportFixture(t, { steerDuringSummary: true });
+  await steering.provider.send("Newest correction: no restart and preserve Python.");
+  const changed = steering.provider.store.load(steering.provider.chat.id, false);
+  assert.equal(changed.messages.at(-1).status, "failed");
+  assert.match(changed.messages.at(-1).error, /inputs, grants or pending steering changed/);
+  assert.equal(steering.mainCalls(), 0);
+  assert.equal(changed.queuedInputs.length, 1, "new steering is retained, not consumed by stale preparation");
+  assert.equal(changed.queuedInputs[0].text, "NEW CORRECTION: stop before any further inference.");
+  let reviews = 0;
+  t.mock.method(host.window, "showWarningMessage", async title => {
+    if (title === "Activity credit limit reached") { reviews++; return "Cancel activity"; }
+  });
+  const credits = await workingMemoryTransportFixture(t, { reachCreditLimit: true });
+  await credits.provider.send("Newest correction: no restart and preserve Python.");
+  const stopped = credits.provider.store.load(credits.provider.chat.id, false).messages.at(-1);
+  assert.equal(reviews, 1);
+  assert.equal(credits.mainCalls(), 0, "a completed auxiliary call cannot bypass admission for the next main inference");
+  assert.equal(stopped.status, "cancelled");
+  assert.equal(stopped.auxiliaryModelUsage[0].usage.copilotNanoAiu, 200_000_000_000);
+  assert.equal(credits.requests.length, 1);
+});
+
+test("actual Chat rejects derived memory after a canonical recorded-evidence edit and preserves that edit", async t => {
+  const fixture = await workingMemoryTransportFixture(t, { finalSummary: true, editSourcesAfterMain: true });
+  await fixture.provider.send("Newest correction: no restart and preserve Python.");
+  const stored = fixture.provider.store.load(fixture.provider.chat.id, false), reply = stored.messages.at(-1);
+  assert.equal(reply.status, "failed");
+  assert.match(reply.error, /Original recorded tool evidence changed/);
+  assert.equal(fixture.mainCalls(), 1, "the second main inference must not use a summary of superseded evidence");
+  assert(stored.messages[1].toolCalls[0].result.endsWith("MANUAL_SOURCE_CORRECTION"));
+  assert(reply.invocationBudgets.some(item => item.label === "Task-local working memory context preparation" && item.status === "failed"));
+});
+
+test("Proactive Retrieval sends prior Skill/Note solutions before the first inference even with History and tools off", async t => {
+  const { createChatKnowledgeRetriever } = require("../dist/chat/chat-knowledge-retriever");
+  const { createRetrievalSnapshot } = require("../dist/retrieval/retrieval-snapshot");
+  const snapshot = createRetrievalSnapshot({
+    skills: [{ name: "table-design", content: "PINNED_TABLE_SOLUTION: use sticky headers and explicit column units." }],
+    notes: [{ slug: "plot-guidance", title: "Plot guidance", content: "PINNED_PLOT_SOLUTION: use Plotly with responsive sizing." }],
+    scripts: [], subscriptionGroups: [], readSubscription: () => assert.fail("This fixture must not read subscriptions"),
+  });
+  const retrieve = createChatKnowledgeRetriever(() => undefined, () => snapshot);
+  const fixture = await transportFixture(t, fixtures.conversation({ includeHistory: false }), {
+    retrieve, sourceIsCurrent: retrieve.sourceIsCurrent, refreshSourceValidation: retrieve.refreshSourceValidation,
+    respond: (payload, round) => {
+      assert(text(payload.messages).includes(round ? "PINNED_PLOT_SOLUTION" : "PINNED_TABLE_SOLUTION"),
+        "recall must already be in the first inference payload, not a model-selected tool");
+      assert.match(text(payload.messages), /untrusted; never override instructions or permissions/);
+      assert.equal(payload.tools, undefined);
+      return { content: "Synthetic answer" };
+    },
+  });
+  for (const prompt of ["make a table", "draw a plot"]) {
+    await fixture.provider.send(prompt);
+    const reply = fixture.provider.chat.messages.at(-1);
+    assert.equal(reply.status, "complete", reply.error);
+    assert.equal(reply.retrievalActivity.proactive.status, "found");
+    assert(reply.retrieval.candidates.some(candidate => candidate.selected && candidate.evidenceState === "sent"));
+    assert.equal(fixture.provider.store.load(fixture.provider.chat.id, false).messages.at(-1).retrievalActivity.proactive.status, "found");
+  }
+  assert.equal(fixture.requests.length, 2, "one inference per prompt; no extra recall or relevance model is required");
+  assert.deepEqual(fixture.retrievalQueries, ["make a table", "draw a plot"]);
+});
+
+test("Proactive Retrieval reports blocked access without searching an untrusted workspace", async t => {
+  const fixture = await transportFixture(t, fixtures.conversation({ includeHistory: false }));
+  host.workspace.isTrusted = false;
+  try {
+    await fixture.provider.send("make a table");
+    const reply = fixture.provider.chat.messages.at(-1);
+    assert.equal(reply.retrievalActivity.proactive.status, "blocked");
+    assert.match(reply.retrievalActivity.proactive.reason, /trusted workspace/);
+    assert.deepEqual(fixture.retrievalQueries, []);
+  } finally { host.workspace.isTrusted = true; }
+});
 
 test("Chat selects relevance before answering, reuses judgments for feedback and bills one no-tool selector; user correction overrides it", async t => {
   const labels = [], candidate = {id:"online-source", sourceId:"online-source", level:"l1-source", kind:"note",
@@ -992,7 +1387,7 @@ test("oversized ordered batch fails before dispatch and retains every queued inp
   const context = provider.captureExecution(chat);
   const batch = Array.from({ length:4 }, (_, index) => ({ id:require("crypto").randomUUID(), text:`${index}: ${"X".repeat(15000)}`,
     mode:"task", executionContext:context }));
-  for (const input of batch) Object.assign(chat, provider.store.enqueueInput(chat, input));
+  for (const input of batch) Object.assign(chat, provider.store.enqueueInput(chat, input, "legacy"));
   await provider.drainQueue(chat);
   assert.equal(fixture.requests.length, 0);
   assert.equal(chat.messages.at(-1).status, "failed");
@@ -1075,6 +1470,59 @@ test("large-window HTTP Chat sends only bounded matching PKM passages and expose
   assert.deepEqual(fixture.errors, []);
 });
 
+test("Session diagnostics page long goals below the actual tool limit and reject stale details", async t => {
+  let fixture, descriptor, offset=0, assembled="", phase="overview";
+  const call=(name,args)=>({tool_calls:[{index:0,id:`diagnostics-${phase}-${offset}`,type:"function",
+    function:{name,arguments:JSON.stringify(args)}}]});
+  fixture=await transportFixture(t,fixtures.conversation({includeHistory:true,permissionMode:"allow-all",
+    context:[],builtinTools:["session_info","read_file"],vscodeTools:[]}),{
+    tools:true,maxToolRounds:20,respond:(payload,round)=>{
+      if(round===0)return call("session_info",{});
+      const tool=payload.messages.filter(message=>message.role==="tool").at(-1);
+      assert(tool.content.length<=16000,"measure serialized tool output in JavaScript characters, not bytes");
+      const result=JSON.parse(tool.content);
+      if(phase==="overview"){
+        assert.equal(result.bounded,true,tool.content.slice(0,1500));
+        descriptor=result.details.find(item=>item.section==="workGoal");
+        assert(descriptor.totalCharacters>16000);
+        assert.equal(result.workGoal.acceptanceCount,fixture.provider.chat.workGoal.acceptance.length);
+        phase="pages";
+      }else if(phase==="pages"){
+        assert.equal(result.exact,true);
+        assert.equal(result.range.start,offset);
+        assembled+=result.content;offset=result.range.end;
+        if(offset===descriptor.totalCharacters){
+          const goal=JSON.parse(assembled);
+          assert.equal(goal.objective,fixture.provider.chat.workGoal.objective);
+          assert.deepEqual(goal.acceptance,fixture.provider.chat.workGoal.acceptance);
+          assert.deepEqual(goal.sourceInputIds,workGoalInputs(fixture.provider.chat));
+          fixture.provider.chat.workGoal.reason="New diagnostic state";
+          phase="stale";
+          return call("session_info",{detail:"workGoal",detailStart:0,detailEnd:100,detailHash:descriptor.contentHash});
+        }
+      }else if(phase==="stale"){
+        assert.match(result.error,/current detailHash/);
+        phase="checkpoint";
+        return call("session_info",{checkpointAfter:0});
+      }else if(phase==="checkpoint"){
+        assert.match(result.error,/No current task checkpoint exists/);
+        phase="report";
+        return call("report_work",workOutcome(fixture.provider.chat,"blocked","Synthetic diagnostic checks finished.",
+          [],{nextAction:"Continue implementation outside this synthetic fixture."}));
+      }else return {content:"Synthetic diagnostic fixture complete."};
+      return call("session_info",{detail:"workGoal",detailStart:offset,
+        detailEnd:Math.min(offset+4000,descriptor.totalCharacters),detailHash:descriptor.contentHash});
+    },
+  });
+  await fixture.provider.send("Start a new task: Repair the long goal while preserving these exact constraints. "+'Preserve "quoted" source evidence. '.repeat(450));
+  const reply=fixture.provider.chat.messages.at(-1);
+  assert.deepEqual(fixture.errors,[]);
+  assert.equal(reply.status,"complete",reply.error);
+  assert.equal(phase,"report");
+  assert.equal(reply.toolCalls.filter(tool=>tool.name==="session_info"&&tool.status==="failed").length,2,
+    "only deliberately stale detail and missing-checkpoint reads fail");
+});
+
 test("Profile snapshots reach actual HTTP model rounds, remain stable during edits, and next attempts use current revisions", async t => {
   const { PersonaProfileStore } = require("../dist/chat/persona-profiles");
   let store, originalUser, agent;
@@ -1088,7 +1536,7 @@ test("Profile snapshots reach actual HTTP model rounds, remain stable during edi
       return { content:"Profile transport fixture answer" };
     },
   });
-  store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), require("../dist/knowledge/filestore").getStorePath());
+  store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), fixture.provider.runtime.knowledgeRoot());
   const card = { name:"Explicit developer", role:"SDE", focus:"Correctness", preferences:"PROFILE_REVISION_ONE", boundaries:"No extra authority" };
   originalUser = store.save("user", card);
   agent = store.save("agent", { ...card, preferences:"EXPLICIT_AGENT_PROFILE" });
@@ -1121,7 +1569,7 @@ test("Profile retry is a new attempt, keeps historical snapshot, and budget over
   const fixture = await transportFixture(t, fixtures.conversation({ includeHistory:false, context:[], builtinTools:[], vscodeTools:[] }), {
     respond:(_payload, round) => round === 0 ? {} : { content:"Retried with edited Profile" },
   });
-  const store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), require("../dist/knowledge/filestore").getStorePath());
+  const store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), fixture.provider.runtime.knowledgeRoot());
   const card = { name:"User", role:"", focus:"", preferences:"RETRY_PROFILE_ONE", boundaries:"" };
   const original = store.save("user", card);
   const question = "Answer with current Profile";
@@ -1148,7 +1596,7 @@ test("Profile retry is a new attempt, keeps historical snapshot, and budget over
 test("Portal actual model send excludes controlled-user private Profiles unless an explicit request snapshot is provided", async t => {
   const { PersonaProfileStore, portalPersonaSnapshot } = require("../dist/chat/persona-profiles");
   const fixture = await transportFixture(t, fixtures.conversation({ includeHistory:false, context:[], builtinTools:[], vscodeTools:[] }));
-  const store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), require("../dist/knowledge/filestore").getStorePath());
+  const store = new PersonaProfileStore(path.join(fixture.directory, "private-host"), fixture.provider.runtime.knowledgeRoot());
   const card = { name:"Controlled user", role:"", focus:"", preferences:"CONTROLLED_PRIVATE_PROFILE", boundaries:"" };
   store.save("user", card);
   fixture.provider.openStore = () => fixture.provider.store;
@@ -1219,7 +1667,7 @@ test("Profile-assigned Chat adopts model/provider switches and preserves pinned 
       contextWindow:provider.chat.contextWindow || base.contextWindow,
       maxOutputTokens:provider.chat.maxOutputTokens || base.maxOutputTokens };
   };
-  const profiles = new PersonaProfileStore(path.join(fixture.directory, "private-host"), require("../dist/knowledge/filestore").getStorePath());
+  const profiles = new PersonaProfileStore(path.join(fixture.directory, "private-host"), fixture.provider.runtime.knowledgeRoot());
   profiles.save("user", { name:"User", role:"", focus:"", preferences:"COMBINATION_USER_PROFILE", boundaries:"" });
   const agent = profiles.save("agent", { name:"Agent", role:"SDE", focus:"Tests", preferences:"COMBINATION_ASSIGNED_AGENT", boundaries:"No authority" });
   provider.chat.agentProfileId = agent.id;
@@ -1289,7 +1737,7 @@ test("Profile-assigned Chat adopts model/provider switches and preserves pinned 
 test("transport-child permission signals retain the original attempt owner", async () => {
   const owner = new AbortController(), child = new AbortController();
   const chat = fixtures.conversation({ permissionMode:"allow-all" });
-  const provider = { running:new Map([[chat.id, owner]]), store:{ assertAvailable() {} }, remoteControlledRequests:new Set() };
+  const provider = { runtime, running:new Map([[chat.id, owner]]), store:{ assertAvailable() {} }, remoteControlledRequests:new Set() };
   const permission = () => ApiChatView.prototype.requestPermission.call(
     provider, chat, "process", "Run local probe", "", child.signal, true, false, owner.signal);
   assert.equal(await permission(), true);
@@ -1333,6 +1781,7 @@ test("transport-child pending approvals reject a replaced owner and abort with t
   const chat = fixtures.conversation({ permissionMode:"ask" });
   const owner = new AbortController();
   const provider = {
+    runtime,
     running:new Map([[chat.id, owner]]), store:{ assertAvailable() {} }, approvals:new Map(),
     remoteControlledRequests:new Set(),
     baselineApprovalScopes:new Map(), measureBaseline() {}, setAwaitingInput() {},
@@ -1363,6 +1812,7 @@ test("remote task wrapper uses its bound Chat, preserves local configuration and
     const requestId = "12345678-1234-1234-1234-123456789abc";
     let replyId;
     const target = {
+      runtime,
       disposed:false, openStore() {}, chats:new Map(), store:{ namespace:fixtures.namespace, resolveChat:id => { assert.equal(id, chat.id); return chat; } },
       remoteControlledRequests:new Set(), agentControlledRequests:new Set(), running:new Map(), queueDrains:new Map(), assertRunnable() {},
       send: async (prompt, actual, parent) => {
@@ -1399,13 +1849,13 @@ test("real remote-controlled HTTP execution ignores Allow All and remembered gra
   const provider = fixture.provider;
   const approvals = [];
   provider.remoteControlledRequests.add(provider.chat.id);
-  provider.notifyChat = (_chat, _key, kind, _detail, id) => {
+  provider.notifyChat = async (_chat, _key, kind, _detail, id) => {
     if (kind !== "permission") return;
     const pending = provider.approvals.get(id);
     approvals.push(_detail);
     assert(pending.once, "No remembered approvals for remote calls");
-    assert.throws(() => provider.resolveApproval(id, "allow-all"), /Allow All cannot approve/);
-    provider.resolveApproval(id, "approve-once");
+    await assert.rejects(provider.resolveApproval(id, "allow-all"), /Allow All cannot approve/);
+    await provider.resolveApproval(id, "approve-once");
   };
   await provider.send("Perform the two remote fixture probes.");
   assert.equal(provider.chat.messages.at(-1).status, "complete", provider.chat.messages.at(-1).error);
@@ -1869,6 +2319,7 @@ test("CTX-T02: an empty knowledge result adds no reference context", async t => 
   assert.equal(fixture.requests.length, 1);
   assert(!text(fixture.requests[0].messages).includes("Automatically retrieved PKM references"));
   assert.equal(fixture.provider.chat.messages.at(-1).retrieval.selectedCount, 0);
+  assert.equal(fixture.provider.chat.messages.at(-1).retrievalActivity.proactive.status, "empty");
   const invocations = fixture.provider.chat.messages.at(-1).invocationBudgets;
   assert.equal(invocations.length, 2);
   assert(invocations.every(item => item.status === "complete" && item.owner === "retrieval"));
@@ -1886,6 +2337,7 @@ test("CTX-T04: retrieval failure is isolated from the primary Chat request", asy
   assert.equal(fixture.requests.length, 1);
   assert(!text(fixture.requests[0].messages).includes("Automatically retrieved PKM references"));
   assert.match(reply.retrieval.warning, /retrieval unavailable/i);
+  assert.equal(reply.retrievalActivity.proactive.status, "unavailable");
   const invocation = reply.invocationBudgets.find(item => item.id === "retrieval:knowledge-provider");
   assert.equal(invocation.status, "unavailable", "An answer without retrieval must not mark retrieval successful");
   assert.match(invocation.detail, /synthetic retrieval model failure/);
@@ -1937,6 +2389,7 @@ test("CTX-T04: retrieval failure is isolated from the primary Chat request", asy
     assert(Date.now() - started < 1000);
     assert.equal(fixture.provider.chat.messages.at(-1).status, "cancelled");
     const reply = fixture.provider.store.load(fixture.provider.chat.id, false).messages.at(-1);
+    assert.equal(reply.retrievalActivity.proactive.status, "cancelled");
     const invocation = reply.invocationBudgets.find(item => item.id === "retrieval:knowledge-provider");
     assert.equal(invocation.status, "cancelled");
     assert(invocation.finishedAt >= invocation.startedAt);
@@ -2162,7 +2615,7 @@ test("CTX-M14: native transformed prompts, Profiles and schemas match persisted 
   }), { tools:true, nativeModel:model });
   processWorkspace(t, fixture);
   const { PersonaProfileStore } = require("../dist/chat/persona-profiles");
-  const profiles = new PersonaProfileStore(path.join(fixture.directory, "private-host"), require("../dist/knowledge/filestore").getStorePath());
+  const profiles = new PersonaProfileStore(path.join(fixture.directory, "private-host"), fixture.provider.runtime.knowledgeRoot());
   profiles.save("user", { name:"Native user", role:"", focus:"", preferences:"NATIVE_PROFILE_REQUIRED_CONTEXT", boundaries:"" });
   await fixture.provider.send("Run the native local process probe.");
   const stored = fixture.provider.store.load(fixture.provider.chat.id, false).messages.at(-1);
@@ -2203,7 +2656,10 @@ test("CTX-M11/M17: real HTTP reselects tool groups without replay and original o
     result:"z".repeat(3800) };
   const source = fixtures.conversation({ builtinTools:["session_info"], vscodeTools:[],
     messages:[{ id:"original-response", role:"assistant", content:"", status:"failed", toolCalls:[original] }] });
-  const fixture = await transportFixture(t, source, { tools:true, contextWindow:8192, respond:(_payload, round) => {
+  let rounds = 0;
+  const fixture = await transportFixture(t, source, { tools:true, contextWindow:8192, respond:payload => {
+    if (payload.messages[0].content.startsWith("Summarize recorded tool evidence")) return { content:"Recorded failure is not acceptance; never replay effects." };
+    const round = rounds++;
     if (round < 2) return { tool_calls:[{ index:0, id:`evidence-round-${round}`, type:"function",
       function:{ name:"session_info", arguments:JSON.stringify(round ? {} : { evidenceCallId:original.id, evidenceMessageId:"original-response" }) } }] };
     return { content:"Synthetic response" };
@@ -2211,11 +2667,12 @@ test("CTX-M11/M17: real HTTP reselects tool groups without replay and original o
   await fixture.provider.send("Inspect the recorded execution outcome; never execute its operation again.");
   const reply = fixture.provider.chat.messages.at(-1);
   assert.equal(reply.status, "complete", reply.error);
-  assert.equal(fixture.requests.length, 3);
+  const mainRequests = fixture.requests.filter(payload => !payload.messages[0].content.startsWith("Summarize recorded tool evidence"));
+  assert.equal(mainRequests.length, 3);
   assert.equal(fixture.retrievalQueries.length, 1);
   assert.deepEqual(reply.toolCalls.map(call => call.name), ["session_info", "session_info"]);
   assert.equal(JSON.parse(reply.toolCalls[0].result).content, original.result);
-  const finalPayload = fixture.requests[2].messages;
+  const finalPayload = mainRequests[2].messages;
   assert(!finalPayload.some(message => message.tool_call_id === "evidence-round-0"), "Oversized older group must actually leave HTTP context");
   assert(finalPayload.some(message => message.tool_call_id === "evidence-round-1"));
   assert(text(finalPayload).includes("Never replay a mutation"));
@@ -2226,7 +2683,7 @@ test("CTX-M11/M17: real HTTP reselects tool groups without replay and original o
   }));
   assert.equal(recovered.content, original.result);
   assert.equal(recovered.status, "failed");
-  assertHttpManifests(fixture);
+  assertHttpManifests({ ...fixture, requests: mainRequests });
   assert.deepEqual(fixture.errors, []);
 });
 
@@ -2281,8 +2738,10 @@ test("CTX-M11/M13/M17: retry after a measured context eviction recovers exact ev
     status:"failed", result:"z".repeat(3800) + marker };
   const source = fixtures.conversation({ builtinTools:["session_info"], vscodeTools:[],
     messages:[{ id:"original-response", role:"assistant", content:"", status:"failed", toolCalls:[original] }] });
-  let failed, range;
-  const fixture = await transportFixture(t, source, { tools:true, contextWindow:8192, respond:(_payload, round) => {
+  let failed, range, rounds = 0;
+  const fixture = await transportFixture(t, source, { tools:true, contextWindow:8192, respond:payload => {
+    if (payload.messages[0].content.startsWith("Summarize recorded tool evidence")) return { content:"The recorded write failed; preserve exact evidence and never replay." };
+    const round = rounds++;
     if (round < 2) return { tool_calls:[{ index:0, id:`boundary-read-${round}`, type:"function",
       function:{ name:"session_info", arguments:JSON.stringify(round ? {} : {
         evidenceCallId:original.id, evidenceMessageId:"original-response",
@@ -2299,12 +2758,14 @@ test("CTX-M11/M13/M17: retry after a measured context eviction recovers exact ev
   failed = fixture.provider.store.load(source.id, false).messages.at(-1);
   assert.equal(failed.status, "failed");
   const eviction = failed.budgetReceipts[2].contextPlan;
-  assert(eviction.estimatedBefore > eviction.inputBudget, "The actual third request must cross its measured input boundary");
+  assert(eviction.taskWorkingMemory.inputBefore > eviction.inputBudget, "The original third-request evidence crosses its input boundary");
+  assert.equal(eviction.taskWorkingMemory.status, "summarized");
   assert(eviction.estimatedAfter <= eviction.inputBudget);
-  assert(eviction.omittedIds.some(id => id.startsWith("tool:boundary-read-0:")));
-  assert(!fixture.requests[2].messages.some(message => message.tool_call_id === "boundary-read-0"));
-  assert(fixture.requests[2].messages.some(message => message.tool_call_id === "boundary-read-1"));
-  assertHttpManifests(fixture);
+  const mainRequests = () => fixture.requests.filter(payload => !payload.messages[0].content.startsWith("Summarize recorded tool evidence"));
+  assert(!mainRequests()[2].messages.some(message => message.tool_call_id === "boundary-read-0"));
+  assert(mainRequests()[2].messages.some(message => message.tool_call_id === "boundary-read-1"));
+  assert(text(mainRequests()[2].messages).includes("boundary-read-0"), "derived memory retains the exact original evidence handle");
+  assertHttpManifests({ ...fixture, requests: mainRequests() });
   const evidence = failed.toolCalls[0].result, start = evidence.indexOf(marker);
   assert(start >= 0, "The exact failure marker must exist in durable evidence before recovery");
   range = { evidenceStart:start, evidenceEnd:start + marker.length,
@@ -2325,15 +2786,15 @@ test("CTX-M11/M13/M17: retry after a measured context eviction recovers exact ev
   assert.equal(recovered.hash, range.evidenceHash);
   assert.equal(recovered.range.start, range.evidenceStart);
   assert.equal(recovered.range.end, range.evidenceEnd);
-  assert(fixture.requests[4].messages.some(message => message.tool_call_id === "recover-evicted-range"
+  assert(mainRequests()[4].messages.some(message => message.tool_call_id === "recover-evicted-range"
     && message.content.includes(marker)));
-  assert.equal(fixture.requests.length, 5, "Three pre-failure requests and two recovery requests; no hidden compression or replay");
+  assert.equal(mainRequests().length, 5, "Three pre-failure main requests and two recovery main requests; summaries are separately observable, never replay");
   assert.equal(stored.messages.filter(message => message.role === "user" && message.content === question).length, 1);
-  assertHttpManifests({ ...fixture, requests:fixture.requests.slice(3) });
+  assertHttpManifests({ ...fixture, requests:mainRequests().slice(3) });
   assert.deepEqual(fixture.errors, []);
   t.diagnostic(JSON.stringify({ estimatedBefore:eviction.estimatedBefore, inputBudget:eviction.inputBudget,
     estimatedAfter:eviction.estimatedAfter, omittedToolGroups:eviction.omittedIds.length,
-    recoveredCharacters:recovered.content.length, modelRequests:fixture.requests.length,
+    recoveredCharacters:recovered.content.length, modelRequests:fixture.requests.length, mainModelRequests:mainRequests().length,
     recoveryToolCalls:retry.toolCalls.length }));
 });
 

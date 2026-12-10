@@ -67,8 +67,14 @@ function fixture(t) {
       if (name === "vscode") return host;
       if (name === "../knowledge/filestore") return { getStorePath:() => directory };
       if (name === "../mcp/mcp") return mcp;
-      if (name === "../mcp/mcp-lifecycle") return { bundledMcpBuildIdentity:() => state.bundleBuild };
+      if (name === "../mcp/mcp-lifecycle") return {
+        bundledMcpBuildIdentity:() => state.bundleBuild, readManagedMcpManifest: mcp.readManagedMcpManifest,
+      };
       if (name === "./api-chat-shell") return shell;
+      if (name === "./chat-controller-runtime") return {
+        ...require("../dist/chat/chat-controller-runtime"), requireNativeChatHost: () => host,
+      };
+      if (name === "./chat-native-capabilities") return compile("chat-native-capabilities", shell);
       if (name === "./api-chat-tools") return tools;
       if (name === "./api-chat-mcp") return { ...managed, connectManagedChatMcp:(...args) => state.connect(...args) };
       if (name === "./visualization-window") return { registerVisualizationWindow() {} };
@@ -92,7 +98,10 @@ function fixture(t) {
     workspaceState:{ get:() => chat.id, update:async () => {} },
     globalStorageUri:{ fsPath:path.join(directory, "global") },
   };
-  const backend = new ApiChatView(context, undefined, () => state.prepare());
+  const { chatControllerRuntime } = require("./fixtures/chat-controller-runtime");
+  const backend = new ApiChatView(context, undefined, () => state.prepare(), undefined,
+    chatControllerRuntime(host, { knowledgeRoot: () => directory,
+      render: (view, application, restore) => shell.renderApiChat(view, application, restore) }));
   backend.store = store;
   backend.notifyChat = (_chat, _key, _kind, message) => notices.push(message);
   let publishes = 0;

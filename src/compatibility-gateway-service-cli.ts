@@ -8,6 +8,8 @@ import { acquireCompatibilityGatewayCustody } from "./compatibility-gateway-cust
 import { startOrJoinCompatibilityGateway } from "./compatibility-gateway-coordination.js";
 import { originalMcpPrivateBytes } from "./original-mcp-root-custody.js";
 import { pinOriginalMcpBrokerFile } from "./original-mcp-relay.js";
+import { createCompatibilityRuntimePayloadHost } from "./compatibility-runtime-generations.js";
+import { runtimePayloadDescriptorSchema } from "./compatibility-runtime-selection.js";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -17,6 +19,8 @@ const schema = z.strictObject({
   configuration: compatibilityMcpConfiguration,
   extensionPath: z.string(), payloadBuild: digest, nonce: digest,
   verifier: filePin, fence: filePin,
+  runtimePayloads: z.array(runtimePayloadDescriptorSchema).max(32).optional(),
+  initialPayload: runtimePayloadDescriptorSchema.optional(), artifactDirectory: z.string().optional(),
 });
 const [filename, expected] = process.argv.slice(2);
 if (process.argv.length !== 4 || !filename || !expected || !process.send)
@@ -97,12 +101,15 @@ try {
   const started = await startOrJoinCompatibilityGateway(boot.configuration, {
     ...boot.configuration.gateway, managedRoot: boot.configuration.managedRoot,
     createFacade: createNativePublicFacade, assertVerified,
+    runtimePayloadHost: createCompatibilityRuntimePayloadHost(boot.verifier, boot.runtimePayloads ?? [], {
+      artifactDirectory: boot.artifactDirectory,
+    }), initialPayload: boot.initialPayload,
   }, {
     workbenchAttribution: attribution, chatAttribution: attribution,
     acquireLegacyFence() { throw new Error("Service custody is already held."); },
     assertAllowed: assertBound, async confirm() { return false; },
   }, { kind: "owner", custody, reservation: undefined,
-    assertHeld: () => custody.assertHeld(), release: clean => custody.release(clean) }, "original", {
+    assertHeld: () => custody.assertHeld(), release: clean => custody.release(clean) }, boot.configuration.legacy, {
     headless: true, onIdle() {
       void stop().catch(error => { console.error(error.message); process.exitCode = 1; });
     },

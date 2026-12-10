@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { withLegacyLinuxRootWriter } from "./linux-root-writer-fence";
 
-type WriterKind = "ui" | "git" | "sync" | "chat";
+type WriterKind = "ui" | "git" | "sync" | "chat" | "mcp";
 type State = "accepting" | "draining" | "drained" | "unknown";
 type Scope = { owner: HostWriterAdmission; active: boolean };
 const scope = new AsyncLocalStorage<Scope>();
@@ -172,7 +172,7 @@ export class HostWriterAdmission {
         this.state = "unknown";
       }
     }
-    const kinds: Record<WriterKind, number> = { ui: 0, git: 0, sync: 0, chat: 0 };
+    const kinds: Record<WriterKind, number> = { ui: 0, git: 0, sync: 0, chat: 0, mcp: 0 };
     for (const kind of this.active.values()) kinds[kind]++;
     return { ownerId: this.ownerId, pid: process.pid,
       ...(this.startTimeTicks ? { startTimeTicks: this.startTimeTicks } : {}),

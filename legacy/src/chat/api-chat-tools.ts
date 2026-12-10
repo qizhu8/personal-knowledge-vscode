@@ -1,4 +1,5 @@
-import * as vscode from "vscode";
+import type * as vscode from "vscode";
+import { requireNativeChatHost } from "./chat-controller-runtime";
 import * as fs from "fs";
 import * as path from "path";
 import { spawn, execFile } from "child_process";
@@ -7,12 +8,13 @@ import { createHash, randomUUID } from "crypto";
 import { diffLines } from "diff";
 import { ApiChatTool } from "./api-chat-client";
 import { QuestionSchema, questionSchema, validateQuestionAnswer } from "./chat-questions";
-import { cancelChatProcess, chatProcessEnvironment, getChatProcess, launchChatProcess, readChatProcessOutput } from "./chat-process-runtime";
+import { cancelChatProcess, chatProcessEnvironment, getChatProcess, launchChatProcess, recoverChatProcess, readChatProcessOutput, observeChatProcessCustody } from "./chat-process-runtime";
 import { diagnosticLogs } from "./chat-diagnostic-logs";
 import { relativeToolPath } from "./tool-paths";
 import { todoApiDefinitions } from "../knowledge/todo-api-contract";
 import { memoryCapabilities } from "../capabilities/memory-contract";
 import { withAsyncDeadline } from "../runtime/async-deadline";
+import { prepareChatProcessSpawn, currentChatProcessAttribution, assertChatProcessAttribution, rememberChatProcessOutput } from "./chat-process-tools";
 export { relativeToolPath } from "./tool-paths";
 
 export interface ApiChatEditChange {
@@ -100,7 +102,7 @@ const stagedTextEdits = new WeakMap<typeof vscode, Map<string, Map<string, Stage
 const textHash = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const textFileByteLimit = 16 * 1024 * 1024;
 
-export function createBuiltinTools(enabled: string[], host: typeof vscode = vscode, onApproval?: (name: string, waiting: boolean) => void, onEdit?: (change: ApiChatEditChange) => void, requestApproval?: (name: string, prompt: string, detail: string, signal: AbortSignal, boundary?: "workspace" | "outside-workspace", resource?: string) => Promise<boolean>, executionRoots?: readonly vscode.Uri[], processEvidenceDirectory?: string, requestQuestion?: (prompt: string, schema: QuestionSchema, signal: AbortSignal, verify?: (answer: Record<string, unknown>) => Promise<void>) => Promise<Record<string, unknown> | undefined>, portalContextId?: string): ApiChatTool[] {
+export function createBuiltinTools(enabled: string[], host: typeof vscode = requireNativeChatHost(), onApproval?: (name: string, waiting: boolean) => void, onEdit?: (change: ApiChatEditChange) => void, requestApproval?: (name: string, prompt: string, detail: string, signal: AbortSignal, boundary?: "workspace" | "outside-workspace", resource?: string) => Promise<boolean>, executionRoots?: readonly Pick<vscode.Uri, "scheme" | "fsPath">[], processEvidenceDirectory?: string, requestQuestion?: (prompt: string, schema: QuestionSchema, signal: AbortSignal, verify?: (answer: Record<string, unknown>) => Promise<void>) => Promise<Record<string, unknown> | undefined>, portalContextId?: string): ApiChatTool[] {
   const roots = executionRoots ? [...executionRoots] : (host.workspace.workspaceFolders || []).map(folder => folder.uri);
   let scopes = stagedTextEdits.get(host);
   if (!scopes) { scopes = new Map(); stagedTextEdits.set(host, scopes); }
@@ -210,7 +212,7 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
     try {
       active(signal);
       const uris = await withAsyncDeadline(
-        Promise.resolve(host.workspace.findFiles(new host.RelativePattern(root, glob), "**/{.*,node_modules}/**", 200, token.token)),
+        Promise.resolve(host.workspace.findFiles(new host.RelativePattern("authority" in root ? root as vscode.Uri : root.fsPath, glob), "**/{.*,node_modules}/**", 200, token.token)),
         30_000, "Workspace file discovery timed out after 30 seconds. No files were read. Use a precise read_file path or a narrower workspace-relative glob.", signal);
       return { root, uris };
     } finally { token.cancel(); signal.removeEventListener("abort", cancel); token.dispose(); }
@@ -318,19 +320,26 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
       if (!background && args.idempotency_key !== undefined) throw new Error("idempotency_key is supported only for background execution.");
       const location = await physicalPath(args, args.cwd || ".", signal);
       const cwdUri = location.uri; const cwd = location.target;
+      const backgroundSpec = { program: args.program, arguments: args.arguments as string[], cwd, timeoutSeconds: seconds };
+      currentChatProcessAttribution();
+      if (background) {
+        const existing = recoverChatProcess(processEvidenceDirectory!, args.idempotency_key as string, backgroundSpec);
+        if (existing) { assertChatProcessAttribution(existing.developmentTask); observeChatProcessCustody(processEvidenceDirectory!, existing); return JSON.stringify(existing); }
+      }
       const approval = await approve(background ? "run_process_background" : "run_process", `Run program ${args.program}?`, `Working directory: ${cwd}\nArguments: ${JSON.stringify(args.arguments)}\nTimeout: ${seconds}s\n${background ? "\nDURABLE BACKGROUND: continues after window reload. Chat Stop or process_cancel with the original handle cancels it. Reusing this key/inputs only recovers that execution; unknown outcomes are not retried.\n" : ""}\nThis program can modify files outside this workspace and access the network. Output is sent to the model. Stdin is closed.`, "Run program", signal);
       active(signal);
       if (approval !== "Run program") throw new Error("Program launch declined by the user.");
       if (await abortable(fs.promises.realpath(cwdUri.fsPath), signal) !== cwd) throw new Error("Working directory changed after approval.");
-      if (background) return JSON.stringify(await launchChatProcess(processEvidenceDirectory!, args.idempotency_key as string,
-        { program: args.program, arguments: args.arguments as string[], cwd, timeoutSeconds: seconds }));
+      if (background) return JSON.stringify(await launchChatProcess(processEvidenceDirectory!, args.idempotency_key as string, backgroundSpec));
       const environment = chatProcessEnvironment();
+      const processAttribution = currentChatProcessAttribution();
       let stdoutLog: string | undefined; let stderrLog: string | undefined; let outputHandle: string | undefined;
       let stdoutDescriptor: number | undefined; let stderrDescriptor: number | undefined;
       if (processEvidenceDirectory) {
         fs.mkdirSync(processEvidenceDirectory, { recursive: true, mode: 0o700 });
         const identity = `${Date.now()}-${randomUUID()}`;
         outputHandle = `foreground_${identity}`;
+        rememberChatProcessOutput(path.resolve(processEvidenceDirectory, outputHandle));
         stdoutLog = path.join(processEvidenceDirectory, `${identity}.stdout.log`);
         stderrLog = path.join(processEvidenceDirectory, `${identity}.stderr.log`);
         stdoutDescriptor = fs.openSync(stdoutLog, "wx", 0o600);
@@ -338,7 +347,10 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
         catch (error) { fs.closeSync(stdoutDescriptor); throw error; }
       }
       return new Promise<string>((resolve, reject) => {
-        const child = spawn(args.program as string, args.arguments as string[], { cwd, env: environment, shell: false, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+        const prepared = prepareChatProcessSpawn(args.program as string, args.arguments as string[], { cwd, env: environment, shell: false, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+        let child: ReturnType<typeof spawn>;
+        try { child = spawn(prepared.program, prepared.args, prepared.options); prepared.observe(child); }
+        catch (error) { prepared.failed(error); throw error; }
         let stdoutHead = ""; let stdoutTail = ""; let stderrHead = ""; let stderrTail = "";
         let stdoutCharacters = 0; let stderrCharacters = 0; let outputBytes = 0; let truncated = false; let settled = false;
         const outputDecoder = new StringDecoder("utf8"); const errorDecoder = new StringDecoder("utf8");
@@ -356,6 +368,7 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
         };
         const terminate = () => {
           if (!child.pid) return;
+          if (prepared.terminate(child)) return;
           if (process.platform === "win32") {
             execFile(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 3000 }, () => { try { child.kill(); } catch {} });
           } else {
@@ -365,7 +378,7 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
         };
         const finish = (error?: string, code?: number | null, exitSignal?: NodeJS.Signals | null) => {
           if (settled) return; settled = true; clearTimeout(deadline); signal.removeEventListener("abort", cancel);
-          closeLogs();
+          if (!processAttribution) closeLogs();
           const stdout = stdoutCharacters <= 3000 ? stdoutHead + stdoutTail : `${stdoutHead}\n...[${stdoutCharacters - stdoutHead.length - stdoutTail.length} characters omitted; full output saved locally]...\n${stdoutTail}`;
           const stderr = stderrCharacters <= 3000 ? stderrHead + stderrTail : `${stderrHead}\n...[${stderrCharacters - stderrHead.length - stderrTail.length} characters omitted; full output saved locally]...\n${stderrTail}`;
           if (error) reject(new Error(`${error}${stdoutLog ? ` outputHandle: ${outputHandle}; stdout: ${stdoutLog}; stderr: ${stderrLog}` : ""}`));
@@ -394,10 +407,12 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
         child.on("error", () => finish("Cannot launch the program. Check its executable path and permissions."));
         child.on("close", (code, exitSignal) => {
           if (escalation) clearTimeout(escalation);
+          closeLogs();
           const stdoutEnd = outputDecoder.end(); const stderrEnd = errorDecoder.end();
           if (stdoutEnd) { stdoutCharacters += stdoutEnd.length; const next = preview(stdoutHead, stdoutTail, stdoutEnd); stdoutHead = next.head; stdoutTail = next.tail; }
           if (stderrEnd) { stderrCharacters += stderrEnd.length; const next = preview(stderrHead, stderrTail, stderrEnd); stderrHead = next.head; stderrTail = next.tail; }
-          finish(undefined, code, exitSignal);
+          const status = prepared.status(code, exitSignal);
+          finish(status.launchFailed ? "Cannot launch the program. Check its executable path and permissions." : undefined, status.code, status.signal);
         });
         if (signal.aborted) cancel();
       });
@@ -405,7 +420,9 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
     definition("process_get", "Read the original durable process status in this Chat. Unknown/stale means execution may have effects; it never authorizes a replacement launch. Chat Stop does not cancel an explicitly approved durable process.", { handle: { type: "string" } }, ["handle"], async (args, signal) => {
       active(signal);
       if (!processEvidenceDirectory) throw new Error("This Chat has no persistent process evidence directory.");
-      return JSON.stringify(getChatProcess(processEvidenceDirectory, String(args.handle)));
+      const record = getChatProcess(processEvidenceDirectory, String(args.handle));
+      assertChatProcessAttribution(record.developmentTask);
+      return JSON.stringify(record);
     }),
     definition("process_output", "Read a bounded stdout/stderr byte range from this Chat's durable process handle or foreground outputHandle, never the entire file automatically. Use end as the next start. Foreground log availability does not certify completion; use its original execution receipt.", {
       handle: { type: "string" }, stream: { type: "string", enum: ["stdout", "stderr"] }, start: { type: "integer", minimum: 0 }, length: { type: "integer", minimum: 1, maximum: 12000 },
@@ -418,6 +435,7 @@ export function createBuiltinTools(enabled: string[], host: typeof vscode = vsco
       active(signal);
       if (!processEvidenceDirectory) throw new Error("This Chat has no persistent process evidence directory.");
       const record = getChatProcess(processEvidenceDirectory, String(args.handle));
+      assertChatProcessAttribution(record.developmentTask);
       if (await approve("process_cancel", "Cancel this durable background process?", JSON.stringify(record), "Cancel process", signal) !== "Cancel process") throw new Error("Process cancellation declined by the user.");
       active(signal);
       return JSON.stringify(cancelChatProcess(processEvidenceDirectory, record.handle));

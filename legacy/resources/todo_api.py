@@ -71,7 +71,10 @@ def register_todo_api_tools(mcp, request):
     def add_workitem(board_slug: str, expected_digest: str, item: dict, worker_token: str | None = None) -> dict:
         """Create Planning task: item requires id,title,goal,scope,acceptance; optional
         parentId,projectId,dependsOn,plannedStart/plannedEnd,links,description,icon,
-        collaboratorIds. monitoring requires until (UTC timestamp) or endCondition;
+        collaboratorIds. developmentKind direction/feature/idea/task opts into an
+        arbitrary-depth hierarchy with explicit projectId and same-Board, same-project
+        enrolled parentId/dependencies. Legacy kind remains Task; role grants no permissions.
+        monitoring requires until (UTC timestamp) or endCondition;
         contract only, no polling or automatic completion. No audit/owner overrides."""
         return mutate("add_workitem", board_slug, expected_digest, worker_token, item=item)
 
@@ -79,7 +82,9 @@ def register_todo_api_tools(mcp, request):
     def update_workitem(board_slug: str, id: str, expected_digest: str, patch: dict, reason: str,
                         clear_fields: list[str] | None = None, worker_token: str | None = None) -> dict:
         """Patch task contract/schedule/dependencies with reason; clear optional fields
-        explicitly. Never patch state/owner/audit; use dedicated APIs. Reload on conflict."""
+        explicitly. developmentKind direction/feature/idea/task requires explicit projectId;
+        clearing enrollment must leave valid hierarchy. Reparent through move_workitem.
+        Never patch kind/state/owner/audit; use dedicated APIs. Reload on conflict."""
         return mutate("update_workitem", board_slug, expected_digest, worker_token,
                       id=id, patch=patch, reason=reason, clear_fields=clear_fields)
 
@@ -96,13 +101,17 @@ def register_todo_api_tools(mcp, request):
     @mcp.tool(annotations=write)
     def move_workitem(board_slug: str, id: str, expected_digest: str, reason: str,
                       story_id: str | None = None, worker_token: str | None = None) -> dict:
-        """Reparent task; omit story_id to move to Unassigned. Preserve owner and state."""
+        """Reparent task to Story, or enrolled same-project Work Item at any depth via
+        story_id; legacy/enrolled edges cannot mix. Omit story_id to remove parent.
+        Preserve owner and state; reopen completed ancestors before hierarchy changes."""
         return mutate("move_workitem", board_slug, expected_digest, worker_token, id=id, reason=reason, story_id=story_id)
 
     @mcp.tool(annotations=write)
     def add_userstory(board_slug: str, expected_digest: str, item: dict, worker_token: str | None = None) -> dict:
         """Create Story contract: id,title,goal (problem/user value),scope,acceptance.
-        Optional storyStatus draft/confirmed, schedule, project, dependencies and links."""
+        Optional storyStatus draft/confirmed, schedule, project, dependencies and links.
+        developmentKind direction/feature/idea/task plus explicit projectId permits an
+        enrolled same-project parentId at any depth; legacy Stories remain independent."""
         return mutate("add_userstory", board_slug, expected_digest, worker_token, item=item)
 
     @mcp.tool(annotations=write)

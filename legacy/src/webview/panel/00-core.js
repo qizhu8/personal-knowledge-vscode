@@ -18,6 +18,7 @@ if (panelStylesReady) {
 const webviewScriptStartedAt = performance.now();
 let disabledApplicationTabs = [];
 let applicationVisualizationEnabled = true;
+let inlineKnowledgeContentEditor = false;
 let disabledApplicationMessage = 'Enable this application in Applications and reload this window.';
 const applicationMetadata = document.querySelector('meta[name="pkm-applications"]')?.content;
 if (applicationMetadata) {
@@ -25,6 +26,7 @@ if (applicationMetadata) {
     const applicationState = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(applicationMetadata), char => char.charCodeAt(0))));
     disabledApplicationTabs = applicationState.disabledTabs;
     applicationVisualizationEnabled = applicationState.visualization !== false;
+    inlineKnowledgeContentEditor = applicationState.knowledgeContentEditor === 'inline';
     disabledApplicationMessage = applicationState.disabledMessage || disabledApplicationMessage;
   }
   catch (error) { vscode.postMessage({ command:'webviewDiagnostic', kind:'error', message:String(error) }); }
@@ -934,6 +936,7 @@ window.addEventListener('message', e => {
     if (refresh) { refresh.disabled = false; refresh.innerHTML = uiIcon('refresh', 'Refresh'); }
   }
   else if (command === 'envPackages') { onEnvPackages(e.data); }
+  else if (command === 'accountApplicationError') { finishAction(e.data.operation); finishLoadingProgress(); showViewActionError(e.data.error || 'Account application operation failed.'); }
   else if (command === 'envCompare') { renderEnvCompare(data); }
   else if (command === 'envSimilarity') { renderEnvSimilarity(data); }
   else if (command === 'envMergeScript') { onEnvMergeScript(e.data); }
@@ -1070,6 +1073,9 @@ window.addEventListener('message', e => {
   }
   else if (command === 'paperGraph') { renderPaperGraph(e.data.data); }
   else if (command === 'projectState') { projectOnState(data); }
+  else if (['accountRecipeResult','accountRecipeRuns','accountRecipeRunSnapshot'].includes(command)) {
+    accountRecipeOnMessage(command, data);
+  }
   else if (command === 'projectStateChanged') {
     projectSnapshotDirty = true;
     const scopes = Array.isArray(data?.scopes) ? data.scopes : [String(data?.scope || 'all')];
@@ -1204,8 +1210,13 @@ window.addEventListener('message', e => {
     const el = document.getElementById('mcp-result');
     if (el) el.innerHTML = `<span style="color:#f87171">❌ ${esc(data.error)}</span>`;
   }
-  else if (command === 'aiBackends') { renderAiBackends(data.backends); }
+  else if (command === 'aiBackends') { renderAiBackends(data.backends, data.availability); }
   else if (command === 'aiSummary') {
+    if (data.unavailable) {
+      const box = document.getElementById('ai-summary');
+      if (box) { box.textContent = data.reason || 'Summary inspection is unavailable in this Host.'; box.setAttribute('role','status'); }
+      return;
+    }
     if (data.miss) return; // cache-only peek with no cached summary — leave the panel as-is
     const box = document.getElementById('ai-summary');
     if (box) {

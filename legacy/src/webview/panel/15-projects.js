@@ -1,5 +1,5 @@
 // ── Projects workspace ─────────────────────────────────────────────────────
-const projectSections = ['Overview','Now','Artifacts','Decisions','Timeline','Todos','Threads','Gantt','Agents'];
+const projectSections = ['Overview','Development map','Now','Artifacts','Decisions','Timeline','Todos','Threads','Gantt','Agents'];
 let projectSnapshot = null;
 let projectSnapshotDirty = false;
 let projectRoute = { projectId:'', section:'', workflowView:'' };
@@ -2291,13 +2291,105 @@ function recipeMethodologyProjection(recipe) {
   </div>`;
 }
 
+let accountRecipeRuns = [], accountRecipeRequested = false, accountRecipeSelectedRun = '';
+const accountRecipeResults = new Map();
+function accountRecipeAvailable() {
+  return projectSnapshot?.availability?.recipeExecution === 'reviewed-canonical-account-session-command-script-human-gate';
+}
+function accountRecipeOnMessage(command, data) {
+  finishAction(command === 'accountRecipeResult' ? 'accountRecipeExecute' : command);
+  if (command === 'accountRecipeRuns') {
+    accountRecipeRuns = Array.isArray(data) ? data : [];
+    accountRecipeResults.clear();
+  }
+  else if (data && !data.cancelled) {
+    const run = data.persistedRun || data;
+    if (run.runId) {
+      accountRecipeRuns = [...accountRecipeRuns.filter(item => item.runId !== run.runId), run];
+      accountRecipeSelectedRun = run.runId;
+      accountRecipeResults.set(run.runId, data);
+      if (command === 'accountRecipeRunSnapshot') selectedRecipeId = run.recipeId;
+    }
+  }
+  if (state.tab === 'recipes') renderGlobalRecipes();
+}
+function accountRecipeCommand(method, params, button) {
+  ask('accountRecipeExecute', { method, params }, button);
+}
+function accountRecipeStart(recipeId) {
+  const recipe = (projectSnapshot?.recipes || []).find(item => item.recipeId === recipeId);
+  if (!recipe) return;
+  pkModal({ title:'Run saved Recipe in this account session', input:true, inputValue:'{}',
+    message:'Provide inputs as JSON. The next dialog reviews the saved source, inputs, programs and files. No Chat association, background schedule, or autonomous execution is inferred.',
+    okLabel:'Review start', onOk:value => {
+      try {
+        const inputs = JSON.parse(value);
+        if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) throw new Error('Recipe inputs must be a JSON object.');
+        accountRecipeCommand('recipe_run_start', { recipe_id:recipe.recipeId, command_id:crypto.randomUUID(),
+          expected_revision:recipe.revision, expected_digest:recipe.executableDigest,
+          project_id:recipe.projectId || '', inputs_json:JSON.stringify(inputs), autonomous:false });
+      } catch (error) { showViewActionError(error.message); }
+    } });
+}
+function accountRecipeStep(method, button) {
+  if (!accountRecipeSelectedRun) return;
+  accountRecipeCommand(method, { run_id:accountRecipeSelectedRun,
+    ...(method === 'recipe_run_get' ? {} : { command_id:crypto.randomUUID() }) }, button);
+}
+function accountRecipeInput(nodeId) {
+  const run = accountRecipeRuns.find(item => item.runId === accountRecipeSelectedRun);
+  const record = run?.nodes?.[nodeId];
+  if (!record?.challengeId) return;
+  pkModal({ title:'Respond to this human gate', input:true, inputValue:'{"approved":true}',
+    message:'Enter the required response JSON (approved, text, or choice). The exact Run, node and challenge are reviewed before submission.',
+    okLabel:'Review response', onOk:value => {
+      try {
+        const response = JSON.parse(value);
+        accountRecipeCommand('recipe_run_submit_input', { run_id:run.runId, node_id:nodeId,
+          challenge_id:record.challengeId, response_json:JSON.stringify(response), command_id:crypto.randomUUID() });
+      } catch (error) { showViewActionError(error.message); }
+    } });
+}
+function accountRecipeReport(nodeId) {
+  const run = accountRecipeRuns.find(item => item.runId === accountRecipeSelectedRun);
+  if (!run) return;
+  pkModal({ title:'Report manually completed work', input:true, inputValue:'{"outcome":"succeeded","result":null}',
+    message:'Only report work you actually completed. This records your reviewed evidence; it does not run an Agent or fabricate an execution result.',
+    okLabel:'Review report', onOk:value => {
+      try {
+        const report = JSON.parse(value);
+        accountRecipeCommand('recipe_run_report', { run_id:run.runId, node_id:nodeId,
+          outcome:report.outcome, result_json:JSON.stringify(report.result ?? null),
+          error:String(report.error || ''), command_id:crypto.randomUUID() });
+      } catch (error) { showViewActionError(error.message); }
+    } });
+}
+function accountRecipeExecutionPanel(recipe) {
+  if (!accountRecipeAvailable()) return '';
+  if (!accountRecipeRequested) { accountRecipeRequested = true; ask('accountRecipeRuns', {}); }
+  const runs = accountRecipeRuns.filter(run => run.recipeId === recipe.recipeId);
+  const selected = runs.find(run => run.runId === accountRecipeSelectedRun) || runs[runs.length - 1];
+  if (selected) accountRecipeSelectedRun = selected.runId;
+  const supported = (recipe.definition?.spec?.nodes || []).every(node =>
+    ['pkm.step.command/v1','pkm.step.script/v1','pkm.gate.human/v1','pkm.step.noop/v1'].includes(node.kind));
+  const gates = selected ? Object.entries(selected.nodes || {}).filter(([, record]) => record.state === 'running' && record.challengeId) : [];
+  const manual = selected ? (selected.definition?.spec?.nodes || []).filter(node =>
+    node.kind === 'pkm.step.noop/v1' && selected.nodes?.[node.nodeId]?.state === 'running') : [];
+  return `<section class="recipe-editor-section wide"><header><span>Account Session Runs</span><p>Canonical command, Script and human-gate execution. Each operation is reviewed; saved snapshots never advance work. Chat/session-agent and autonomous adapters are not implied.</p></header>
+    <div class="recipe-graph-actions"><button class="tbtn primary" ${supported ? '' : 'disabled title="This Recipe requires an unavailable native/session adapter"'} onclick="accountRecipeStart(decodeURIComponent('${encodeURIComponent(recipe.recipeId)}'))">Run saved revision…</button><button class="tbtn" onclick="ask('accountRecipeRuns',{},this)">Refresh saved state</button></div>
+    ${runs.length ? `<label><span>Saved Run</span><select onchange="accountRecipeSelectedRun=this.value;renderGlobalRecipes()">${runs.map(run => `<option value="${esc(run.runId)}" ${selected?.runId === run.runId ? 'selected' : ''}>${esc(run.runId)} · ${esc(run.status)}</option>`).join('')}</select></label>
+    <div class="recipe-graph-actions"><button class="tbtn" onclick="accountRecipeStep('recipe_run_next',this)">Review next node…</button><button class="tbtn" onclick="accountRecipeStep('recipe_run_get',this)">Review result synchronization…</button>${gates.map(([nodeId]) => `<button class="tbtn" onclick="accountRecipeInput(decodeURIComponent('${encodeURIComponent(nodeId)}'))">Respond to ${esc(nodeId)}…</button>`).join('')}${manual.map(node => `<button class="tbtn" onclick="accountRecipeReport(decodeURIComponent('${encodeURIComponent(node.nodeId)}'))">Report actual ${esc(node.nodeId)} work…</button>`).join('')}</div>
+    <details><summary>Persisted canonical Run and actual worker results</summary><pre class="recipe-system-definition">${esc(JSON.stringify(accountRecipeResults.get(selected.runId) || selected, null, 2))}</pre></details>` : '<p>No account-session Runs for this Recipe.</p>'}
+  </section>`;
+}
+
 function globalRecipeEditor(recipe) {
   if (!recipe) return `<div class="recipe-editor-empty"><span class="codicon codicon-symbol-method"></span><strong>Select a Recipe</strong><p>Choose a Recipe from the CatTree to inspect or edit its executable definition.</p></div>`;
   if (recipe.systemKind === 'built-in') {
     return `<div class="recipe-editor recipe-system-editor">
       <header class="recipe-editor-header"><div><span>Global Recipe <b class="recipe-system-badge">System</b></span><h3>${esc(recipe.name)}</h3><p>Revision ${recipe.revision} · <code title="Executable digest">${esc(recipe.executableDigest || '')}</code></p></div><div><button class="tbtn recipe-open-browser" data-pending-label="Opening…" onclick="ask('recipeOpenBrowser',{recipeId:selectedRecipeId},this)" title="Open the Recipe workbench in a browser"><span class="codicon codicon-globe"></span> Open in Browser</button></div></header>
       <div class="recipe-system-notice"><span class="codicon codicon-verified-filled"></span><div><strong>PKM System Recipe</strong><p>Installed and upgraded with the Extension. It is read-only and cannot be renamed, moved, or deleted. Fork it before customization.</p></div></div>
-      <div class="recipe-editor-form">
+      <div class="recipe-editor-form">${accountRecipeExecutionPanel(recipe)}
         <section class="recipe-editor-section wide"><header><span>Metadata</span><p>Trusted built-in identity used for retrieval and native operation pinning.</p></header><dl class="recipe-system-metadata"><div><dt>Category</dt><dd>${esc(recipe.category || '(uncategorized)')}</dd></div><div><dt>Description</dt><dd>${esc(recipe.description || '')}</dd></div><div><dt>Recipe ID</dt><dd><code>${esc(recipe.recipeId)}</code></dd></div></dl></section>
         <section class="recipe-editor-section wide"><header><span>Methodology</span><p>Built-in methodology projections.</p></header>${recipeMethodologyProjection(recipe)}</section>
         <section class="recipe-editor-section wide"><header><span>Definition</span><p>Read-only canonical workflow packaged by PKM.</p></header><pre class="recipe-system-definition">${esc(JSON.stringify(recipe.definition, null, 2))}</pre></section>
@@ -2311,7 +2403,7 @@ function globalRecipeEditor(recipe) {
   const graph = `<div class="recipe-graph-toolbar"><div><strong>Definition Graph</strong><span>Drag a Module output onto another Module input to create a Connection.</span></div><div class="recipe-graph-tools" role="toolbar" aria-label="Definition Graph actions"><button class="recipe-icon-button" title="Zoom out" aria-label="Zoom out" onclick="recipeGraphZoomSet(recipeGraphZoom-.1)"><span class="codicon codicon-zoom-out"></span></button><span id="recipe-graph-zoom-label">${Math.round(recipeGraphZoom * 100)}%</span><button class="recipe-icon-button" title="Zoom in" aria-label="Zoom in" onclick="recipeGraphZoomSet(recipeGraphZoom+.1)"><span class="codicon codicon-zoom-in"></span></button><button class="recipe-icon-button" title="Reset zoom" aria-label="Reset zoom" onclick="recipeGraphZoomSet(1)"><span class="codicon codicon-screen-normal"></span></button><button class="tbtn" onclick="recipeGraphAddStep()"><span class="codicon codicon-add"></span> Add Module</button></div></div><div class="recipe-graph-viewport"><div class="recipe-graph-canvas" style="--recipe-graph-zoom:${recipeGraphZoom}"><svg class="recipe-graph-links" aria-hidden="true"></svg>${nodes.map((node, index) => recipeGraphNodeHtml(node, index, nodes, completion)).join('')}</div></div><div class="recipe-graph-actions"><button class="tbtn" type="button" onclick="recipeCancel()" title="Discard every unsaved Recipe draft change">Cancel</button><button class="tbtn primary" type="button" data-recipe-save onclick="recipeSave(this)" ${recipeDraftChanged() ? '' : 'disabled'}><span class="codicon codicon-save"></span> Save</button></div>`;
   return `<div class="recipe-editor">
     <header class="recipe-editor-header"><div><span>Global Recipe</span><h3>${esc(recipe.name)}</h3><p>Revision ${recipe.revision} · <code title="Executable digest">${esc(recipe.executableDigest || '')}</code></p></div><div><button class="tbtn recipe-open-browser" data-pending-label="Opening…" onclick="ask('recipeOpenBrowser',{recipeId:selectedRecipeId},this)" title="Open the Recipe workbench in a browser"><span class="codicon codicon-globe"></span> Open in Browser</button></div></header>
-    <div class="recipe-editor-form">
+    <div class="recipe-editor-form">${accountRecipeExecutionPanel(recipe)}
       <section class="recipe-editor-section wide"><header><span>Metadata</span><p>Structured retrieval context used to match this Recipe to Agent tasks.</p></header><div class="recipe-metadata-grid">
         <label><span>Name</span><input id="recipe-name" value="${esc(draft.name)}" autocomplete="off" oninput="recipeDraftField('name',this.value)"></label>
         <label><span>Category</span><input id="recipe-category" value="${esc(draft.category)}" placeholder="Automation/Software Development" autocomplete="off" oninput="recipeDraftField('category',this.value)"></label>
@@ -3328,6 +3420,7 @@ function projectGanttBody(project, threads) {
 }
 
 function projectSectionBody(project, threads, recipes) {
+  if (projectRoute.section === 'Development map') return developmentTreeSection(project.projectId);
   const executions = projectTodoExecutions(project);
   const activeAgents = new Set(executions.filter(execution => execution.agent.state === 'Running').map(execution => execution.agent.id)).size;
   const totals = executions.reduce((result, execution) => {
@@ -3368,6 +3461,7 @@ function renderProjects() {
   const recipes = (projectSnapshot.recipes || []).filter(recipe => recipe.scope !== 'global' && recipe.projectId === project.projectId);
   const executions = projectTodoExecutions(project);
   const activeAgents = new Set(executions.filter(execution => execution.agent.state === 'Running').map(execution => execution.agent.id)).size;
+  developmentTreeDispose();
   detail.innerHTML = `<div class="projects-workspace ${projectTreeCollapsed ? 'cattree-collapsed' : ''}">
     <aside class="project-tree" aria-label="Projects"><div class="project-tree-head"><strong>Projects</strong><button class="tbtn" onclick="projectNew()">New Project</button><select aria-label="Create from Project template" onchange="if(this.value)projectNew(this.value);this.value=''"><option value="">Template…</option><option value="research">Research</option><option value="delivery">Delivery</option></select></div>
       ${projectSnapshot.projects.filter(candidate => !candidate.deletedAt && !candidate.archivedAt).map(candidate => `<button class="project-tree-item ${candidate.projectId === project.projectId ? 'active' : ''}" onclick="projectSelect('${esc(candidate.projectId)}')"><span>${esc(candidate.name)}</span><small>${candidate.systemKind === 'default-project' ? 'System · Default' : `${projectSnapshot.threads.filter(thread => thread.projectId === candidate.projectId).length} Threads`}</small></button>`).join('')}
@@ -3376,6 +3470,7 @@ function renderProjects() {
       <nav class="project-sections" aria-label="Project sections">${projectSections.map(section => `<button class="${section === projectRoute.section ? 'active' : ''}" onclick="projectSection('${section}')">${section}</button>`).join('')}</nav>
       <div class="project-section-body">${projectSectionBody(project, threads, recipes)}</div>
     </div></div>`;
+  if (projectRoute.section === 'Development map') developmentTreeMount(project.projectId);
 }
 
 function projectCopyPath(projectId) {

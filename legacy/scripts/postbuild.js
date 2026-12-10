@@ -7,7 +7,16 @@ const esbuild = require("esbuild");
 const { runtimeRelative, writeCompatibilityBridges, verifyLayout } = require("./organize-source");
 
 const distPath = path.join(__dirname, "..", "dist");
+for (const name of ["package.json", "index.d.ts", "README.md", "bin/pkm-plugin.cjs", "template/pkm-plugin.json", "template/plugin.cjs"]) {
+  const destination = path.join(distPath, "plugin-sdk", name);
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "../resources/plugin-sdk", name), destination);
+}
 require("./build-chat-plugin").buildChatPlugin();
+require("./build-application-distribution-inputs").buildApplicationDistributionInputs();
+require("./build-stable-mcp-entry").buildStableMcpEntry();
+require("../../scripts/build-portal-execution-runtime.cjs").build(path.resolve(__dirname, "../.."),
+  path.join(distPath, "portal-execution-runtime.cjs"));
 esbuild.buildSync({
   entryPoints: [path.join(__dirname, "..", "src", "runtime", "pkm-service-entry.ts")],
   bundle: true,
@@ -219,24 +228,5 @@ const { validateUiArtifacts } = require("./verify-ui-artifacts");
 const uiArtifactCount = validateUiArtifacts(path.join(__dirname, ".."));
 console.log(`post-build: ${uiArtifactCount} required UI artifacts OK`);
 
-const { createHash } = require("crypto");
-const rootPath = path.join(__dirname, "..");
-const buildFiles = {};
-function fingerprintDirectory(directory) {
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-    if (["__pycache__", ".pytest_cache", "screenshots", ".chat_cids.json", "build-info.json"].includes(entry.name) || entry.name.startsWith("_demo") || /\.(map|exe)$/.test(entry.name)) continue;
-    const filename = path.join(directory, entry.name);
-    if (entry.isDirectory()) fingerprintDirectory(filename);
-    else if (entry.isFile()) buildFiles[path.relative(rootPath, filename).split(path.sep).join("/")] = createHash("sha256").update(fs.readFileSync(filename)).digest("hex");
-  }
-}
-fingerprintDirectory(distPath);
-fingerprintDirectory(path.join(rootPath, "resources"));
-fingerprintDirectory(path.join(rootPath, "modules", "pkm-memory-engine", "src"));
-buildFiles["package.json"] = createHash("sha256").update(fs.readFileSync(path.join(rootPath, "package.json"))).digest("hex");
-const buildId = createHash("sha256").update(JSON.stringify(buildFiles)).digest("hex");
-fs.writeFileSync(path.join(distPath, "build-info.json"), JSON.stringify({
-  schema: "pkm.extension-build/v1", version: require("../package.json").version,
-  buildId, builtAt: new Date().toISOString(), files: buildFiles,
-}, null, 2));
+const buildId = require("./write-build-info").writeBuildInfo();
 console.log(`post-build: runtime build ${buildId.slice(0, 12)}`);

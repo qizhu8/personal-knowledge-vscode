@@ -211,8 +211,8 @@ def execute(request):
         setattr(captured, area.upper(), SnapshotPath(ROOT / area))
     captured.SUBSCRIPTIONS = SnapshotPath(ROOT / "subscriptions" / "cache")
     captured.RETRIEVAL_STATE = SnapshotPath(ROOT / "knowledge-read-config" / "retrieval")
-    original_get = captured.get_knowledge
-    original_search = captured.search_knowledge
+    original_get = getattr(captured, "get_knowledge", None)
+    original_search = getattr(captured, "search_knowledge", None)
     captured.get_knowledge = unavailable_knowledge
     captured._project_recipes = lambda _store: request["recipes"]
     captured._collector_post = lambda *_args, **_kwargs: None
@@ -226,6 +226,8 @@ def execute(request):
     captured.search_knowledge = search_unavailable
     captured._retrieval_request = lambda *_args, **_kwargs: {"ok": False}
     if "retrievalSnapshot" in request:
+        if original_get is None or original_search is None:
+            raise ValueError("NOT_AVAILABLE: Full Retrieval application is not installed.")
         if _retrieval_module is None:
             retrieval_spec = importlib.util.spec_from_file_location(
                 "legacy_retrieval_index", Path(__file__).with_name("legacy-retrieval-index.py"))

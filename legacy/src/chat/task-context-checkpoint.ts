@@ -2,6 +2,87 @@ import { createHash, randomUUID } from "crypto";
 import type { ApiConversation, ChatMessage } from "./api-chat-store";
 import type { HarnessReport } from "./chat-harness-records";
 
+/** Execution continuation is distinct from a reviewed context summary. No payload authorizes effects. */
+export interface TaskQueueCheckpoint {
+  schema: "pkm.chat.task-queue-checkpoint/v1";
+  id: string;
+  taskId: string;
+  attemptId: string;
+  workerVersion: number;
+  policy: "safe-checkpoint-auto";
+  createdAt: string;
+  executionDigest: string;
+  sourceInputIds: string[];
+  continuation: { messageId: string; nextRound: number };
+  completedToolReceipts: Array<{ toolCallId: string; receiptId: string }>;
+  uncertainToolCallIds: string[];
+  restore?: { checkpointId: string; previousAttemptId: string; attemptId: string; restoredAt: string;
+    validation?: { inputsDigest: string; grantsDigest: string; grantsRevision: number; receiptId: string } };
+  /** Required for new suspension; legacy checkpoints remain readable, but cannot prove safety. */
+  safety?: {
+    objective: { inputId: string; revision: number; digest: string };
+    inputs: Array<{ inputId: string; revision: number; digest: string }>;
+    grants: { revision: number; digest: string };
+    boundaryReceiptId: string;
+    children: Array<{ taskId: string; attemptId: string; receiptId: string; state: "terminal" | "suspended" }>;
+    processes: Array<{ handle: string; state: "terminated" | "suspended"; receiptId: string }>;
+    resources: Array<{ leaseId: string; ownerAttemptId: string; retention: "released" | "retained"; receiptId: string }>;
+  };
+}
+
+/** Structural prerequisites only: runtime must verify receipts, current inputs/grants and quiescence. */
+export function safeTaskQueueCheckpoint(value: TaskQueueCheckpoint): boolean {
+  return validTaskQueueCheckpoint(value) && value.uncertainToolCallIds.length === 0 && validQueueSafety(value);
+}
+function validQueueSafety(value: TaskQueueCheckpoint): boolean {
+  const s = value.safety;
+  const digest = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const version = (v: number) => Number.isSafeInteger(v) && v >= 0;
+  const ref = (v: { inputId: string; revision: number; digest: string }) => !!v && queueId(v.inputId) && version(v.revision) && digest(v.digest);
+  const bounded = <T>(items: T[], valid: (item: T) => boolean, key: (item: T) => string) => Array.isArray(items)
+    && items.length <= 10000 && items.every(valid) && new Set(items.map(key)).size === items.length;
+  return !!s
+    && ref(s.objective) && !!s.grants && version(s.grants.revision) && digest(s.grants.digest) && queueId(s.boundaryReceiptId)
+    && bounded(s.inputs, ref, v => v.inputId) && s.inputs.length > 0
+    && JSON.stringify(s.inputs.map(v => v.inputId)) === JSON.stringify(value.sourceInputIds)
+    && s.inputs.some(v => v.inputId === s.objective.inputId && v.revision === s.objective.revision && v.digest === s.objective.digest)
+    && bounded(s.children, v => !!v && queueId(v.taskId) && v.taskId !== value.taskId && queueId(v.attemptId)
+      && queueId(v.receiptId) && ["terminal", "suspended"].includes(v.state), v => v.taskId)
+    && bounded(s.processes, v => !!v && queueId(v.handle) && queueId(v.receiptId)
+      && ["terminated", "suspended"].includes(v.state), v => v.handle)
+    && bounded(s.resources, v => !!v && queueId(v.leaseId) && v.ownerAttemptId === value.attemptId
+      && queueId(v.receiptId) && ["released", "retained"].includes(v.retention), v => v.leaseId)
+    && (!value.restore || !!value.restore.validation
+      && value.restore.validation.inputsDigest === createHash("sha256").update(JSON.stringify(s.inputs)).digest("hex")
+      && digest(value.restore.validation.grantsDigest) && version(value.restore.validation.grantsRevision)
+      && value.restore.validation.grantsRevision >= s.grants.revision
+      && (value.restore.validation.grantsRevision !== s.grants.revision || value.restore.validation.grantsDigest === s.grants.digest)
+      && queueId(value.restore.validation.receiptId));
+}
+
+const queueId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
+const queueIds = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 10000
+  && value.every(queueId) && new Set(value).size === value.length;
+export function validTaskQueueCheckpoint(value: unknown): value is TaskQueueCheckpoint {
+  if (!value || typeof value !== "object") return false;
+  const item = value as TaskQueueCheckpoint;
+  return item.schema === "pkm.chat.task-queue-checkpoint/v1" && queueId(item.id) && queueId(item.taskId)
+    && queueId(item.attemptId) && Number.isSafeInteger(item.workerVersion) && item.workerVersion >= 0
+    && item.policy === "safe-checkpoint-auto" && typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
+    && typeof item.executionDigest === "string" && /^[a-f0-9]{64}$/.test(item.executionDigest)
+    && queueIds(item.sourceInputIds) && !!item.continuation && queueId(item.continuation.messageId)
+    && Number.isSafeInteger(item.continuation.nextRound) && item.continuation.nextRound >= 0
+    && Array.isArray(item.completedToolReceipts) && item.completedToolReceipts.length <= 10000
+    && item.completedToolReceipts.every(receipt => !!receipt && queueId(receipt.toolCallId) && queueId(receipt.receiptId))
+    && new Set(item.completedToolReceipts.map(receipt => receipt.toolCallId)).size === item.completedToolReceipts.length
+    && queueIds(item.uncertainToolCallIds)
+    && !item.uncertainToolCallIds.some(id => item.completedToolReceipts.some(receipt => receipt.toolCallId === id))
+    && (item.safety === undefined || validQueueSafety(item))
+    && (item.restore === undefined || !!item.restore && item.restore.checkpointId === item.id
+      && item.restore.previousAttemptId === item.attemptId && queueId(item.restore.attemptId)
+      && item.restore.attemptId !== item.attemptId && typeof item.restore.restoredAt === "string" && Number.isFinite(Date.parse(item.restore.restoredAt)));
+}
+
 export interface TaskContextCheckpoint {
   schema: "pkm.chat.task-context-checkpoint/v1";
   id: string;

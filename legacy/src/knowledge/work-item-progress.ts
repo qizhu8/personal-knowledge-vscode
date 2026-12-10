@@ -1,6 +1,6 @@
 import { getStorePath, noteGet, noteWorkItemNotes, noteWorkItemsRead } from "./filestore";
 import { withMarkdownAssetMutation } from "./markdown-assets";
-import { NoteWorkItem } from "./note-work-items";
+import { NoteWorkItem, validateDevelopmentHierarchy, workItemAncestors, workItemDescendants } from "./note-work-items";
 import { resolvePkmLocator } from "./knowledge-locator";
 
 export interface WorkItemReference {
@@ -39,11 +39,18 @@ export function projectWorkItemProgress(projectId: string, readAt?: string) {
     const records: WorkItemProgressRecord[] = [];
     for (const note of discover()) {
       const snapshot = noteWorkItemsRead(note.slug);
+      validateDevelopmentHierarchy(snapshot.items);
       const live = snapshot.items.filter(item => !item.deletedAt);
       const assigned = live.filter(item => item.projectId === projectId);
-      const parents = new Set(assigned.map(item => item.parentId).filter(Boolean));
+      const byId = new Map(live.map(item => [item.id, item]));
+      const included = new Set(assigned.map(item => item.id));
+      const pending = [...assigned];
+      for (let index = 0; index < pending.length; index++) {
+        const parent = byId.get(pending[index].parentId ?? "");
+        if (parent && !included.has(parent.id)) { included.add(parent.id); pending.push(parent); }
+      }
       const knowledgeId = knowledgeIdentity(note.slug);
-      for (const item of live.filter(item => assigned.includes(item) || parents.has(item.id))) {
+      for (const item of live.filter(item => included.has(item.id))) {
         records.push(record(note.slug, snapshot.digest, item, knowledgeId));
         if (records.length > 5000) throw new Error("Project Work Item view exceeds 5000 records. Narrow the project before loading.");
       }
@@ -81,13 +88,16 @@ export function inspectWorkItem(reference: WorkItemReference) {
       slug = target.key;
     }
     const snapshot = noteWorkItemsRead(slug);
+    validateDevelopmentHierarchy(snapshot.items);
     if (!reference.knowledgeId && snapshot.digest !== reference.digest) {
       throw new Error("Unversioned Note changed. Reload before opening this Work Item.");
     }
     const item = snapshot.items.find(item => item.id === reference.id && !item.deletedAt);
     if (!item) throw new Error("Work Item is unavailable. Reload the progress view.");
     const live = snapshot.items.filter(item => !item.deletedAt);
-    const related = live.filter(other => other.id === item.parentId || item.dependsOn?.includes(other.id)
+    const hierarchy = new Set(item.developmentKind === undefined ? []
+      : [...workItemAncestors(live, item.id), ...workItemDescendants(live, item.id)].map(other => other.id));
+    const related = live.filter(other => hierarchy.has(other.id) || other.id === item.parentId || item.dependsOn?.includes(other.id)
       || item.kind === "UserStory" && other.parentId === item.id);
     const knowledgeId = knowledgeIdentity(slug);
     return { ...record(slug, snapshot.digest, item, knowledgeId), readAt: new Date().toISOString(),

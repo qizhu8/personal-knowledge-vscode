@@ -57,6 +57,13 @@ function githubSyncRuntimeIsOlder(previous, current) {
 }
 
 function githubSyncOnState(data) {
+  if (data?.availability?.status === 'unavailable') {
+    githubSyncStatusRequested = false;
+    githubSyncAwaitingState = false;
+    githubSyncUpdatedAt = Date.now();
+    githubSyncRefreshError = data.availability.reason;
+    return false;
+  }
   if (data?.snapshotSequence && data.snapshotSequence < (githubSyncData.snapshotSequence || 0)) return false;
   if (data?.nativeSync) { githubSyncNativeBusy = false; githubSyncNativeError = ''; }
   githubSyncAwaitingState = false;

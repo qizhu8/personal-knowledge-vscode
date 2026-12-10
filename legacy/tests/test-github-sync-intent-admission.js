@@ -124,7 +124,11 @@ test("manual promotion during change preflight supersedes unclaimed work without
 
 test("independent service IPC admits slow change preflight once and preserves a manual promotion without false failure", { timeout:20000 }, async t => {
   const { PkmServiceClient, pkmServiceIdentity } = require(path.join(extensionRoot, "dist/runtime/pkm-service"));
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkm-intent-service-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "si-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { mode: 0o700 });
+  const previousHome = process.env.HOME, previousProfile = process.env.USERPROFILE;
+  process.env.HOME = process.env.USERPROFILE = home;
   let release, client, changeChecks = 0;
   const runs = [];
   const options = {
@@ -140,12 +144,20 @@ test("independent service IPC admits slow change preflight once and preserves a 
   };
   fs.mkdirSync(options.knowledgeRoot); fs.mkdirSync(options.globalStoragePath);
   t.after(async () => {
-    release?.();
-    if (client) {
-      await client.drain(); client.dispose();
-      await until(() => !fs.existsSync(path.join(pkmServiceIdentity(options).serviceDirectory, "endpoint.json")));
+    try {
+      release?.();
+      if (client) {
+        await client.drain(); client.dispose();
+        await until(() => !fs.existsSync(path.join(pkmServiceIdentity(options).serviceDirectory, "endpoint.json")));
+      }
+      await require("../scripts/stop-fixture-services").stopFixtureServices({
+        fixtureRoot: root, extensionRoot, knowledge: options.knowledgeRoot, storage: options.globalStoragePath, home,
+      });
+      fs.rmSync(root, { recursive:true, force:true });
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+      if (previousProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousProfile;
     }
-    fs.rmSync(root, { recursive:true, force:true });
   });
   client = await PkmServiceClient.connect(options);
   await client.configure([{ id:"backup", enabled:true, intervalMinutes:60, syncOnChange:true, lastSuccessAt:new Date().toISOString() }]);

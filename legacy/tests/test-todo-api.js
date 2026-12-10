@@ -96,6 +96,117 @@ test("blocked verification schema and API retain reports without implying execut
   assert.equal(reopened.acceptanceDecision,undefined);
 });
 
+test("named Board authoring persists arbitrary-depth development roles and enforces exact enrolled structure",t=>{
+  const {root,read,write,digest}=fixture(t);
+  const {createNoteDevelopmentTaskSource}=require("../dist/chat/note-development-task-source");
+  const roles=["direction","feature","idea","task","task"];
+  for(const [index,developmentKind] of roles.entries()){
+    const added=write("add_workitem",{item:item(`node-${index}`,{developmentKind,projectId:"project-one",
+      ...(index ? {parentId:`node-${index-1}`} : {})})});
+    assert.equal(added.item.developmentKind,developmentKind);
+    assert.equal(added.item.kind,"Task","development role does not rewrite legacy kind");
+    assert.equal(added.item.status,"todo");
+  }
+  assert.deepEqual(read("list_workitems").items.map(value=>value.developmentKind),roles);
+  assert.equal(read("get_workitem",{id:"node-4"}).item.parentId,"node-3");
+  const source=createNoteDevelopmentTaskSource({root:fs.realpathSync(root),assertCurrent(){}});
+  const before=source.list("project-one"), idea=before.find(value=>value.title==="node-2");
+  assert.deepEqual(before.map(value=>value.kind),roles);
+  write("update_workitem",{id:"node-2",patch:{developmentKind:"feature"},reason:"Refine the development role"});
+  const changed=source.read("project-one",idea.workItemId);
+  assert.equal(changed.kind,"feature");
+  assert.notEqual(changed.specificationDigest,idea.specificationDigest);
+  assert.equal(changed.workItemId,idea.workItemId);
+  write("move_workitem",{id:"node-4",story_id:"node-1",reason:"Regroup the enrolled leaf"});
+  assert.equal(read("get_workitem",{id:"node-4"}).item.parentId,"node-1");
+  const stable=digest();
+  for(const [name,args,expected] of [
+    ["move_workitem",{id:"node-0",story_id:"node-3",reason:"Cycle"},/cycle/],
+    ["move_workitem",{id:"node-4",story_id:"missing",reason:"Orphan"},/missing/i],
+    ["update_workitem",{id:"node-1",patch:{projectId:"project-other"},reason:"Drift"},/Project/],
+    ["update_workitem",{id:"node-4",patch:{},clear_fields:["developmentKind"],reason:"Mixed hierarchy"},/mix/],
+    ["update_workitem",{id:"node-0",patch:{developmentKind:"epic"},reason:"Unknown role"},/Invalid/],
+    ["update_workitem",{id:"node-0",patch:{},clear_fields:["projectId"],reason:"Implicit project"},/explicit/],
+    ["add_workitem",{item:item("no-project",{developmentKind:"idea"})},/explicit/],
+    ["add_workitem",{item:item("mixed",{parentId:"node-0"})},/mix/],
+  ]){
+    assert.throws(()=>write(name,args),expected);
+    assert.equal(digest(),stable,"invalid named writes preserve both authority and audit");
+  }
+  write("add_userstory",{item:item("enrolled-story",{developmentKind:"feature",projectId:"project-one",parentId:"node-2"})});
+  assert.equal(read("get_userstory",{id:"enrolled-story"}).story.parentId,"node-2");
+  assert.equal(read("get_userstory",{id:"enrolled-story"}).story.kind,"UserStory");
+  write("add_workitem",{item:item("standalone",{developmentKind:"idea",projectId:"project-other"})});
+  write("update_workitem",{id:"standalone",patch:{},clear_fields:["developmentKind","projectId"],reason:"Explicitly leave enrollment"});
+  assert.equal(read("get_workitem",{id:"standalone"}).item.developmentKind,undefined);
+  assert.equal(read("get_workitem",{id:"standalone"}).item.projectId,undefined);
+});
+
+test("approved named authoring exposes development metadata without granting restrictive workers hierarchy powers",async t=>{
+  const {read,digest}=fixture(t), signal=new AbortController().signal;
+  const tools=createNoteTodoTools({actorId:actor,assertActive(){},approve:async()=>true});
+  const byName=new Map(tools.map(tool=>[tool.name,tool]));
+  const run=async(name,args)=>JSON.parse(await byName.get(name).execute({
+    board_slug:"Team/Board",expected_digest:digest(),...args},signal));
+  await run("add_workitem",{item:item("direction",{developmentKind:"direction",projectId:"project-one"})});
+  await run("add_workitem",{item:item("task",{developmentKind:"task",projectId:"project-one",parentId:"direction"})});
+  const changed=await run("update_workitem",{id:"task",patch:{developmentKind:"idea"},reason:"Approved planning change"});
+  assert.equal(changed.item.developmentKind,"idea");
+  assert.equal(changed.actorId,actor);
+  await run("claim_workitem",{id:"task"});
+  const current=store.noteWorkItemsRead("Team/Board").items.find(value=>value.id==="task"),stable=digest();
+  for(const fields of [{developmentKind:"feature"},{projectId:"project-other"},{parentId:undefined},{kind:"UserStory"}]){
+    await assert.rejects(byName.get("note_todo_update").execute({slug:"Team/Board",expectedDigest:stable,
+      command:{action:"edit",item:{...current,...fields}}},signal),/protected/);
+    assert.equal(digest(),stable);
+  }
+  await assert.rejects(byName.get("note_todo_update").execute({slug:"Team/Board",expectedDigest:stable,
+    command:{action:"create",item:{...item("worker-created"),developmentKind:"task",projectId:"project-one",state:"Planning",evidence:[]}}},signal),/Only users/);
+  for(const patch of [{kind:"UserStory"},{parentId:"direction"},{reviewerIds:[actor]},{ownerId:other},{autoAccept:true}]){
+    await assert.rejects(run("update_workitem",{id:"task",patch,reason:"Cannot inject authority"}),/Unknown/);
+    assert.equal(digest(),stable);
+  }
+  assert.throws(()=>callTodoApi("update_workitem",{board_slug:"Team/Board",id:"task",expected_digest:stable,
+    patch:{developmentKind:"task"},reason:"Spoof identity",actorId:"user:local"},actor),/Unknown/);
+  assert.equal(read("list_workitem_history",{id:"task"}).items[0].actorId,actor);
+  const denied=createNoteTodoTools({actorId:actor,assertActive(){},approve:async()=>false}).find(tool=>tool.name==="add_workitem");
+  await assert.rejects(denied.execute({board_slug:"Team/Board",expected_digest:stable,
+    item:item("unapproved",{developmentKind:"task",projectId:"project-one"})},signal),/declined/);
+  assert.equal(digest(),stable);
+});
+
+test("MCP mutation bridge forwards development roles through named add/update/read APIs without stripping metadata",async t=>{
+  const {root,digest}=fixture(t);
+  const invoke=(api,args)=>new Promise((resolve,reject)=>{
+    const child=spawn(process.execPath,[path.resolve(__dirname,"../resources/knowledge_mutations.js"),path.resolve(__dirname,".."),root],
+      {stdio:["pipe","pipe","pipe"]});
+    let stdout="",stderr="";
+    child.stdout.on("data",chunk=>stdout+=chunk);
+    child.stderr.on("data",chunk=>stderr+=chunk);
+    child.once("error",reject);
+    child.once("close",code=>{
+      if(code!==0)return reject(new Error(stderr));
+      try{resolve(JSON.parse(stdout));}catch(error){reject(error);}
+    });
+    child.stdin.end(JSON.stringify({operation:"todo-api",area:"notes",path:"Team/Board.md",api,
+      args:{board_slug:"Team/Board",...(todoApiDefinitions.find(definition=>definition.name===api).readOnly ? {} : {expected_digest:digest()}),...args}}));
+  });
+  const roles=["direction","feature","idea","task","task"];
+  for(const [index,developmentKind] of roles.entries()){
+    const result=await invoke("add_workitem",{item:item(`node-${index}`,{developmentKind,projectId:"project-one",
+      ...(index ? {parentId:`node-${index-1}`} : {})})});
+    assert.equal(result.item.developmentKind,developmentKind);
+    assert.equal(result.actorId,"mcp:external");
+  }
+  const changed=await invoke("update_workitem",{id:"node-3",patch:{developmentKind:"idea"},reason:"Explicit MCP planning change"});
+  assert.equal(changed.item.developmentKind,"idea");
+  assert.equal((await invoke("get_workitem",{id:"node-3"})).item.developmentKind,"idea");
+  const stable=digest();
+  await assert.rejects(invoke("update_workitem",{id:"node-3",patch:{developmentKind:"epic"},reason:"Unknown role"}),/Invalid/);
+  await assert.rejects(invoke("update_workitem",{id:"node-3",patch:{projectId:"other-project"},reason:"Cross-project"}),/Project/);
+  assert.equal(digest(),stable);
+});
+
 test("task execution API is identity-bound, dependency-aware and separate from acceptance",t=>{
   const {read,write}=fixture(t);
   write("add_workitem",{item:item("first")});

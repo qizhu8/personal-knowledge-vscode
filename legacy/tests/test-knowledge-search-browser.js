@@ -144,7 +144,7 @@ test("document details keep Pin beside the title and expose only common toolbar 
   await page.addStyleTag({ path: path.join(__dirname, "../src/webview/panel.css") });
   await page.evaluate(() => {
     Object.assign(window, {
-      currentDetail: null, renderNonce: 0, ICON: {}, __posts: [], __edits: [],
+      currentDetail: null, renderNonce: 0, ICON: {}, __posts: [], __edits: [], inlineKnowledgeContentEditor: false,
       esc: value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
       uiIcon: (icon, label = "") => `<span class="codicon codicon-${icon}" aria-hidden="true"></span>${label}`,
       privacyLock: () => "", detailPathHtml: () => "", detailPanelTitle: () => "",

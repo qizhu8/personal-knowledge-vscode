@@ -11,7 +11,7 @@ function element() {
     setAttribute(name, value) { this.attributes[name] = value; }, append(...items) { this.children.push(...items); } };
 }
 
-function load(transport) {
+function load(transport, localWork) {
   let now = 1_000_000, tick, reloads = 0;
   let savedState;
   const listeners = {}, posted = [];
@@ -25,6 +25,7 @@ function load(transport) {
         transport?.send(message, response => listeners.message({ data: response }));
       },
       getState: () => savedState, setState: value => { savedState = value; },
+      presentationLocalWork: localWork,
     }),
     document: { visibilityState: "visible", body, getElementById: id => id === "pkm-chat-loading" ? loading : undefined, createElement: element,
       addEventListener() {} },
@@ -37,6 +38,21 @@ function load(transport) {
   const advance = (ms, alive = true) => { for (let left = ms; left > 0; left -= 5000) { now += Math.min(5000, left); transport?.tick(); if (alive && !transport) reply(); tick(); } };
   return { context, banner, loading, advance, listeners, posted, reloads:()=>reloads };
 }
+
+test("known UI-control custody pauses health business requests until its actual retirement acknowledgement is ready", () => {
+  let control = { phase: "frozen", ready: false, pending: 0 };
+  const page = load(undefined, () => ({ uiControl: control }));
+  page.context.PkmHostHealth.ready();
+  page.posted.length = 0;
+  page.advance(5000, false);
+  control = { phase: "retiring", ready: false, pending: 1 };
+  page.advance(5000, false);
+  assert.equal(page.posted.length, 0);
+  assert.equal(page.context.PkmHostHealth.unavailable, false);
+  control = { phase: "ready", ready: true, pending: 0 };
+  page.advance(5000, false);
+  assert.equal(page.posted.filter(message => message.type === "hostHealth").length, 1);
+});
 
 test("a slow first activation with a responsive Host is reported as starting, never as a dead extension", () => {
   const page = load();
@@ -80,6 +96,35 @@ test("diagnostic/help commands work while unavailable without opening the gate t
   assert.deepEqual(page.posted.map(message=>message.type), ["openHelp","showLogs"]);
   page.banner.children[3].onclick();
   assert.equal(page.posted.at(-1).command, "showLogs");
+});
+
+test("failed native UI permits only exact presentation receipt controls, not business envelopes or caller safety fields", () => {
+  const page = load();
+  page.listeners.error({ message: "rich resource failed" });
+  page.posted.length = 0;
+  const receipt = { protocol: "pkm.presentation.receipts/v1", owner: "owner", generation: "generation",
+    revision: 1, frame: "document", nonce: "nonce", operation: "unsupported", sequence: 1, hash: "hash" };
+  page.context.PkmWebviewApi.postMessage({ type: "send", text: "Must remain fenced" });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: { ...receipt, message: { type: "send" } } });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: { ...receipt, operation: "dispatch" } });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt, safe: true });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt });
+  assert.equal(page.posted.length, 1);
+  assert.equal(page.posted[0].receipt, receipt, "The owner still authenticates and settles this already-issued receipt.");
+  const ui = { ...receipt, operation: "ui-state-result", hash: "a".repeat(64), challenge: "b".repeat(64), outcome: "refused" };
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: { ...ui, frozen: true } });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: { ...ui, safe: true } });
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: ui });
+  assert.equal(page.posted.length, 2);
+  assert.equal(page.posted[1].receipt, ui, "Only the exact already-issued UI result reaches owner authentication while business stays fenced.");
+  const recovery = { ...ui, operation: "ui-input-recovered", outcome: "input-gate-released-with-current-policy", trigger: "transport-uncertain" };
+  for (const changed of [{ outcome: [recovery.outcome] }, { trigger: ["transport-uncertain"] }, { safe: true },
+    { message: { type: "send" } }])
+    page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: { ...recovery, ...changed } });
+  assert.equal(page.posted.length, 2);
+  page.context.PkmWebviewApi.postMessage({ type: "__pkmPresentationReceipt", receipt: recovery });
+  assert.equal(page.posted.length, 3);
+  assert.equal(page.posted[2].receipt, recovery);
 });
 
 test("startup failure is declared only when the Host stops answering or the grace limit expires", () => {

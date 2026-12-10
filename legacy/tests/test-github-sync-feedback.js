@@ -197,7 +197,7 @@ test("success runtime events hide obsolete conflict/repair cards before the full
     githubSyncOnRuntimeState({targetId:'t',state:{status:'paused',lastSuccessAt:'2026-10-18T02:00:00Z'}})`);
   const cards = f.run("githubSyncCards()");
   assert.doesNotMatch(cards, /old failure|local content validation|github-sync-conflict-actions|Partially synchronized/);
-  assert.match(cards, /Sync completed successfully/);
+  assert.match(cards, /Last sync completed successfully/);
   assert(f.requests.some(request => request.command === "githubSyncState"));
   f.run(`githubSyncData.runtime.t.status='partial'`);
   assert.match(f.run("githubSyncCards()"), /local content validation/);

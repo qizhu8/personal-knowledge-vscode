@@ -145,6 +145,25 @@ export function createChatBudgetLedger(receipt: HarnessBudgetReceipt, profile: C
       { id: "refinement", label: "Context refinements", owner: "context-planner", scope: "round", unit: "rounds", enforcement: "accounting-only",
         ...(receipt.contextPlan ? { consumed: observation(receipt.contextPlan.refinements, "context-plan.refinements", "local-measured") }
           : { unavailable: "No context plan receipt was recorded." }) },
+      ...(receipt.contextPlan?.taskWorkingMemory ? [{
+        id: "working-memory-calls", label: "Task-local evidence summary calls", owner: "context-planner" as const,
+        scope: "round" as const, unit: "calls" as const, enforcement: "hard-limit" as const,
+        limit: configured(4, "task-working-memory.maximum-calls-per-preparation"),
+        consumed: observation(receipt.contextPlan.taskWorkingMemory.calls.length, "task-working-memory.calls", "local-measured"),
+        note: `Status: ${receipt.contextPlan.taskWorkingMemory.status}; ${receipt.contextPlan.taskWorkingMemory.sourceCount} source groups. This does not reset inference, tool-round or cumulative attempt accounting. Provider usage belongs to auxiliary model accounting.`,
+      }, {
+        id: "working-memory-input", label: "Task-local summary input bounds", owner: "context-planner" as const,
+        scope: "round" as const, unit: "tokens" as const, enforcement: "accounting-only" as const,
+        consumed: observation(receipt.contextPlan.taskWorkingMemory.calls.reduce((sum, call) => sum + call.inputBound, 0),
+          "task-working-memory.utf8-byte-upper-bound", "estimated"),
+        note: "Sum of conservative local input bounds for summary calls in this preparation, not provider usage or a second charge for cached summaries.",
+      }, {
+        id: "working-memory-output", label: "Task-local summary output bounds", owner: "context-planner" as const,
+        scope: "round" as const, unit: "tokens" as const, enforcement: "accounting-only" as const,
+        consumed: observation(receipt.contextPlan.taskWorkingMemory.calls.reduce((sum, call) => sum + (call.outputBound || 0), 0),
+          "task-working-memory.utf8-byte-upper-bound", "estimated"),
+        note: "Local output text bound only; hidden reasoning and provider usage are recorded separately by the auxiliary model port.",
+      }] : []),
       { id: "cost", label: "Configured-price cost estimate", owner: "model-call", scope: "round", unit: "currency", enforcement: "accounting-only",
         unavailable: "Cost requires reported provider usage and both configured prices; it is not a provider invoice." },
       { id: "credits", label: "Provider-reported Copilot credits", owner: "model-call", scope: "round", unit: "credits", enforcement: "accounting-only",
@@ -172,6 +191,19 @@ export function recordChatBudgetTransport(receipt: HarnessBudgetReceipt): void {
   if (!receipt.ledger || !receipt.transport) return;
   consume(receipt.ledger, "transport-input", receipt.transport.inputTokens, `transport.${receipt.transport.countingMethod}`,
     ["utf8-byte-estimate", "provider-usage-plus-byte-bound"].includes(receipt.transport.countingMethod) ? "estimated" : "local-measured");
+  for (const [id, label, value] of [
+    ["transport-bytes", "Local serialized input bytes", receipt.transport.payloadBytes?.total],
+    ["schema-bytes", "Local serialized tool schema bytes", receipt.transport.payloadBytes?.tools],
+    ["prefix-bytes", "Unchanged message prefix bytes", receipt.transport.prefix?.bytes],
+  ] as const) {
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid local transport byte measurement.");
+    const item: ChatBudgetEntry = { id, label, owner:"model-call", scope:"round", unit:"bytes", enforcement:"accounting-only",
+      consumed:observation(value, "transport.local-json-serialization", "local-measured"),
+      note:"Local serialized message/schema sizes, not provider tokens, cache hits or billed usage. SDK-managed context may differ from this local shadow." };
+    const previous = receipt.ledger.entries.find(entry => entry.id === id);
+    if (previous) Object.assign(previous, item); else receipt.ledger.entries.push(item);
+  }
   if (receipt.transport.payloadScope === "sdk-managed-context") {
     entry(receipt.ledger, "transport-input").note = "SDK-managed continuation: this is a local shadow estimate, not the exact provider wire payload.";
   }

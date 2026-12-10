@@ -8,6 +8,7 @@ import { acquireLinuxRootWriterFence } from "./linux-root-writer-fence.js";
 import { originalMcpPrivateBytes } from "./original-mcp-root-custody.js";
 import { assertOriginalMcpBrokerDirectory } from "./original-mcp-relay.js";
 import { acquireSharedManagerControlGuard } from "./shared-manager-control.js";
+import { preparePublishedSelectionRecovery, type PublishedSelectionRecovery } from "./compatibility-runtime-selection.js";
 
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const pinSchema = z.strictObject({ pid: z.number().int().positive(),
@@ -15,7 +16,18 @@ const pinSchema = z.strictObject({ pid: z.number().int().positive(),
 const eventSchema = z.strictObject({ schema: z.literal("pkm.compatibility-recovery-event/v1"),
   owner: z.uuid(), id: z.uuid(), category: z.enum(["operation", "participant"]),
   label: z.string().min(1).max(256), process: pinSchema });
-const endSchema = z.strictObject({ schema: z.literal("pkm.compatibility-recovery-event/v1"), owner: z.uuid(), id: z.uuid() });
+const retirementProof = z.strictObject({
+  schema: z.literal("pkm.compatibility-external-retirement/v1"), participantId: z.uuid(), process: pinSchema,
+  backendDrainConfirmed: z.literal(true),
+  processDrainInferred: z.literal(false), automaticReplay: z.literal(false),
+});
+const retirementSchema = z.discriminatedUnion("reason", [
+  retirementProof.extend({ reason: z.literal("external-process-exited-with-no-outstanding-work") }),
+  retirementProof.extend({ reason: z.literal("external-join-failed-before-relay-publication"),
+    relayPublished: z.literal(false) }),
+]);
+const endSchema = z.strictObject({ schema: z.literal("pkm.compatibility-recovery-event/v1"), owner: z.uuid(), id: z.uuid(),
+  retirement: retirementSchema.optional() });
 const markerSchema = z.strictObject({ schema: z.literal("pkm.compatibility-gateway-custody/v1"),
   recoverySchema: z.literal("pkm.compatibility-recovery/v1"), owner: z.uuid(),
   root: z.string(), device: z.string(), inode: z.string(), process: pinSchema,
@@ -78,6 +90,7 @@ export async function inspectCompatibilityGatewayRecovery(root: string) {
   assertOriginalMcpBrokerDirectory(join(directory, evidence));
   const names = (await readdir(join(directory, evidence))).sort();
   const begins = new Map<string, z.infer<typeof eventSchema>>(), ends = new Set<string>();
+  const retirements = new Map<string, z.infer<typeof retirementSchema>>();
   for (const name of names) {
     if (!/^[a-f0-9-]{36}\.(begin|end)\.json$/.test(name)) throw new Error("Unrecognized recovery evidence; retain it for offline review.");
     const value = read(`${evidence}/${name}`, 4096);
@@ -88,10 +101,17 @@ export async function inspectCompatibilityGatewayRecovery(root: string) {
     } else {
       const event = endSchema.parse(value);
       if (event.owner !== marker.owner || name !== `${event.id}.end.json`) throw new Error("Recovery terminal binding changed.");
+      if (event.retirement) retirements.set(event.id, event.retirement);
       ends.add(event.id);
     }
   }
   if ([...ends].some(id => !begins.has(id))) throw new Error("Recovery terminal has no admission evidence.");
+  for (const [id, retirement] of retirements) {
+    const begin = begins.get(id);
+    if (begin?.category !== "participant" || begin.label !== `peer:${retirement.participantId}`
+      || JSON.stringify(begin.process) !== JSON.stringify(retirement.process))
+      throw new Error("External retirement evidence has no matching participant admission.");
+  }
   const outstanding = [...begins.values()].filter(event => !ends.has(event.id));
   const processes = await Promise.all([{ label: "custody-owner", process: marker.process },
     ...outstanding].map(async event => ({
@@ -123,23 +143,28 @@ async function syncDirectory(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { await file.sync(); } finally { await file.close(); }
 }
+export { processState as inspectRecoveryProcessState, syncDirectory as syncRecoveryDirectory };
 
 /** Exact confirmation is revalidated under both kernel guards; release is a final atomic marker archive. */
 export async function recoverCompatibilityGateway(root: string, reviewSha256: string,
-  unknownReview?: CompatibilityGatewayUnknownReview) {
+  unknownReview?: CompatibilityGatewayUnknownReview, publishedSelection?: PublishedSelectionRecovery) {
   if (!/^[a-f0-9]{64}$/.test(reviewSha256)) throw new Error("An explicit inspect review SHA-256 confirmation is required.");
   const decision = unknownReview === undefined ? undefined : unknownReviewSchema.parse(unknownReview);
   const { directory } = await compatibilityGatewayRootDirectory(root);
   const guard = await acquireSharedManagerControlGuard(join(directory, "owner.guard"));
   let fence: Awaited<ReturnType<typeof acquireLinuxRootWriterFence>> | undefined;
   try {
+    const selectionRecovery = publishedSelection ? preparePublishedSelectionRecovery(root, publishedSelection) : undefined;
     const check = async () => {
       guard.assertHeld(); fence?.assertHeld();
+      selectionRecovery?.assertCurrent();
       const review = await inspectCompatibilityGatewayRecovery(root);
       if (review.reviewSha256 !== reviewSha256) throw new Error("Recovery review changed; inspect and confirm again.");
       if (decision && (decision.operationIds.length !== review.unresolved.length
         || !review.unresolved.every(item => decision.operationIds.includes(item.id))))
         throw new Error("UNKNOWN review must explicitly name exactly all unresolved operations; inspect and confirm again.");
+      if (selectionRecovery && review.unresolved.length)
+        throw new Error("Published selection recovery requires settled operation evidence; UNKNOWN cannot be inferred complete.");
       if (!review.recoverable && !(decision && review.abandonableUnknown))
         throw new Error(`Recovery refused:\n${review.reasons.join("\n")}`);
       return review;
@@ -156,9 +181,11 @@ export async function recoverCompatibilityGateway(root: string, reviewSha256: st
       automaticReplay: false,
     } : undefined;
     try {
-      await receipt.writeFile(JSON.stringify({ ...review, ...(unknownResolution ? { unknownResolution } : {}) }, null, 2));
+      await receipt.writeFile(JSON.stringify({ ...review, ...(unknownResolution ? { unknownResolution } : {}),
+        ...(selectionRecovery ? { runtimeSelectionRecovery: selectionRecovery.decision } : {}) }, null, 2));
       await receipt.sync();
     } finally { await receipt.close(); }
+    await selectionRecovery?.preserve(archive);
     await syncDirectory(archive);
     await syncDirectory(directory);
     // Recheck after all asynchronous preparation. The original evidence directory is retained.
@@ -166,6 +193,8 @@ export async function recoverCompatibilityGateway(root: string, reviewSha256: st
     if (review.files["owner-live.json"]) await rename(join(directory, "owner-live.json"), join(archive, "owner-live.json"));
     await syncDirectory(archive);
     await syncDirectory(directory);
+    guard.assertHeld(); fence.assertHeld();
+    await selectionRecovery?.resume(archive, () => { guard.assertHeld(); fence!.assertHeld(); });
     guard.assertHeld(); fence.assertHeld();
     await rename(join(directory, "owner-pending.json"), join(archive, "owner-pending.json"));
     await syncDirectory(archive);

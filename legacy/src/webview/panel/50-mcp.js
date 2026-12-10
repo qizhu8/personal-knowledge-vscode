@@ -4,6 +4,7 @@ let mcpStatusUpdatedAt = 0;
 let mcpGeneratedCache = null;
 let mcpCompletionNotice = '';
 let mcpPendingSetupTarget = null;
+const mcpExpandedComponents = new Set();
 const mcpPathSizeCache = new Map();
 let mcpBackendView = {};
 let mcpBackendSelection = '';
@@ -39,7 +40,7 @@ const mcpBackendCopy = {
 function renderMcpBackendSwitch() {
   const pending = mcpBackendBackgroundRead ? '' : mcpBackendPending;
   const { active, candidates = [], rejected, error, outcome, serviceId, detail } = mcpBackendView;
-  const blocked = !active?.backendPid || active.phase !== 'accepting' || active.uncertain || active.backgroundActive || active.backgroundUncertain;
+  const blocked = !active?.backendPid || active.phase !== 'accepting' || active.inFlight || active.uncertain || active.backgroundActive || active.backgroundUncertain;
   const options = candidates.filter(item => item.generation !== active?.generation
     || pending === 'Apply' && item.generation === mcpBackendSelection);
   const target = options.find(item => item.compatible && item.generation === mcpBackendSelection);
@@ -52,40 +53,68 @@ function renderMcpBackendSwitch() {
     closed: helpText('Closed', '已关闭'),
   }[active?.phase] || helpText('Backend status failed', '后端状态获取失败');
   const unavailable = helpText('Version unavailable', '版本不可用');
-  const backendName = mode => mode === 'original' ? helpText('Original MCP', '原版 MCP')
-    : mode === 'bundled-v5' ? helpText('Bundled v5 MCP', '内置 v5 MCP') : '';
+  const backendName = 'PKM MCP';
   const canSwitch = target && !blocked && !error && outcome !== 'unknownOutcome' && !pending;
+  const switchReason = !target
+    ? options.some(item => item.compatible) ? helpText('Choose a compatible staged generation first.', '请先选择兼容的暂存版本。')
+      : helpText('No compatible alternative is available.', '没有可用的兼容备选版本。')
+    : !active?.backendPid ? helpText('The active backend is not running.', '活动后端未运行。')
+    : active.phase !== 'accepting' ? helpText('The active backend is not accepting calls.', '活动后端当前不接收调用。')
+    : active.inFlight ? helpText('Wait for in-flight calls to finish.', '请等待正在进行的调用完成。')
+    : active.uncertain || active.backgroundUncertain ? helpText(...mcpBackendCopy.uncertainWork)
+    : active.backgroundActive ? helpText(...mcpBackendCopy.backgroundWork)
+    : pending ? helpText('Another backend operation is in progress.', '另一项后端操作正在进行。')
+    : outcome === 'unknownOutcome' ? helpText(...mcpBackendCopy.unknownOutcome)
+    : error ? mcpBackendCopy[error] ? helpText(...mcpBackendCopy[error]) : helpText('Resolve the reported backend status before switching.', '切换前请先处理报告的后端状态。')
+    : '';
+  const missing = Array.isArray(mcpBackendView.missingRelays) ? mcpBackendView.missingRelays : undefined;
+  const canConnect = ['relayUnverified', 'notAdmitted', 'loadingFailed'].includes(error) && outcome !== 'unknownOutcome';
+  const recoveryBlocked = active?.inFlight || active?.uncertain || active?.backgroundActive || active?.backgroundUncertain;
   const messages = [...new Set([error, outcome, active?.uncertain || active?.backgroundUncertain ? 'uncertainWork'
     : active?.backgroundActive ? 'backgroundWork' : ''].filter(key => mcpBackendCopy[key]))];
+  const light = (id, kind, label, reason) => {
+    const description = esc(`${label}: ${reason}`).replace(/"/g, '&quot;');
+    return `<span class="mcp-backend-indicator" data-status="${id}" tabindex="0" role="img" aria-label="${description}" title="${description}"><span aria-hidden="true">${mcpStatusLight(kind, label)}</span></span>`;
+  };
+  const uncertain = outcome === 'unknownOutcome' || active?.uncertain || active?.backgroundUncertain;
+  const workKnown = !!active?.backendPid && active.phase === 'accepting' && active.inFlight === 0 && active.uncertain === 0 && active.backgroundActive === 0 && active.backgroundUncertain === 0;
+  const workReason = uncertain ? helpText(...mcpBackendCopy.uncertainWork)
+    : active?.inFlight || active?.backgroundActive ? helpText('Work is still running. Wait before switching.', '任务仍在运行，请等待后再切换。')
+    : workKnown ? helpText('No active or uncertain work reported.', '未报告正在运行或结果不确定的任务。')
+    : helpText('Status not verified.', '状态未验证。');
+  const statusReason = [pending === 'Apply' ? helpText('Waiting for approval or switch result.', '正在等待批准或切换结果。')
+    : pending === 'Connect' ? helpText('Reconnecting this window.', '正在重新连接当前窗口。') : '',
+    ...messages.map(key => helpText(...mcpBackendCopy[key])), detail, switchReason].filter(Boolean).join(' ');
   return `<section class="mcp-backend-switch" aria-labelledby="mcp-backend-title">
-    <header class="mcp-backend-heading"><div><h3 id="mcp-backend-title">${helpText('Live backend', '实时后端')}</h3>
-      <p>${helpText('Switch a compatible generation behind the same pkm entry. Changing the selection alone does nothing.', '在同一个 pkm 条目下切换兼容版本。仅选择版本不会应用变更。')}</p></div>
-      <button type="button" class="tbtn" id="mcp-backend-refresh" onclick="requestMcpBackend('Read')" ${pending ? 'disabled' : ''}>${helpText('Refresh status', '刷新状态')}</button>
+    <header class="mcp-backend-heading"><div><h3 id="mcp-backend-title">${helpText('MCP backend', 'MCP 后端')}</h3>
+      <div class="mcp-backend-current"><span>${helpText('Current', '当前状态')}</span><strong>${esc([active ? backendName : '', phase].filter(Boolean).join(' · '))}</strong>${active?.version ? `<small>v${esc(active.version)}</small>` : ''}</div>
+      ${active && (active.inFlight || active.uncertain || active.backgroundUncertain) ? `<small>${helpText('In flight', '进行中')} ${esc(active.inFlight)} · ${helpText('Uncertain', '结果不确定')} ${esc(active.uncertain + active.backgroundUncertain)}</small>` : ''}
+    </div>
+      <button type="button" class="tbtn" id="mcp-backend-refresh" onclick="requestMcpBackend('Read')" ${pending ? 'disabled' : ''}>${helpText('Refresh', '刷新')}</button>
     </header>
-    <div class="mcp-backend-lanes">
-      <div class="mcp-backend-lane mcp-backend-observed">
-        <div class="mcp-backend-label">${active && !active.backendPid ? helpText('Last reported generation', '上次报告的版本')
-          : helpText('Manager-reported active', '管理器报告的活动版本')}</div>
-        <strong>${esc([backendName(active?.mode), phase].filter(Boolean).join(' · '))}</strong>
-        ${active ? `<span>${helpText('MCP version', 'MCP 版本')} ${esc(active.version ? `v${active.version}` : unavailable)}</span>` : ''}
-        ${active ? `<small>${helpText('In flight', '进行中')} ${esc(active.inFlight)} · ${helpText('Uncertain', '结果不确定')} ${esc(active.uncertain + active.backgroundUncertain)}</small>` : ''}
-      </div>
+    <div class="mcp-backend-switch-controls">
       <div class="mcp-backend-lane">
         <label class="mcp-backend-label" for="mcp-backend-target">${helpText('Switch target', '切换目标')}</label>
         <select id="mcp-backend-target" onchange="selectMcpBackend(this.value)" ${error === 'unbound' || !options.length || pending ? 'disabled' : ''}>
           <option value="">${options.some(item => item.compatible) ? helpText('Choose a staged generation…', '选择已暂存的版本…') : helpText('No compatible alternative', '没有兼容的备选版本')}</option>
-          ${options.map(item => `<option value="${esc(item.generation).replace(/"/g, '&quot;')}" ${item === target ? 'selected' : ''} ${item.compatible ? '' : 'disabled'}>${esc(backendName(item.mode) || helpText('MCP backend', 'MCP 后端'))} · ${esc(item.version ? `v${item.version}` : unavailable)}${item.compatible ? '' : ` · ${helpText('incompatible', '不兼容')}`}</option>`).join('')}
+          ${options.map(item => `<option value="${esc(item.generation).replace(/"/g, '&quot;')}" ${item === target ? 'selected' : ''} ${item.compatible ? '' : 'disabled'}>${backendName} · ${esc(item.version ? `v${item.version}` : unavailable)}${item.compatible ? '' : ` · ${helpText('incompatible', '不兼容')}`}</option>`).join('')}
         </select>
         ${rejected ? `<small>${esc(rejected)} ${helpText('candidate(s) failed verification', '个候选项未通过验证')}</small>` : ''}
-        <button type="button" class="tbtn" id="mcp-backend-apply" onclick="requestMcpBackend('Apply')" ${canSwitch ? '' : 'disabled'}>${helpText('Review and switch', '审核并切换')}</button>
+        <button type="button" class="tbtn primary" id="mcp-backend-apply" onclick="requestMcpBackend('Apply')" ${canSwitch ? '' : 'disabled'}>${helpText('Review and switch', '审核并切换')}</button>
       </div>
     </div>
-    <div class="mcp-backend-feedback" role="status" aria-live="polite">
-      ${pending === 'Apply' ? `<p>${helpText('Waiting for host approval or the manager’s switch result…', '正在等待主机批准或管理器的切换结果…')}</p>` : ''}
-      ${messages.map(key => `<p>${helpText(...mcpBackendCopy[key])}</p>`).join('')}
-      ${detail ? `<p>${esc(detail)}</p>` : ''}
+    <div class="mcp-backend-indicators" role="status" aria-live="polite">
+      ${[['workbench', 'Workbench'], ['chat', 'PKM Chat']].map(([role, label]) => light(role,
+        !missing || pending === 'Connect' ? 'info' : missing.includes(role) ? 'warn' : 'good', label,
+        !missing || pending === 'Connect' ? helpText('Status not verified.', '状态未验证。')
+          : missing.includes(role) ? helpText('Not connected in one or more windows.', '一个或多个窗口尚未连接。')
+          : helpText('Live connection verified.', '实时连接已验证。'))).join('')}
+      ${light('work', uncertain ? 'bad' : workKnown ? 'good' : active ? 'warn' : 'info', helpText('Tasks', '任务'), workReason)}
+      ${light('switch', uncertain ? 'bad' : canSwitch ? 'good' : 'warn', helpText('Switch', '切换'),
+        statusReason || helpText('Ready for review. Approval is required before switching.', '可以审核，切换前仍需批准。'))}
+      ${canConnect ? `<button type="button" class="tbtn" id="mcp-backend-connect" title="${esc(helpText('Reconnect this window only. Other windows may need reconnection. Does not switch versions, run a model, or grant tool permissions.', '仅重新连接当前窗口，其他窗口可能也需重新连接。不会切换版本、调用模型或授予工具权限。')).replace(/"/g, '&quot;')}" onclick="requestMcpBackend('Connect')" ${pending || recoveryBlocked ? 'disabled' : ''}>${helpText('Reconnect', '重新连接')}</button>` : ''}
     </div>
-    ${active?.runtimeBuild || serviceId ? `<details class="mcp-backend-service">
+      ${active?.runtimeBuild || serviceId ? `<details class="mcp-backend-service">
       <summary>${helpText('Diagnostic details', '诊断详情')}</summary>
       ${active?.generation ? `<small>${helpText('Generation', '运行代次')} <code>${esc(active.generation)}</code></small>` : ''}
       ${active?.runtimeBuild ? `<small>${helpText('Build SHA256', '构建 SHA256')} <code>${esc(active.runtimeBuild)}</code></small>` : ''}
@@ -133,7 +162,9 @@ function requestMcpBackend(action, background = false) {
   const { active, candidates = [], serviceId } = mcpBackendView;
   const target = candidates.find(item => item.compatible && item.generation === mcpBackendSelection && item.generation !== active?.generation);
   if (action === 'Apply' && (!target || !active?.backendPid || active.phase !== 'accepting' || mcpBackendView.error
-    || mcpBackendView.outcome === 'unknownOutcome' || active.uncertain || active.backgroundUncertain || active.backgroundActive)) return;
+    || mcpBackendView.outcome === 'unknownOutcome' || active.inFlight || active.uncertain || active.backgroundUncertain || active.backgroundActive)) return;
+  if (action === 'Connect' && (active?.inFlight || active?.uncertain || active?.backgroundActive || active?.backgroundUncertain
+    || mcpBackendView.outcome === 'unknownOutcome' || mcpBackendView.error === 'unknownOutcome')) return;
   if (action === 'Apply') mcpBackendView = { ...mcpBackendView, outcome:undefined };
   mcpBackendPending = action;
   mcpBackendBackgroundRead = action === 'Read' && background;
@@ -150,7 +181,7 @@ function requestMcpBackend(action, background = false) {
     mcpBackendView = { error:action === 'Apply' ? 'unknownOutcome' : 'statusUnavailable' };
     refreshMcpBackendSection();
     scheduleMcpBackendRefresh();
-  }, action === 'Apply' ? 360_000 : 30_000);
+  }, action === 'Read' ? 30_000 : 360_000);
 }
 
 window.addEventListener?.('message', event => {
@@ -175,13 +206,19 @@ window.addEventListener?.('message', event => {
 });
 
 function beginMcpUiAction(command, payload, button) {
+  if (['mcpDetectPython','mcpBrowsePython','mcpSetPython'].includes(command)) setMcpComponentExpanded('python', true);
+  if (command === 'mcpRepairRuntime') setMcpComponentExpanded('runtime', true);
   mcpCompletionNotice = '';
+  const wizardNotice = document.getElementById('mcp-wizard-notice');
+  if (wizardNotice) wizardNotice.textContent = '';
   document.getElementById('mcp-completion-notice')?.remove();
   ask(command, payload, button);
 }
 
 function completeMcpUiAction(message) {
   mcpCompletionNotice = String(message || '');
+  const wizardNotice = document.getElementById('mcp-wizard-notice');
+  if (wizardNotice) wizardNotice.textContent = mcpCompletionNotice;
   const slot = document.getElementById('mcp-completion-slot');
   if (slot) slot.innerHTML = mcpCompletionNotice
     ? `<div id="mcp-completion-notice" role="status" style="margin-bottom:14px;padding:9px 11px;border:1px solid #4ade8066;border-radius:6px;background:#4ade8012;color:#4ade80;font-size:11px">${uiIcon('check')} ${esc(mcpCompletionNotice)}</div>`
@@ -284,35 +321,25 @@ function updateGlobalMcpWarning(data) {
   const action = banner?.querySelector('.mcp-setup-action');
   if (!banner || !text) return;
   const presentation = mcpSetupPresentation(data);
-  const attentionInstances = (data?.lifecycle?.instances || []).filter(instance => instance.heartbeatFresh === true
-    && (['draining','action-required'].includes(instance.observedState) || instance.uncertainCalls > 0 || instance.controlError));
-  const attention = attentionInstances.length > 0;
-  const uncertain = attentionInstances.some(instance => instance.uncertainCalls > 0);
-  const oldRegistryErrors = attention && attentionInstances.every(instance =>
-    instance.generation && data?.lifecycle?.configuredGeneration
-    && instance.generation !== data.lifecycle.configuredGeneration
-    && instance.observedState === 'drained' && instance.inFlight === 0 && instance.uncertainCalls === 0
-    && instance.controlError === 'instance-registry-unavailable');
-  const attentionText = uncertain
-    ? helpText('An MCP call has an unconfirmed outcome. Check whether its write completed before retrying; do not replay uncertain writes.',
-      '有 MCP 调用的结果尚未确认。重试前请核实写入是否完成，不要重复提交。')
-    : oldRegistryErrors
-      ? helpText('Old MCP connections have stopped accepting calls but cannot update their status records. Check old client connections in Debug; this is not a report of an uncertain write.',
-        '旧 MCP 连接已停止接收调用，但无法更新状态记录。可在 Debug 查看旧客户端连接；这不是未确认写入的报告。')
-      : helpText('An MCP connection is draining or has a control error. Open Debug to inspect the affected connection and error.',
-        '有 MCP 连接正在排空或发生控制错误。请打开 Debug 查看对应连接及错误。');
-  const visible = !['ready','unknown'].includes(presentation.kind) || attention;
+  const uncertain = (data?.lifecycle?.instances || []).some(instance => instance.heartbeatFresh === true && instance.uncertainCalls > 0);
+  const visible = !['ready','unknown','running'].includes(presentation.kind) || uncertain;
   banner.hidden = !visible;
   if (visible) banner.classList.remove('hidden'); else banner.classList.add('hidden');
   banner.dataset.setupState = presentation.kind;
-  text.textContent = attention ? attentionText : visible ? presentation.text : '';
-  if (action) { action.textContent = attention ? helpText('View connection details', '查看连接详情') : presentation.label; action.onclick = attention ? () => openMcpSetup('lifecycle') : () => mcpSetupAction(action); }
-  const guide = banner.querySelector('.mcp-help-action');
-  if (guide && guide !== action) guide.textContent = helpText('Setup guide', '配置指南');
+  text.textContent = uncertain
+    ? helpText('An operation may have changed your data. Check the affected files or records before sending it again.',
+      '有操作可能已修改数据。请先核对相关文件或记录，不要重复提交。')
+    : visible ? presentation.text : '';
+  if (action) {
+    action.hidden = uncertain || !visible;
+    action.textContent = presentation.kind === 'review' ? helpText('Review setup output', '查看配置错误与输出') : presentation.label;
+    action.onclick = presentation.kind === 'review' ? () => openMcpSetup('progress') : () => mcpSetupAction(action);
+  }
 }
 
 function openMcpSetup(target) {
   const kind = target || (mcpSetupPresentation(mcpStatusCache).kind === 'python' ? 'python' : 'progress');
+  if (kind !== 'client') document.getElementById('mcp-setup-wizard')?.close();
   mcpPendingSetupTarget = kind;
   if (kind === 'lifecycle') selectSettingsSubtab('mcp', 'debug');
   else selectSettingsSubtab('mcp', 'mcp');
@@ -326,6 +353,13 @@ function focusPendingMcpSetup() {
   const id = mcpPendingSetupTarget === 'server' ? 'mcp-regenerate-server-code' : mcpPendingSetupTarget === 'python' ? 'mcp-python-path' : mcpPendingSetupTarget === 'client' ? 'mcp-configure-native' : mcpPendingSetupTarget === 'lifecycle' ? 'mcp-lifecycle' : 'mcp-runtime-status';
   const element = document.getElementById(id);
   if (!element) return;
+  const component = element.closest?.('[data-mcp-component-details]')?.dataset.mcpComponentDetails;
+  if (component) setMcpComponentExpanded(component, true);
+  if (mcpPendingSetupTarget === 'client') {
+    mcpPendingSetupTarget = null;
+    openMcpSetupWizard(1);
+    return;
+  }
   element.scrollIntoView({ behavior:'smooth', block:'center' });
   element.focus();
   mcpPendingSetupTarget = null;
@@ -487,22 +521,117 @@ function renderIntegrationGuide(data) {
   const guide = data?.firstRunGuide;
   if (!guide?.visible || guide.step !== 'python' || mcpGuideDeferred) return '';
   return `<aside id="pkm-first-run-guide" class="pkm-first-run-guide" data-step="${esc(guide.step)}" role="dialog" aria-label="First configuration guide">
-    <div><strong>${esc(t('config.setupChoosePython'))}</strong><button class="tbtn" data-i18n="config.setupLater" onclick="deferIntegrationGuide()">${esc(t('config.setupLater'))}</button></div>
-    <p>Click List Pythons, choose a detected interpreter, then Validate &amp; Save. PKM creates the isolated runtime and prepares the server automatically. Retrieval preparation and actual client discovery are separate steps.</p>
-    <p><span data-i18n="config.setupInstallHint">${esc(t('config.setupInstallHint'))}</span> <a href="https://www.python.org/downloads/">${esc(t('config.setupInstallPython'))}</a></p>
-    <button class="tbtn" onclick="openMcpSetup('python')">${esc(t('config.setupChoosePython'))}</button>
+    <div><strong>${helpText('First-time setup', '首次配置')}</strong><button class="tbtn" data-i18n="config.setupLater" onclick="deferIntegrationGuide()">${esc(t('config.setupLater'))}</button></div>
+    <button class="tbtn" onclick="openMcpSetupWizard()">${helpText('Setup wizard', '配置向导')}</button>
   </aside>`;
 }
 
+function mcpClientRegistrationStatusHtml(data) {
+  return `<strong>Default CLI user configuration: ${esc(data?.clientRegistration?.copilot?.state || 'not inspected')}</strong><br><code>${esc(data?.clientRegistration?.copilot?.path || '')}</code><br>${esc(data?.clientRegistration?.copilot?.detail || '')}`;
+}
+
+function renderMcpClientSetup(data) {
+  const runtime = data?.mcpRuntime || {};
+  return `<section aria-labelledby="mcp-wizard-definition">
+    <h3 id="mcp-wizard-definition" data-i18n="config.definitionTitle">${esc(t('config.definitionTitle'))}</h3>
+    ${data?.installed ? `<p><strong data-i18n="config.currentMachinePreview">${esc(t('config.currentMachinePreview'))}</strong>
+      ${data?.nativeMcpProvider && data?.accountBinding?.registrationOwner !== 'manual-user'
+        ? `<span data-i18n="config.definitionAutomatic">${esc(t('config.definitionAutomatic'))}</span>`
+        : `<span data-i18n="config.definitionManual">${esc(t('config.definitionManual'))}</span>`}
+      <span data-i18n="config.definitionCommand">${esc(t('config.definitionCommand'))}</span></p>
+      <pre><code id="mcp-cfg-code"></code></pre>
+      ${!data?.nativeMcpProvider || data?.accountBinding?.registrationOwner === 'manual-user' ? `<button class="tbtn" onclick="copyCfg()" data-i18n="config.copySnippet">${esc(t('config.copySnippet'))}</button>` : ''}`
+      : `<p data-i18n="config.copilotRegistrationNotReady">${esc(t('config.copilotRegistrationNotReady'))}</p>`}
+    <button class="tbtn" id="mcp-wizard-configure-native" onclick="beginMcpUiAction('configureNativeMcpDiscovery',{},this)">Configure PKM MCP...</button>
+  </section>
+  <section aria-labelledby="mcp-account-registration">
+    <h3 id="mcp-account-registration" data-i18n="config.registration">${esc(t('config.registration'))}</h3>
+    <p data-i18n="config.restartServer">${esc(t('config.restartServer'))}</p>
+    <div id="mcp-copilot-registration">
+      <strong>Copilot CLI / SDK: explicit user-level registration</strong>
+      <p data-i18n="config.copilotRegistrationDescription">${esc(t('config.copilotRegistrationDescription'))}</p>
+      <div id="mcp-copilot-registration-status">${mcpClientRegistrationStatusHtml(data)}</div>
+      <button class="tbtn" id="mcp-register-copilot-user" onclick="beginMcpUiAction('registerCopilotMcp',{},this)" ${runtime.healthy && data?.installed ? '' : 'disabled'}>Register Copilot CLI MCP (User)</button>
+      <p>Review and confirm the host, account path and launch command before writing. The command backs up an existing file, preserves unrelated entries and rejects conflicts or edits made after review. It never writes project configuration or starts a server. Registration does not prove client discovery, trust or callable tools. Alternatively, use the manual steps below. Custom CLI --config-dir locations are not modified.</p>
+      <ol>
+        <li data-i18n="config.copilotRegistrationPrepare">${esc(t('config.copilotRegistrationPrepare'))}</li>
+        <li><span data-i18n="config.copilotRegistrationMerge">${esc(t('config.copilotRegistrationMerge'))}</span>
+          <pre><code id="mcp-copilot-cfg-code" data-i18n="config.copilotRegistrationNotReady">${esc(t('config.copilotRegistrationNotReady'))}</code></pre>
+          <button id="mcp-copy-copilot-cfg" class="tbtn" onclick="copyCopilotMcpCfg()" data-i18n="config.copilotRegistrationCopy" disabled>${esc(t('config.copilotRegistrationCopy'))}</button>
+          <div data-i18n="config.copilotRegistrationSchema">${esc(t('config.copilotRegistrationSchema'))}</div>
+        </li>
+        <li><span data-i18n="config.copilotRegistrationVerify">${esc(t('config.copilotRegistrationVerify'))}</span>
+          <pre>copilot mcp list
+copilot mcp get pkm</pre>
+        </li>
+      </ol>
+      <p data-i18n="config.copilotRegistrationRemote">${esc(t('config.copilotRegistrationRemote'))}</p>
+    </div>
+  </section>`;
+}
+
+function openMcpSetupWizard(initialStep = 0) {
+  const existing = document.getElementById('mcp-setup-wizard');
+  if (existing) {
+    if (initialStep === 1) existing.dispatchEvent(new Event('show-client-setup'));
+    existing.focus(); return;
+  }
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'mcp-setup-wizard'; dialog.className = 'mcp-setup-wizard mcp-components';
+  dialog.setAttribute('aria-labelledby', 'mcp-setup-wizard-title');
+  const heading = document.createElement('h2'); heading.id = 'mcp-setup-wizard-title';
+  const progress = document.createElement('p'); progress.className = 'mcp-wizard-progress'; progress.setAttribute('role', 'status');
+  const body = document.createElement('div');
+  const notice = document.createElement('p'); notice.id = 'mcp-wizard-notice'; notice.setAttribute('role', 'status');
+  const actions = document.createElement('div'); actions.className = 'mcp-component-actions';
+  const back = document.createElement('button'); back.type = 'button'; back.className = 'tbtn'; back.textContent = t('experience.back');
+  const next = document.createElement('button'); next.type = 'button'; next.className = 'tbtn primary';
+  const close = document.createElement('button'); close.type = 'button'; close.className = 'tbtn'; close.textContent = t('config.setupLater');
+  let step = initialStep === 1 ? 1 : 0;
+  const render = () => {
+    heading.textContent = step === 0 ? t('config.gettingStartedTitle') : helpText('Connect your assistant', '连接你的助手');
+    progress.textContent = t('experience.stepProgress', { current:step + 1, total:2 });
+    body.innerHTML = step === 0 ? `${renderGettingStarted(mcpStatusCache)}
+      <details><summary>${esc(t('config.whyTitle'))}</summary><p>${esc(t('config.whyIntro'))}</p><ul>${['Search','Write','Chat','Sync'].map(key =>
+      `<li><strong>${esc(t(`config.why${key}Title`))}</strong> ${esc(t(`config.why${key}Description`))}</li>`).join('')}</ul></details>`
+      : `<p>${esc(t('config.setupPythonExplanation'))}</p><p>${esc(t('config.setupClientExplanation'))}</p>${renderMcpClientSetup(mcpStatusCache)}`;
+    if (step === 1 && mcpStatusCache?.installed && mcpStatusCache?.mcpRuntime?.healthy) {
+      const snippet = mcpStatusCache?.combinedRegistry || mcpGeneratedCache?.configSnippet || window._mcpCfg;
+      if (snippet) renderMcpGenerated({ configSnippet:snippet, preview:true });
+    }
+    back.hidden = step === 0;
+    next.textContent = step === 0 ? t('experience.next') : mcpSetupPresentation(mcpStatusCache).kind === 'ready'
+      ? t('experience.finish') : helpText('Continue setup', '继续配置');
+  };
+  dialog.addEventListener('show-client-setup', () => { step = 1; render(); next.focus(); });
+  back.onclick = () => { step = 0; render(); next.focus(); };
+  next.onclick = () => {
+    if (step === 0) { step = 1; render(); next.focus(); }
+    else {
+      dialog.close();
+      if (mcpSetupPresentation(mcpStatusCache).kind !== 'ready') mcpSetupAction();
+    }
+  };
+  close.onclick = () => dialog.close();
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    const returnFocus = previousFocus?.isConnected ? previousFocus : document.getElementById('mcp-setup-wizard-launcher');
+    returnFocus?.focus();
+  }, { once:true });
+  actions.append(back, next, close); dialog.append(heading, progress, body, notice, actions);
+  document.body.append(dialog); render(); dialog.showModal(); next.focus();
+}
+
 function createGettingStartedNote(button) {
+  document.getElementById('mcp-setup-wizard')?.close();
   document.querySelector('.workspace-button[data-workspace="knowledge"]')?.click();
   document.querySelector('.tab[data-tab="notes"]')?.click();
   ask('createKnowledgeItem', {area:'notes'}, button);
 }
 function renderGettingStarted(data) {
   const presentation = mcpSetupPresentation(data);
-  return `<section class="pkm-getting-started" aria-labelledby="pkm-getting-started-title">
-    <h2 id="pkm-getting-started-title" data-i18n="config.gettingStartedTitle">${esc(t('config.gettingStartedTitle'))}</h2>
+  return `<div class="pkm-getting-started">
     <p data-i18n="config.gettingStartedBasic">${esc(t('config.gettingStartedBasic'))}</p>
     <button class="tbtn primary" data-i18n="config.gettingStartedCreateNote" data-pending-label="Creating…" onclick="createGettingStartedNote(this)">${esc(t('config.gettingStartedCreateNote'))}</button>
     <details><summary data-i18n="config.gettingStartedOptional">${esc(t('config.gettingStartedOptional'))}</summary>
@@ -513,7 +642,7 @@ function renderGettingStarted(data) {
       ${presentation.kind === 'python' ? `<p><span data-i18n="config.setupInstallHint">${esc(t('config.setupInstallHint'))}</span> <a href="https://www.python.org/downloads/">${esc(t('config.setupInstallPython'))}</a></p>` : ''}
       <p data-i18n="config.setupClientExplanation">${esc(t('config.setupClientExplanation'))}</p>
     </details>
-  </section>`;
+  </div>`;
 }
 function mcpRuntimeProgressHtml(data) {
   const automatic = data?.automaticSetup || {};
@@ -619,6 +748,60 @@ function renderLoadProfiling(data) {
   </section>`;
 }
 
+function setMcpComponentExpanded(id, expanded) {
+  const row = document.getElementById(`mcp-component-${id}-details`);
+  const toggle = document.getElementById(`mcp-component-${id}-toggle`);
+  if (!row || !toggle) return;
+  if (expanded) mcpExpandedComponents.add(id); else mcpExpandedComponents.delete(id);
+  row.hidden = !expanded; toggle.setAttribute('aria-expanded', String(expanded));
+}
+
+function toggleMcpComponent(id, event) {
+  if (event && event.target.closest('button,a,input,select,textarea,label')) return;
+  setMcpComponentExpanded(id, !mcpExpandedComponents.has(id));
+}
+
+function renderMcpComponents(data) {
+  const python = data?.mcpPython || { valid:false };
+  const runtime = data?.mcpRuntime || { exists:false, healthy:false };
+  const row = (id, name, status, actions, details) => `<tr class="mcp-component-row" onclick="toggleMcpComponent('${id}',event)">
+    <th scope="row"><button id="mcp-component-${id}-toggle" type="button" class="mcp-component-toggle" aria-expanded="${mcpExpandedComponents.has(id)}" aria-controls="mcp-component-${id}-details" onclick="toggleMcpComponent('${id}')"><span class="codicon codicon-chevron-right" aria-hidden="true"></span>${name}</button></th>
+    <td>${status}</td><td class="mcp-component-actions">${actions}</td></tr>
+    <tr id="mcp-component-${id}-details" class="mcp-component-details" data-mcp-component-details="${id}" ${mcpExpandedComponents.has(id) ? '' : 'hidden'}><td colspan="3">${details}</td></tr>`;
+  return `<div class="mcp-components"><table class="mcp-component-table" aria-label="${helpText('MCP components', 'MCP 组件')}">
+    <thead><tr><th scope="col">${helpText('Item', '项目')}</th><th scope="col">${helpText('Status', '状态')}</th><th scope="col">${helpText('Actions', '操作')}</th></tr></thead><tbody>
+    ${row('definition', `<span data-i18n="config.definitionTitle">VS Code MCP definition</span>`,
+      mcpStatusLight(data?.clientRegistration?.vscode?.definitionAvailable ? 'info' : 'warn',
+        data?.clientRegistration?.vscode?.definitionAvailable ? helpText('Available', '可用') : helpText('Unavailable', '不可用')),
+      `<button class="tbtn" id="mcp-configure-native" onclick="beginMcpUiAction('configureNativeMcpDiscovery',{},this)">Configure PKM MCP...</button>`,
+      `<dl><dt>${helpText('Source', '来源')}</dt><dd><code>${esc(data?.accountBinding?.registrationOwner || helpText('Missing', '缺失'))}</code></dd></dl>
+       <p>${esc(data?.clientRegistration?.vscode?.detail || helpText('Client discovery has not been verified.', '客户端发现状态尚未验证。'))}</p>
+       <p data-i18n="config.restartServer">Run MCP: List Servers, select pkm, then Start/Restart. Remote SSH windows use the provider and paths from the remote extension host.</p>`)}
+    ${row('python', helpText('Python executable', 'Python 解释器'),
+      python.valid ? mcpStatusLight('good', `Python ${python.version || ''}`) : mcpStatusLight('warn', helpText('Required', '需要配置')),
+      `<button class="tbtn" onclick="openMcpSetup('python')">${helpText('Configure', '配置')}</button>`,
+      `<label class="mcp-component-field" for="mcp-python-path">${helpText('Path', '路径')}
+        <input id="mcp-python-path" value="${esc(python.path || '').replace(/"/g, '&quot;')}" placeholder="Absolute path to Python 3.10+">
+      </label>
+      <div class="mcp-component-actions">
+        <button class="tbtn ${data?.firstRunGuide?.step === 'python' ? 'pkm-first-run-target' : ''}" id="mcp-python-scan-btn" data-pending-label="Searching…" onclick="beginMcpUiAction('mcpDetectPython',{},this)">List Pythons</button>
+        <button class="tbtn" data-pending-label="Browsing…" onclick="beginMcpUiAction('mcpBrowsePython',{},this)">Browse…</button>
+        <button class="tbtn primary" data-pending-label="Configuring…" onclick="saveMcpPython(this)">Validate &amp; Save</button>
+      </div>
+      <select id="mcp-python-candidates" class="hidden" aria-label="${helpText('Python executable', 'Python 解释器')}" onchange="selectMcpPythonCandidate(this)"></select>
+      <div id="mcp-python-scan" class="hidden"><span id="mcp-python-scan-text">Scanning…</span><button class="tbtn" onclick="ask('mcpCancelPythonScan',{})">Cancel</button><div class="mcp-scan-bar"></div></div>
+      <div id="mcp-python-status" role="status">${esc(python.valid ? helpText('Validated for this host.', '已在当前主机验证。') : python.error || helpText('Select Python 3.10+.', '请选择 Python 3.10+。'))}</div>
+      <dl><dt>${helpText('Source', '来源')}</dt><dd>${esc(python.source || 'none')}</dd></dl>`)}
+    ${row('runtime', helpText('Managed PKM MCP runtime', '托管 PKM MCP 运行时'),
+      mcpStatusLight(runtime.healthy ? 'good' : 'warn', runtime.healthy ? helpText('Healthy', '正常') : runtime.exists ? helpText('Needs repair', '需要修复') : helpText('Missing', '缺失')),
+      `<button class="tbtn" data-pending-label="${runtime.exists ? 'Repairing…' : 'Creating…'}" onclick="beginMcpUiAction('mcpRepairRuntime',{},this)" ${python.valid ? '' : 'disabled'}>${runtime.exists ? 'Repair / Reinstall' : 'Create Runtime'}</button>`,
+      `<dl><dt>${helpText('Path', '路径')}</dt><dd><code>${esc(runtime.python || runtime.path || '')}</code></dd>
+        <dt>Python</dt><dd>${esc(runtime.version || helpText('Unknown', '未知'))}</dd>
+        <dt>${helpText('Registration', '注册')}</dt><dd>${runtime.registered ? helpText('Registered in PKM Envs', '已在 PKM Envs 注册') : helpText('Not registered', '未注册')}</dd></dl>
+      <div id="mcp-runtime-status" tabindex="-1">${mcpRuntimeProgressHtml(data)}</div>`)}
+    </tbody></table></div>`;
+}
+
 function renderMcpPane(data) {
   const el = document.getElementById('detail');
   const previousScrollTop = el?.scrollTop || 0;
@@ -635,6 +818,7 @@ function renderMcpPane(data) {
         <span style="font-size:17px;font-weight:700">Personal Knowledge Manager</span>
         <span id="extension-version-badge" style="font-size:11px;padding:2px 8px;border-radius:8px;background:var(--panel);color:var(--muted)">Extension v${esc(data?.extensionVersion || 'unknown')}</span>
         <span style="flex:1"></span>
+        <button class="tbtn" id="mcp-setup-wizard-launcher" onclick="openMcpSetupWizard()">${helpText('Setup wizard', '配置向导')}</button>
         <label class="pkm-language-control"><span data-i18n="language.label">Language</span><select id="pkm-language-select" onchange="changeUiLanguage(this.value)" data-i18n-title="language.choose" title="${esc(t('language.choose'))}">${languageOptionsHtml()}</select></label>
       </div>
       ${settingsTabBar('mcp',[['general','General Setting'],['mcp','MCP'],['access','Agent feature access'],['debug','Debug']])}
@@ -642,59 +826,13 @@ function renderMcpPane(data) {
         Configure the external runtimes and Agent integrations used by Personal Knowledge Manager.
       </p>
       <div id="mcp-completion-slot">${mcpCompletionNotice ? `<div id="mcp-completion-notice" role="status" style="margin-bottom:14px;padding:9px 11px;border:1px solid #4ade8066;border-radius:6px;background:#4ade8012;color:#4ade80;font-size:11px">${uiIcon('check')} ${esc(mcpCompletionNotice)}</div>` : ''}</div>
-      <section data-settings-panel="general">${renderGettingStarted(data)}${renderMcpDashboard(data)}
+      <section data-settings-panel="general">${renderMcpDashboard(data)}
         <div class="mcp-paths-head"><h3>Optional Action toolchains</h3><button class="tbtn" onclick="ask('actionToolchainsConfigure',{},this)">${uiIcon('settings-gear', 'Configure toolchains')}</button></div>
       </section>
       <section data-settings-panel="access">${renderMcpFeatureDomains(data)}</section>
       <section data-settings-panel="mcp">
       <div id="mcp-backend-slot">${renderMcpBackendSwitch()}</div>
-      <div style="background:var(--panel);border:1px solid ${data?.nativeMcpProvider ? '#4ade8066' : '#f4b40066'};border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:11px;line-height:1.6;color:var(--muted)">
-        <strong data-i18n="config.definitionTitle">VS Code MCP definition</strong>
-        <div><span data-i18n="config.source">Source</span>: <code>${data?.accountBinding?.registrationOwner ? esc(data.accountBinding.registrationOwner) : '<span data-i18n="config.stateMissing">Missing</span>'}</code></div>
-        <div>Native definition: ${data?.clientRegistration?.vscode?.definitionAvailable ? 'available on this host (client discovery not verified)' : 'unavailable or not selected'}</div>
-        <div>${esc(data?.clientRegistration?.vscode?.detail || '')}</div>
-        <button class="tbtn" id="mcp-configure-native" onclick="beginMcpUiAction('configureNativeMcpDiscovery',{},this)">Configure PKM MCP...</button>
-        <span data-i18n="config.restartServer">Run MCP: List Servers, select pkm, then Start/Restart. Remote SSH windows use the provider and paths from the remote extension host.</span>
-      </div>
-      <div style="background:var(--panel);border:1px solid ${python.valid ? '#4ade8066' : '#f4b40066'};border-radius:8px;padding:12px 14px;margin-bottom:16px">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-          <strong style="font-size:13px">Python executable</strong>
-          <span style="font-size:10px;color:${python.valid ? '#4ade80' : '#f4b400'}">${python.valid ? `● <span ${mcpI18nAttrs('config.validPython', { version: python.version })}>Valid · Python ${esc(python.version)}</span>` : '● Required · Python 3.10+'}</span>
-          <span style="flex:1"></span><span style="font-size:10px;color:var(--muted)">${esc(python.source || 'none')}</span>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <input id="mcp-python-path" value="${esc(python.path || '')}" placeholder="Absolute path to Python 3.10+" style="flex:1;background:var(--input);border:1px solid var(--border);border-radius:4px;color:var(--text);padding:5px 8px;font-size:11px">
-          <button class="tbtn ${data?.firstRunGuide?.step === 'python' ? 'pkm-first-run-target' : ''}" id="mcp-python-scan-btn" data-pending-label="Searching…" onclick="beginMcpUiAction('mcpDetectPython',{},this)">List Pythons</button>
-          <button class="tbtn" data-pending-label="Browsing…" onclick="beginMcpUiAction('mcpBrowsePython',{},this)">Browse…</button>
-          <button class="tbtn" style="border-color:var(--accent)" data-pending-label="Configuring…" onclick="saveMcpPython(this)">Validate &amp; Save</button>
-        </div>
-        <select id="mcp-python-candidates" class="hidden" onchange="selectMcpPythonCandidate(this)" style="width:100%;margin-top:7px;background:var(--input);border:1px solid var(--border);border-radius:4px;color:var(--text);padding:5px 8px;font-size:11px"></select>
-        <div id="mcp-python-scan" class="hidden" style="margin-top:7px">
-          <div style="display:flex;align-items:center;gap:8px;font-size:10px;color:var(--muted)"><span id="mcp-python-scan-text">Scanning…</span><span style="flex:1"></span><button class="tbtn" style="font-size:9px;padding:1px 6px" onclick="ask('mcpCancelPythonScan',{})">Cancel</button></div>
-          <div style="height:3px;background:var(--border);border-radius:3px;overflow:hidden;margin-top:4px"><div class="mcp-scan-bar" style="height:100%;width:35%;background:var(--accent);border-radius:3px;animation:mcpScanMove 1.1s infinite ease-in-out"></div></div>
-        </div>
-        <div id="mcp-python-status" ${python.valid || !python.error ? `data-i18n="${python.valid ? 'config.pythonValidDescription' : 'config.pythonSelectDescription'}"` : ''} style="font-size:11px;color:${python.valid ? 'var(--muted)' : '#f4b400'};margin-top:6px">${esc(python.valid ? 'This machine-specific interpreter will be used for PKM MCP configuration.' : python.error || 'Select or install Python first. PKM itself remains available.')}</div>
-      </div>
-      <div style="background:var(--panel);border:1px solid ${runtime.healthy ? '#4ade8066' : '#f4b40066'};border-radius:8px;padding:12px 14px;margin-bottom:16px">
-        <div style="display:flex;align-items:center;gap:8px">
-          <strong style="font-size:13px">Managed PKM MCP runtime</strong>
-          <span style="font-size:10px;color:${runtime.healthy ? '#4ade80' : '#f4b400'}">${runtime.healthy ? '● <span data-i18n="config.healthy">Healthy</span>' : runtime.exists ? '● Broken' : '○ Missing'}</span>
-          <span style="flex:1"></span>
-          <button class="tbtn" data-pending-label="${runtime.exists ? 'Repairing…' : 'Creating…'}" onclick="beginMcpUiAction('mcpRepairRuntime',{},this)" ${python.valid ? '' : 'disabled'}>${runtime.exists ? 'Repair / Reinstall' : 'Create Runtime'}</button>
-        </div>
-        <div style="font-size:10px;color:var(--muted);margin-top:6px;overflow-wrap:anywhere">${esc(runtime.python || runtime.path || '')}${runtime.version ? ' · Python ' + esc(runtime.version) : ''} · ${runtime.registered ? 'Registered in PKM Envs' : 'Not registered'}</div>
-        <div id="mcp-runtime-status" tabindex="-1" style="font-size:11px;color:var(--vscode-descriptionForeground);margin-top:5px">${mcpRuntimeProgressHtml(data)}</div>
-      </div>
-      <div style="background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:20px;font-size:12px;color:var(--muted);line-height:1.7">
-        <div style="font-weight:600;color:var(--text);margin-bottom:6px" data-i18n="config.whyTitle">Why run this?</div>
-        <div data-i18n="config.whyIntro">Without MCP you copy-paste context into every chat, and whatever the AI learns is lost when the session ends. With it, your assistant can:</div>
-        <ul style="margin:6px 0 0 16px;padding:0">
-          <li><strong data-i18n="config.whySearchTitle">Search &amp; read</strong> <span data-i18n="config.whySearchDescription">your skills, notes, and scripts, so it answers with your conventions and past solutions.</span></li>
-          <li><strong data-i18n="config.whyWriteTitle">Write back</strong> <span data-i18n="config.whyWriteDescription">new learnings through PKM tools, turning your store into durable memory that grows across sessions.</span></li>
-          <li><strong data-i18n="config.whyChatTitle">Join Chatrooms</strong> <span data-i18n="config.whyChatDescription">through the chat tools exposed by the same pkm server.</span></li>
-          <li><strong data-i18n="config.whySyncTitle">Stay in sync</strong> <span data-i18n="config.whySyncDescription">it reads the same store this extension writes, and every change is git-tracked.</span></li>
-        </ul>
-      </div>
+      ${renderMcpComponents(data)}
 
       ${installed ? `
         <div style="background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:16px">
@@ -702,19 +840,6 @@ function renderMcpPane(data) {
           <code style="font-size:11px;color:var(--accent)">${esc(serverPath)}</code>
           <div id="mcp-schema-versions" style="font-size:10px;color:var(--muted);margin-top:6px"><span ${mcpI18nAttrs('config.unifiedVersionLine', { installed: data?.installedVersion || 'unknown', target: data?.expectedVersion || '?' })}>Unified: installed v${esc(data?.installedVersion || 'unknown')} → target v${esc(data?.expectedVersion || '?')}</span><br><span ${mcpI18nAttrs('config.knowledgeVersionLine', { installed: data?.installedKnowledgeVersion || 'unknown', target: data?.knowledgeVersion || '?' })}>Knowledge: installed v${esc(data?.installedKnowledgeVersion || 'unknown')} → target v${esc(data?.knowledgeVersion || '?')}</span><br><span ${mcpI18nAttrs('config.chatVersionLine', { installed: data?.installedChatVersion || 'unknown', target: data?.chatVersion || '?' })}>Chat: installed v${esc(data?.installedChatVersion || 'unknown')} → target v${esc(data?.chatVersion || '?')}</span></div>
         </div>
-        <div style="font-size:13px;font-weight:600;margin-bottom:10px" data-i18n="config.definitionTitle">VS Code MCP definition</div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
-          <strong data-i18n="config.currentMachinePreview">Current machine preview.</strong>
-          ${data?.nativeMcpProvider && data?.accountBinding?.registrationOwner !== 'manual-user'
-            ? '<span data-i18n="config.definitionAutomatic">The extension provides this definition automatically in every workspace.</span>'
-            : '<span data-i18n="config.definitionManual">Merge this entry once into MCP: Open User Configuration, preserving other servers.</span>'}
-          <span data-i18n="config.definitionCommand">The command always uses the managed runtime's absolute Python path:</span>
-        </div>
-        <pre style="background:var(--vscode-textCodeBlock-background);border-radius:6px;padding:12px;font-size:11px;overflow-x:auto"><code id="mcp-cfg-code"></code></pre>
-        ${!data?.nativeMcpProvider || data?.accountBinding?.registrationOwner === 'manual-user' ? '<button class="tbtn" style="margin-top:8px;font-size:11px" onclick="copyCfg()" data-i18n="config.copySnippet">Copy config snippet</button>' : ''}
-        <hr class="div" style="margin:18px 0">
-        <div style="font-size:12px;color:var(--muted);margin:10px 0 4px" data-i18n="config.restartServer">Run MCP: List Servers, select pkm, then Start/Restart. Remote SSH windows use the provider and paths from the remote extension host.</div>
-        <hr class="div" style="margin:18px 0">
         <button class="tbtn ${data?.current ? '' : 'mcp-regenerate-action mcp-regenerate-highlight'}" id="mcp-regenerate-server-code" title="${esc(regenerate.title)}" data-pending-label="Generating…" onclick="doGenerateMcp(this)" ${python.valid ? '' : 'disabled'}>↺ <span ${mcpI18nAttrs(regenerate.key, regenerate.params)}>${esc(regenerate.label)}</span></button>
       ` : `
         <div style="border:1px solid var(--border);border-radius:8px;padding:16px 18px;margin-bottom:16px">
@@ -732,34 +857,13 @@ function renderMcpPane(data) {
       `}
       <div id="mcp-result" style="margin-top:12px;font-size:12px"></div>
 
-      <hr class="div" style="margin:24px 0">
-      <div id="mcp-account-registration" style="font-size:14px;font-weight:700;margin-bottom:6px" data-i18n="config.registration">Account-level MCP registration</div>
-      <div style="font-size:12px;color:var(--muted);line-height:1.6" data-i18n="config.restartServer">Run MCP: List Servers, select pkm, then Start/Restart. Remote SSH windows use the provider and paths from the remote extension host.</div>
-      <div id="mcp-copilot-registration" style="background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-top:16px;font-size:12px;line-height:1.7">
-        <strong>Copilot CLI / SDK: explicit user-level registration</strong>
-        <p data-i18n="config.copilotRegistrationDescription">Installing PKM supplies a VS Code MCP definition, but does not write Copilot CLI configuration. CLI / SDK sessions that do not inherit VS Code MCP definitions need a separate registration. If your session already exposes pkm tools, skip this step; do not duplicate registrations within the same client.</p>
-        <div id="mcp-copilot-registration-status"><strong>Default CLI user configuration: ${esc(data?.clientRegistration?.copilot?.state || 'not inspected')}</strong><br><code>${esc(data?.clientRegistration?.copilot?.path || '')}</code><br>${esc(data?.clientRegistration?.copilot?.detail || '')}</div>
-        <button class="tbtn" id="mcp-register-copilot-user" onclick="beginMcpUiAction('registerCopilotMcp',{},this)" ${runtime.healthy && installed ? '' : 'disabled'}>Register Copilot CLI MCP (User)</button>
-        <p>Review and confirm the host, account path and launch command before writing. The command backs up an existing file, preserves unrelated entries and rejects conflicts or edits made after review. It never writes project configuration or starts a server. Registration does not prove client discovery, trust or callable tools. Alternatively, use the manual steps below. Custom CLI --config-dir locations are not modified.</p>
-        <ol style="padding-left:20px">
-          <li data-i18n="config.copilotRegistrationPrepare">First select Python and finish managed runtime setup and server generation above. Install Copilot CLI if the copilot command is unavailable.</li>
-          <li><span data-i18n="config.copilotRegistrationMerge">Back up ~/.copilot/mcp-config.json, then merge the pkm entry below into its mcpServers object. Create the file if it is missing. Preserve other servers; review an existing pkm entry instead of adding a duplicate. This is user-level configuration for this machine and OS account, not workspace configuration.</span>
-            <pre style="background:var(--vscode-textCodeBlock-background);border-radius:6px;padding:12px;font-size:11px;overflow-x:auto"><code id="mcp-copilot-cfg-code" data-i18n="config.copilotRegistrationNotReady">Finish runtime setup and server generation to see this machine's Copilot configuration.</code></pre>
-            <button id="mcp-copy-copilot-cfg" class="tbtn" onclick="copyCopilotMcpCfg()" data-i18n="config.copilotRegistrationCopy" disabled>Copy Copilot CLI config snippet</button>
-            <div data-i18n="config.copilotRegistrationSchema">Use mcpServers with type local for Copilot CLI, not the VS Code servers / type stdio snippet. This generated configuration uses the managed runtime and preserves the Windows launcher environment. The tools wildcard exposes all enabled PKM tools; client consent still applies.</div>
-          </li>
-          <li><span data-i18n="config.copilotRegistrationVerify">Run the commands below to verify registration, then start a new CLI / SDK chat. If it still has the old tool list in VS Code, run Developer: Reload Window. Enabled only confirms configuration: verify that the agent can discover PKM tools and actually call check_version.</span>
-            <pre style="background:var(--vscode-textCodeBlock-background);border-radius:6px;padding:12px;font-size:11px">copilot mcp list
-copilot mcp get pkm</pre>
-          </li>
-        </ol>
-        <p data-i18n="config.copilotRegistrationRemote">For Remote SSH, edit the remote account's configuration and run Copilot on that remote machine; do not run Linux paths on the local Windows client. If you move the runtime or server directory, update this registration. Do not add a duplicate VS Code user/workspace entry when its native provider already supplies pkm.</p>
-      </div>
       ${renderIntegrationGuide(data)}</section><section data-settings-panel="debug">${renderLoadProfiling(data)}${renderMcpLifecycle(data?.lifecycle)}</section>
     </div>`;
 
   applySettingsSubtab('mcp');
 
+  const registrationStatus = document.getElementById('mcp-copilot-registration-status');
+  if (registrationStatus) registrationStatus.innerHTML = mcpClientRegistrationStatusHtml(data);
   restoreRefreshInputs(el, drafts);
   requestAnimationFrame(() => {
     const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -838,6 +942,7 @@ function renderMcpGenerated(data) {
 }
 
 function renderMcpPythonResult(data) {
+  if (data?.valid === false) setMcpComponentExpanded('python', true);
   const input = document.getElementById('mcp-python-path');
   const status = document.getElementById('mcp-python-status');
   if (input && data?.path) input.value = data.path;
@@ -858,6 +963,7 @@ function renderMcpPythonResult(data) {
 }
 
 function renderMcpPythonCandidates(data) {
+  setMcpComponentExpanded('python', true);
   const select = document.getElementById('mcp-python-candidates');
   const status = document.getElementById('mcp-python-status');
   const candidates = data?.candidates || [];
@@ -870,6 +976,7 @@ function renderMcpPythonCandidates(data) {
 }
 
 function startMcpPythonScan(data) {
+  setMcpComponentExpanded('python', true);
   window._mcpPythonCandidates = new Map();
   const select = document.getElementById('mcp-python-candidates');
   if (select) { select.replaceChildren(new Option('Scanning for Python 3.10+…', '')); select.classList.remove('hidden'); }
@@ -910,6 +1017,7 @@ function renderMcpRuntimeProgress(data) {
   mcpRuntimeProgressCache = { ...data, output:String(data?.output || '').slice(-6000) };
   if (!mcpStatusCache) mcpStatusCache = {};
   const terminalState = ['error','action-required','ready'].includes(data?.phase) ? data.phase : 'running';
+  if (['error','action-required'].includes(terminalState)) setMcpComponentExpanded('runtime', true);
   mcpStatusCache.automaticSetup = { ...mcpStatusCache.automaticSetup, state:terminalState, error:['error','action-required'].includes(terminalState) ? data.text : '', progress:mcpRuntimeProgressCache };
   updateGlobalMcpWarning(mcpStatusCache);
   const status = document.getElementById('mcp-runtime-status');
@@ -917,6 +1025,7 @@ function renderMcpRuntimeProgress(data) {
 }
 
 function renderMcpRuntimeResult(data) {
+  setMcpComponentExpanded('runtime', true);
   if (!mcpStatusCache) mcpStatusCache = {};
   mcpRuntimeProgressCache = { ...mcpRuntimeProgressCache, phase:data?.ok ? 'runtime-ready' : 'error', text:data?.ok ? 'Managed runtime is healthy; checking server and client configuration separately.' : data?.error || 'Managed runtime setup failed.' };
   mcpStatusCache.automaticSetup = { ...mcpStatusCache.automaticSetup, state:data?.ok ? 'idle' : 'error', error:data?.ok ? '' : mcpRuntimeProgressCache.text, progress:mcpRuntimeProgressCache };

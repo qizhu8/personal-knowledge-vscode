@@ -28,6 +28,8 @@ function compareRevision(left: string, right: string): number {
 export class RetrievalIndexEventStore {
   constructor(private readonly statePath: string) {}
 
+  get generation(): number { return this.read().generation; }
+
   private read(): PersistedIndexState {
     try {
       const value = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as PersistedIndexState;

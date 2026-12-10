@@ -50,8 +50,12 @@ test("production builtin tools require explicit durable approval, survive caller
     assert.equal(fs.readFileSync(path.join(root, "effects"), "utf8"), "one");
     const output = JSON.parse(await invoke(fresh, "process_output", { handle, stream: "stdout", start: 0, length: 100 }));
     assert.equal(output.text, "original-result\n");
-    const recovered = JSON.parse(await invoke(fresh, "run_process", input));
+    const approvalsBeforeRecovery = permissions.length;
+    const recovered = JSON.parse(await invoke(tools(false), "run_process", input));
     assert.equal(recovered.handle, handle); assert.equal(recovered.state, "complete");
+    assert.equal(permissions.length, approvalsBeforeRecovery, "Recovering an already approved execution must not ask again");
+    await assert.rejects(invoke(fresh, "run_process", { ...input, arguments: ["-e", "throw new Error('must not launch')"] }), /different process inputs/);
+    assert.equal(permissions.length, approvalsBeforeRecovery, "A conflicting key must fail before asking to launch anything");
     assert.equal(fs.readFileSync(path.join(root, "effects"), "utf8"), "one");
     const foreground = JSON.parse(await invoke(fresh, "run_process", { program:process.execPath,
       arguments:["-e", "process.stdout.write('x'.repeat(40000)+'FOREGROUND_TAIL');process.stderr.write('diagnostic')"], timeoutSeconds:5 }));

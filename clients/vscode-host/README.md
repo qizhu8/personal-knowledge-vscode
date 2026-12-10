@@ -1,5 +1,14 @@
 # pkm-v5 — experimental VS Code host
 
+**Deprecated as a side-by-side installation.** This package is retained only
+as an isolated qualification fixture, not a second maintained product.
+Normal development and user profiles must use `uone.personal-knowledge` and
+the `pkm` MCP entry. Remove `pkm.nextHost.sharedServer` and the standalone
+`origin`, `workspaceId` and `actorId` settings under `pkm.nextHost`, then
+uninstall `pkm-nonproduction.pkm-v5`. Do not stop a shared backend or delete its
+data as part of removing this client. The setup instructions below apply only
+to explicitly isolated qualification profiles.
+
 The test package and display name are **`pkm-v5`**; its VSIX identity is
 `pkm-nonproduction.pkm-v5` and its default artifact is `pkm-v5-0.1.0.vsix`.
 Core discovery (`name`/`serverId`) and the native, Note and compact MCP adapters' initialize

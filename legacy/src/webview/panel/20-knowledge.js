@@ -97,13 +97,13 @@ function invalidateSubscriptionKnowledgeViews() {
 
 function paintWorkspaceNavigation() {
   state.workspace = workspaceForTab(state.tab);
-  document.querySelectorAll('.workspace-button').forEach(button => button.classList.toggle('active', button.dataset.workspace === state.workspace));
+  document.querySelectorAll('.workspace-button[data-workspace]').forEach(button => button.classList.toggle('active', button.dataset.workspace === state.workspace));
   document.querySelectorAll('.workspace-context-group').forEach(group => group.classList.toggle('active', group.dataset.workspaceGroup === state.workspace));
   const title = document.getElementById('workspace-title');
   if (title) title.textContent = state.workspace[0].toUpperCase() + state.workspace.slice(1);
   setPanelTitle(surfacePanelTitles[state.tab] || 'Personal Knowledge Manager');
 }
-document.querySelectorAll('.workspace-button').forEach(button => button.addEventListener('click', () => {
+document.querySelectorAll('.workspace-button[data-workspace]').forEach(button => button.addEventListener('click', () => {
   const workspace = button.dataset.workspace;
   loadProfileEvent('webview.workspace.clicked', { workspace, surface:state.tab });
   const persisted = vscode.getState()?.workspaceRoutes?.[workspace];
@@ -1884,6 +1884,11 @@ function renderDetail(data) {
 
 function openMarkdownItem(area, category, key) {
   const itemKey = area === 'skills' && category ? category + '/' + key : key;
+  if (inlineKnowledgeContentEditor && currentDetail) {
+    if (area === 'skills' && currentDetail.type === 'skill'
+      && itemKey === (currentDetail._key || [currentDetail.category, currentDetail.name].filter(Boolean).join('/'))) { startEditSkill(); return; }
+    if (area === 'notes' && currentDetail.type === 'note' && itemKey === currentDetail.slug) { editNote(currentDetail); return; }
+  }
   ask('openKnowledgeContent', { area, key: itemKey });
 }
 function editMarkdownMetadataItem(area, category, key) {
@@ -1947,17 +1952,22 @@ function doAiSummary() {
 }
 
 // Populate the AI backend dropdown from the scan result
-function renderAiBackends(backends) {
+function renderAiBackends(backends, availability) {
   aiBackendCache = Array.isArray(backends) ? backends : [];
   const sel = document.getElementById('ai-backend-select');
   if (sel) {
-    if (!backends || !backends.length) sel.innerHTML = '<option value="">No backend available</option>';
+    if (!backends || !backends.length) sel.innerHTML = `<option value="">${esc(availability?.reason || 'No backend available')}</option>`;
     else {
       const prev = sel.dataset.chosen || '';
       sel.innerHTML = backends.map(b => `<option value="${esc(b.id)}">${esc(b.label)}</option>`).join('');
       if (prev && backends.some(b => b.id === prev)) sel.value = prev;
       sel.onchange = () => { sel.dataset.chosen = sel.value; peekCachedSummary(); };
       peekCachedSummary();
+    }
+    if (availability) {
+      sel.title = availability.reason;
+      const summary = document.querySelector('[onclick="doAiSummary()"]');
+      if (summary) { summary.disabled = availability.summaryExecution === false; summary.title = availability.summaryReason || availability.reason; }
     }
   }
   const promptSelect = document.getElementById('prompt-inference-backend');
@@ -2440,13 +2450,14 @@ function startEditSkill() {
 
 function submitSkillEdit() {
   const d = currentDetail; if (!d) return;
-  ask('saveSkill', { name: d.name,
+  const key = inlineKnowledgeContentEditor ? currentDetailRequest?.key || d.name : d.name;
+  ask('saveSkill', { name: key,
     content:     document.getElementById('se-content').value,
     description: document.getElementById('se-desc').value.trim(),
     category:    document.getElementById('se-cat').value.trim(),
     tags:        document.getElementById('se-tags').value.split(',').map(t=>t.trim()).filter(Boolean),
     priority:    document.getElementById('se-priority').value });
-  ask('detail', { type:'skill', key: d.name });
+  ask('detail', { type:'skill', key });
 }
 
 function confirmDeleteSkill(btn) {

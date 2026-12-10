@@ -264,7 +264,7 @@ if sys.platform.startswith("linux") and KNOWLEDGE_ROOT:
                 or owner.get("root") != str(knowledge) or owner.get("device") != str(identity.st_dev)
                 or owner.get("inode") != str(identity.st_ino) or not re.fullmatch("[a-f0-9]{64}", launch_grant)
                 or hashlib.sha256(launch_grant.encode()).hexdigest() != owner.get("launchGrantSha256")):
-            raise SystemExit("PKM Original launcher is inhibited by live compatibility custody. Use this profile's native pkm connection; manual/external launch is unsupported.")
+            raise SystemExit("PKM Original launcher is inhibited by live compatibility custody. PKM_STABLE_ENTRY_REQUIRED: Use this account's reviewed stable pkm entry, not this direct launcher. Run PKM: Start PKM MCP for native discovery. Existing agent conversations must replace only their pkm configuration through the supported host MCP controls, preserving Root, access scope and tool selection, then verify check_version and a read through their original tools. Stop retrying this launcher. Do not copy private tokens, edit synchronized plugin snapshots, clear owner files, or start a second owner.")
     else:
         if os.path.lexists(marker) or launch_grant:
             raise SystemExit("PKM compatibility custody requires explicit recovery; no Original fallback was started.")
