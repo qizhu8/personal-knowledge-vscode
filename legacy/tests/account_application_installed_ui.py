@@ -135,6 +135,17 @@ def native_navigation_journey(page):
     panel = native_frame(page, "#workspace-shell")
     expect(panel.locator('.tab.active[data-tab="environments"]')).to_be_visible()
     expect(panel.locator('.env-card[data-env-id="navigation-environment"]')).to_be_visible()
+    panel.locator('.workspace-button[data-workspace="help"]').click()
+    expect(panel.locator(".pkm-help-content")).to_contain_text("Your practical guide to PKM")
+    expect(panel.locator(".pkm-help-toc a")).to_have_count(14)
+    panel.locator('.workspace-button[data-workspace="settings"]').click()
+    expect(panel.locator('.tab.active[data-tab="githubSync"]')).to_be_visible()
+    expect(panel.locator("#detail")).to_contain_text("Original installed Sync target")
+    expect(panel.locator("#detail")).to_contain_text("not proof that a Sync worker is running")
+    expect(panel.get_by_role("button", name="Import Knowledge", exact=True)).to_be_disabled()
+    panel.get_by_role("button", name="Refresh GitHub Sync", exact=True).click()
+    expect(panel.get_by_role("button", name="Refresh GitHub Sync", exact=True)).to_be_enabled()
+    expect(panel.locator("#detail")).to_contain_text("Original installed Sync target")
     owner_errors = native_frame(page, "#workspace-shell").evaluate("window.__pkmNavigationErrors")
     assert isinstance(owner_errors, list), owner_errors
     assert not owner_errors, owner_errors
@@ -144,6 +155,7 @@ def native_navigation_journey(page):
         "uncategorizedFolder": True, "originalOpenCommands": ["openNote", "openSkill", "openPaper"],
         "canonicalContent": True, "refreshedNoteVisible": True, "pageErrors": errors,
         "originalCopyPathMenu": True, "originalGoToPathInput": True, "selectedEnvironmentDashboard": True,
+        "bundledHelp": True, "originalSavedSyncVisible": True, "syncMutationsDisabled": True,
     }))
 
 

@@ -5,6 +5,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Prepare extension 5.0.51: restore account-owned Help through the original bounded English/Chinese guide reader, including correlated read errors. Re-enable the existing GitHub Sync Settings page for explicitly labeled, read-only inspection of the original profile's saved target/coordinator metadata while that native client is attached. Do not start a Sync writer, infer live execution from saved state, substitute empty state on failure, or enable unsupported Sync mutations. Installation and live-owner acceptance remain separate checks.
+
 - Prepare extension 5.0.50 / Core 3.0.14: isolate cancelled external joins only before relay publication. Preserve durable participant admission, finish owner-controlled startup, prove and perform owned backend drain, and audit the unpublished cancellation without inferring process drain or replaying requests. Keep native/reserved/background participants, uncertain startup, failed drain and failed audit fail-closed, including disconnection during background participant admission. An already inhibited owner still requires separately reviewed offline recovery.
 
 - Preserve externally appended canonical tasks and their monotonic queue sequence while an active Chat saves streaming output. Continue rejecting unrelated concurrent edits and sequence rollback instead of overwriting newer persisted state.

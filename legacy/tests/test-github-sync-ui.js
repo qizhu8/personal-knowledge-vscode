@@ -113,6 +113,18 @@ assert.match(credentialErrorCards, /class="github-sync-error"[^>]*>\[CREDENTIAL_
 assert.match(credentialErrorCards, /github-sync-phase-current error" aria-hidden="true">Local credential channel unavailable</,
   "target-only snapshots distinguish local credential failures from rejected GitHub authentication");
 assert.doesNotMatch(credentialErrorCards, /Authentication failed|Reload this window/);
+const savedErrorCards = vm.runInContext(`(() => {
+  const previous = githubSyncData;
+  githubSyncData = {readOnly:true,targets:[{id:'saved',name:'Saved status',
+    automation:{enabled:true,initialSyncCompleted:true}}],
+    runtime:{saved:{status:'error',lastError:'Saved fetch failure',nextSyncAt:'2099-01-01T00:00:00Z'}}};
+  const cards = githubSyncCards();
+  githubSyncData = previous;
+  return cards;
+})()`, context);
+assert.match(savedErrorCards, /Saved fetch failure/);
+assert.match(savedErrorCards, /Live retry scheduling has not been verified/);
+assert.doesNotMatch(savedErrorCards, /We will retry automatically|No automatic retry is scheduled|No action is needed while waiting/);
 assert.equal((credentialErrorCards.match(/local credential channel was canceled/g) || []).length, 1,
   "the error message is not duplicated in the metadata column");
 for (const persisted of [false, true]) {

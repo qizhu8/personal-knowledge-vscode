@@ -62,6 +62,8 @@ function githubSyncOnState(data) {
     githubSyncAwaitingState = false;
     githubSyncUpdatedAt = Date.now();
     githubSyncRefreshError = data.availability.reason;
+    githubSyncData.readOnly = data.readOnly === true;
+    if (state.tab === 'githubSync') renderGitHubSyncPane();
     return false;
   }
   if (data?.snapshotSequence && data.snapshotSequence < (githubSyncData.snapshotSequence || 0)) return false;
@@ -617,17 +619,18 @@ function githubSyncCards() {
     const retryWithPause = status === 'error' && !!target.automation?.enabled && automaticReady;
     const phaseDiagram = githubSyncPhaseDiagram(phase, presentationStatus, githubSyncEffectiveFailure(target, runtime)?.errorCode)
       + (runtime.service ? `<small class="github-sync-service">PKM service ${esc(runtime.service.version)} · PID ${esc(runtime.service.pid)}</small>` : '');
-    const retryAt = target.automation?.enabled && automaticReady
+    const retryAt = !githubSyncData.readOnly && target.automation?.enabled && automaticReady
       && ['error', 'scheduled'].includes(runtime.status) && !repair && !conflict
       && target.lastFailure?.retryable !== false
       && Number.isFinite(Date.parse(runtime.nextSyncAt || ''))
       ? `We will retry automatically after ${new Date(runtime.nextSyncAt).toLocaleString()}. No action is needed while waiting.` : '';
-    const retryMessage = retryAt || (target.automation?.enabled
+    const retryMessage = githubSyncData.readOnly ? 'Live retry scheduling has not been verified.' : retryAt || (target.automation?.enabled
       ? 'No automatic retry is scheduled. Review the error before retrying.'
       : 'Auto Sync is off. No automatic retry is scheduled.');
     const error = status === 'error' ? `${githubSyncEffectiveError(target, runtime)} ${retryMessage}`
       : githubSyncData.credentialErrors?.[target.id] ? githubSyncFormatError(githubSyncData.credentialErrors[target.id]) : '';
-    const next = remotePending ? 'Reviewing / applying Remote replacement · GitHub will not be pushed' : forcePending ? 'Queued - waiting for sync worker' : repair ? 'Waiting for local content repair · Remote has not been fetched' : initialPreview ? 'Remote fetched read-only · review the file tree before applying' : conflict ? 'Choose a candidate for each file, then Apply resolutions & Sync' : status === 'error' ? retryAt ? 'Waiting for automatic retry' : 'Review the error before retrying' : runtime.detail || (presentationStatus === 'queued' ? 'Queued - waiting for sync worker' : status === 'syncing' ? 'Sync is in progress; see the current phase above' : !automaticReady ? 'Initial manual sync required before automation can be enabled' : runtime.nextSyncAt ? `Next fetch after ${new Date(runtime.nextSyncAt).toLocaleString()}` : target.automation?.enabled ? 'Scheduled to fetch remote changes' : 'Automatic pull/push is off');
+    const next = githubSyncData.readOnly ? 'Saved producer status only. Live execution and automatic retries have not been verified.'
+      : remotePending ? 'Reviewing / applying Remote replacement · GitHub will not be pushed' : forcePending ? 'Queued - waiting for sync worker' : repair ? 'Waiting for local content repair · Remote has not been fetched' : initialPreview ? 'Remote fetched read-only · review the file tree before applying' : conflict ? 'Choose a candidate for each file, then Apply resolutions & Sync' : status === 'error' ? retryAt ? 'Waiting for automatic retry' : 'Review the error before retrying' : runtime.detail || (presentationStatus === 'queued' ? 'Queued - waiting for sync worker' : status === 'syncing' ? 'Sync is in progress; see the current phase above' : !automaticReady ? 'Initial manual sync required before automation can be enabled' : runtime.nextSyncAt ? `Next fetch after ${new Date(runtime.nextSyncAt).toLocaleString()}` : target.automation?.enabled ? 'Scheduled to fetch remote changes' : 'Automatic pull/push is off');
     const conflictActions = (repair ? githubSyncContentRepairPanel(target.id, repair) : conflict ? githubSyncConflictPanel(target.id, conflict) : '')
       + githubSyncPausedItemsPanel(target) + githubSyncActionFeedbackPanel(target.id, presentationStatus);
     const resolutionDiagram = !conflict ? githubSyncResolutionDiagram(target.lastResolutionReport) : '';
@@ -679,11 +682,19 @@ function renderGitHubSyncPane() {
   if (githubSyncData.nativeSync) { renderNativeGitHubSyncPane(detail); return; }
   const view = captureRefreshView(detail, ['.sub-picker-items','.github-sync-picker']);
   const previousScrollTop = detail?.scrollTop || 0;
-  const status = githubSyncRefreshError ? `Content status unavailable: ${esc(githubSyncRefreshError)}` : !githubSyncUpdatedAt ? 'Reading local settings…' : githubSyncData.fingerprintsDeferred ? `${githubSyncData.targets.length} configured targets · Checking content status…` : `${githubSyncData.targets.length} configured targets`;
+  const status = githubSyncRefreshError ? `Content status unavailable: ${esc(githubSyncRefreshError)}` : githubSyncData.readOnly
+    ? `${githubSyncData.targets.length} configured targets · Saved status observed ${esc(githubSyncData.observedAt)}. Read-only; this is not proof that a Sync worker is running.`
+    : !githubSyncUpdatedAt ? 'Reading local settings…' : githubSyncData.fingerprintsDeferred ? `${githubSyncData.targets.length} configured targets · Checking content status…` : `${githubSyncData.targets.length} configured targets`;
   detail.innerHTML = `<div class="sub-dashboard github-sync-dashboard"><header class="sub-head"><div><h2>GitHub Sync</h2><p role="${githubSyncRefreshError ? 'alert' : 'status'}">${status}</p></div><div class="project-header-actions github-sync-header-actions"><button class="recipe-icon-button" title="Open Sync Diagnostic Log" aria-label="Open Sync Diagnostic Log" onclick="ask('openGitHubSyncDiagnosticLog',{})">${uiIcon('file-text')}</button><button class="recipe-icon-button" title="Refresh GitHub Sync" aria-label="Refresh GitHub Sync" onclick="ask('githubSyncState',{})"><span class="codicon codicon-refresh"></span></button><button class="pk-button primary" onclick="githubSyncNew()">${uiIcon('add','Target')}</button></div></header><section class="sub-band github-sync-transfer"><strong>Local transfer</strong><div><button class="recipe-icon-button" title="Export Knowledge" aria-label="Export Knowledge" onclick="doExport()">${uiIcon('export')}</button><button class="recipe-icon-button" title="Import Knowledge" aria-label="Import Knowledge" onclick="triggerImport()">${uiIcon('arrow-down')}</button></div></section><section class="sub-band"><div class="pk-list sub-broker-list">${githubSyncCards()}</div></section></div>`;
   detail.scrollTop = Math.min(previousScrollTop, Math.max(0, detail.scrollHeight - detail.clientHeight));
   githubSyncRenderAuthenticationMethod();
   githubSyncSyncFolderStates();
+  if (githubSyncData.readOnly) detail.querySelectorAll('button,input,select,textarea').forEach(control => {
+    if (control.getAttribute('aria-label') !== 'Refresh GitHub Sync') {
+      control.disabled = true;
+      control.title = 'Only saved Sync status is available in the account owner. No native Sync mutation is executed.';
+    }
+  });
   restoreRefreshView(detail, view);
 }
 

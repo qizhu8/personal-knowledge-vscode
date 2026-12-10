@@ -26,6 +26,7 @@ import { createAccountSystemApplications } from "./account-system-applications";
 import { createAccountChatManager } from "./account-chat-manager";
 import { createAccountApplicationPanel } from "./account-application-panel";
 import { createAccountPanelServices } from "./account-panel-services";
+import { createAccountGitHubSyncStatus } from "./account-github-sync-status";
 import type { SharedBrowserBinding } from "./shared-browser-server";
 import { createPresentationLifecycle } from "./presentation-lifecycle";
 import { PluginLifecycleJournal } from "./plugin-lifecycle";
@@ -154,7 +155,9 @@ export async function startAccountApplicationHost(directory: string, extensionPa
   const assertTaskSettlementCurrent = () => { assertTaskOwnerCurrent(); assertDevelopmentMode?.(); };
   const state = accountApplicationMemento(path.join(directory, "application-state.json"), assertRootCurrent);
   const settings = accountApplicationMemento(path.join(directory, "configuration.json"), assertRootCurrent);
+  const githubSyncStatus = createAccountGitHubSyncStatus({ root, assertCurrent });
   const panelServices = createAccountPanelServices({ directory, configuration: settings,
+    githubSyncStatus: () => githubSyncStatus.read(),
     hasApiKey: () => { assertCurrent(); return !!credentials.get("personalKnowledge.aiApiKey"); } });
   const subscriptions: Array<{ dispose(): void }> = [];
   const panels = new Set<SharedBrowserBinding>();
@@ -521,7 +524,10 @@ export async function startAccountApplicationHost(directory: string, extensionPa
     createClient: host.createClient,
     nativeSurface: nativeSurfaces.control,
     nativeCapability: nativeCapabilities.control,
-    detachNativeClient(clientId: string) { nativeSurfaces.detach(clientId); nativeCapabilities.detach(clientId); },
+    attachGitHubSyncStatus(clientId: string, directory: unknown) { githubSyncStatus.attach(clientId, directory); },
+    detachNativeClient(clientId: string) {
+      nativeSurfaces.detach(clientId); nativeCapabilities.detach(clientId); githubSyncStatus.detach(clientId);
+    },
     portal: portal.control,
     system: systemApi,
     async knowledge(operation: string, args: Record<string, unknown>) {

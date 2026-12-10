@@ -228,6 +228,9 @@ export async function activateAccountApplicationClient(context: vscode.Extension
       });
       try {
         const status = await accountApplicationRequest(child, "status");
+        const syncDirectory = path.join(context.globalStorageUri.fsPath, "github-sync");
+        if (fs.existsSync(syncDirectory))
+          await accountApplicationRequest(child, "github-sync-source", { directory: syncDirectory }).catch(report);
         const advertisedRoots: unknown = status.nativeResourceRoots;
         if (advertisedRoots !== undefined) {
           if (!Array.isArray(advertisedRoots) || !advertisedRoots.length || advertisedRoots.length > 64)

@@ -1,5 +1,26 @@
 # Managed PKM MCP generations
 
+## Account Help and saved GitHub Sync status
+
+The account panel reads the same bundled English and Simplified Chinese Help
+documents as the original native panel. Guide errors preserve the language and
+request ID so loading ends with an explicit retryable error.
+
+The existing Settings workspace exposes GitHub Sync as a read-only status view.
+An attached trusted native client supplies only its own original profile's
+`github-sync` metadata directory. The account owner checks its canonical
+identity, reads bounded private target/coordinator files for the exact Knowledge
+Root, and drops the source when that client disconnects. Conflicting sources,
+directory replacement and corrupt records are errors; missing sources never
+become an empty configured-target list.
+
+The view explicitly identifies saved status, not live worker health or proof
+that a scheduled retry will run. It does not read authentication secrets,
+start or adopt a scheduler, fetch, push, change targets or enable native Sync
+mutations. Other unimplemented Settings applications remain disabled. Source
+and browser tests are not evidence that an already running immutable account
+owner has upgraded.
+
 ## Portable operator preparation
 
 Native stopped/drained operator review may call

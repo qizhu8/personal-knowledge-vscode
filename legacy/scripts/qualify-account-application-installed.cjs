@@ -163,8 +163,19 @@ async function main() {
       expected.navigationNoteLocator = `pkm://notes/${navigationNote.slug.split("/").map(encodeURIComponent).join("/")}`;
       fs.writeFileSync(path.join(fixture, "expected.json"), JSON.stringify(expected));
       const initial = await rpc(client, "status");
+      const syncDirectory = path.join(user, "User/globalStorage/uone.personal-knowledge/github-sync");
+      fs.mkdirSync(syncDirectory, { recursive: true, mode: 0o700 });
+      const syncTargets = path.join(syncDirectory, "targets.json");
+      fs.writeFileSync(syncTargets, JSON.stringify({ schema: 1, targets: [{
+        id: "installed-saved-sync", name: "Original installed Sync target",
+        repository: "https://github.com/fixture/knowledge.git", branch: "main",
+        automation: { enabled: false },
+        lastSync: { at: "2026-12-09T07:55:00Z", commit: "a".repeat(40) },
+      }] }), { mode: 0o600 });
+      const syncDigest = digest(syncTargets);
       await nativePhase("navigation");
       await nativePhase("navigation-reopen");
+      assert.equal(digest(syncTargets), syncDigest, "Native Help/Settings must not change original Sync targets.");
       const final = await rpc(client, "status");
       assert.equal(final.pid, initial.pid, "Closing and reopening native navigation must preserve the account owner.");
       assert.equal(final.admission.state, "accepting");

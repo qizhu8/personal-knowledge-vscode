@@ -33,6 +33,7 @@ if (require.main === module) {
         const host = await starting;
         const value = message.command === "status" ? host.status()
           : message.command === "public-mcp-definition" ? await host.publicMcpDefinition()
+          : message.command === "github-sync-source" ? host.attachGitHubSyncStatus(message.accountBackendClientId, message.directory)
           : message.command === "credential-attach" ? host.attachCredentials(message.bridgeId, message.initial, message.accountBackendClientId)
           : message.command === "credential-detach" ? host.detachCredentials(message.bridgeId, message.accountBackendClientId)
           : message.command === "credential-result" ? host.credentialResult({ bridgeId: message.bridgeId,

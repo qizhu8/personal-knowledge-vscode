@@ -1018,7 +1018,8 @@ test("native tracked selection and authenticated owner replies settle only their
       return manager.control(child.clientId, args.operation, args.arguments);
     } },
   });
-  const context = { extensionPath: directory, subscriptions: [], secrets: {}, extension: { packageJSON: {} } };
+  const context = { extensionPath: directory, globalStorageUri: { fsPath: directory },
+    subscriptions: [], secrets: {}, extension: { packageJSON: {} } };
   await runtime.activateAccountApplicationClient(context, () => root, { frameProtocol: "pkm.presentation.receipts/v1" });
   view = { webview: { cspSource: "'self' https://*.vscode-cdn.net", asWebviewUri: value => ({ toString: () => `https://file.vscode-resource.vscode-cdn.net${value.fsPath}` }),
     postMessage: async () => true, onDidReceiveMessage: handler => { viewEvents.on("message", handler); return disposable(); } },
@@ -1153,7 +1154,8 @@ test("native UI custody transfer awaits actual destination delivery and owner ac
       rpc.push(args); return manager.control(child.clientId, args.operation, args.arguments);
     } },
   });
-  await runtime.activateAccountApplicationClient({ extensionPath: directory, subscriptions: [], secrets: {}, extension: { packageJSON: {} } },
+  await runtime.activateAccountApplicationClient({ extensionPath: directory, globalStorageUri: { fsPath: directory },
+    subscriptions: [], secrets: {}, extension: { packageJSON: {} } },
     () => root, { frameProtocol: "pkm.presentation.receipts/v1" });
   const views = [], emit = (index, receipt) => views[index].bus.emit("message",
     { type: "__pkmPresentationReceipt", receipt: { ...frames[index].identity, ...receipt } });
@@ -1285,7 +1287,8 @@ test("native reserved recovery awaits actual freeze delivery after a rejected ow
         rpc.push(args); return manager.control(child.clientId, args.operation, args.arguments);
       } },
   });
-  await runtime.activateAccountApplicationClient({ extensionPath: directory, subscriptions: [], secrets: {},
+  await runtime.activateAccountApplicationClient({ extensionPath: directory, globalStorageUri: { fsPath: directory },
+    subscriptions: [], secrets: {},
     extension: { packageJSON: {} } }, () => root, { frameProtocol: "pkm.presentation.receipts/v1" });
   const view = { webview: { cspSource: "'self' https://*.vscode-cdn.net",
     asWebviewUri: value => ({ toString: () => `https://file.vscode-resource.vscode-cdn.net${value.fsPath}` }),
@@ -1458,13 +1461,18 @@ test("reviewed default native activation attaches canonical presentation, buffer
       },
     },
   });
-  const context = { extensionPath, subscriptions: [], secrets: {}, extension: { packageJSON: {} } };
+  fs.mkdirSync(path.join(extensionPath, "github-sync"), { mode: 0o700 });
+  const context = { extensionPath, globalStorageUri: { fsPath: extensionPath },
+    subscriptions: [], secrets: {}, extension: { packageJSON: {} } };
   assert.equal(await runtime.activateAccountApplicationClient(context, () => root), true);
   const tree = treeProviders.get("personalKnowledge.sidebarView");
   const modules = await tree.getChildren();
   assert.deepEqual(modules.map(node => node.label), ["Knowledge", "Tools", "Automation", "Projects", "Settings"]);
   const notes = (await tree.getChildren(modules[0])).find(node => node.tab === "notes");
   const research = (await tree.getChildren(notes)).find(node => node.label === "research");
+  assert.deepEqual(calls.find(call => call.command === "github-sync-source"), {
+    command: "github-sync-source", directory: path.join(extensionPath, "github-sync"),
+  }, "The native client must publish only its own original profile's read-only Sync status source.");
   const nested = (await tree.getChildren(research))[0], note = (await tree.getChildren(nested))[0];
   const item = tree.getTreeItem(note);
   assert.equal(item.label, "Owner note");

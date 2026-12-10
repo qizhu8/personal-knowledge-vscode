@@ -9,6 +9,90 @@ const dist = process.env.PKM_TEST_DIST || path.resolve(__dirname, "../dist");
 const extensionPath = path.dirname(dist);
 const { createAccountPanelServices } = require(path.join(dist, "runtime/account-panel-services"));
 
+test("account Sync inspection reads only attached original metadata and preserves failures without claiming live execution", t => {
+  const { createAccountGitHubSyncStatus } = require(path.join(dist, "runtime/account-github-sync-status"));
+  const { githubSyncCoordinatorDirectory } = require(path.join(dist, "sync/github-sync-coordinator"));
+  const base = fs.mkdtempSync(path.join(__dirname, ".sync-status-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, "root"), storage = path.join(base, "profile"), directory = path.join(storage, "github-sync");
+  fs.mkdirSync(root, { mode: 0o700 });
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const targetFile = path.join(directory, "targets.json");
+  const targets = { schema: 1, targets: [{ id: "original-target", name: "Original Sync",
+    repository: "https://github.com/fixture/knowledge.git", branch: "main",
+    automation: { enabled: true, initialSyncCompleted: true, intervalMinutes: 5, syncOnChange: true },
+    lastFailure: { at: "2026-12-10T01:00:00Z", reason: "interval", error: "Bearer SYNTHETIC_SECRET" },
+    accessToken: "SYNTHETIC_SECRET" }] };
+  fs.writeFileSync(targetFile, JSON.stringify(targets), { mode: 0o600 });
+  const coordinator = githubSyncCoordinatorDirectory(storage, root);
+  fs.mkdirSync(coordinator, { recursive: true, mode: 0o700 });
+  const stateFile = path.join(coordinator, "coordinator.json");
+  const saved = { schema: 1, runtime: { "original-target": { status: "error", phase: "fetch",
+    lastError: "Bearer SYNTHETIC_SECRET", lastErrorCode: "AUTH_FAILED" } } };
+  fs.writeFileSync(stateFile, JSON.stringify(saved), { mode: 0o600 });
+  const service = createAccountGitHubSyncStatus({ root, assertCurrent() {} }), client = randomUUID();
+  assert.equal(service.read().availability.status, "unavailable");
+  assert.equal(service.read().targets, undefined, "Missing source must not look like zero configured targets.");
+  service.attach(client, directory);
+  const before = [fs.readFileSync(targetFile), fs.readFileSync(stateFile)];
+  const snapshot = service.read();
+  assert.equal(snapshot.readOnly, true);
+  assert.equal(snapshot.statusSource, "original-persisted-metadata");
+  assert.equal(snapshot.targets[0].name, "Original Sync");
+  assert.equal(snapshot.runtime["original-target"].status, "error");
+  assert.equal(snapshot.runtime["original-target"].lastErrorCode, "AUTH_FAILED");
+  assert(!JSON.stringify(snapshot).includes("SYNTHETIC_SECRET"));
+  assert.deepEqual([fs.readFileSync(targetFile), fs.readFileSync(stateFile)], before);
+  fs.writeFileSync(stateFile, "{");
+  assert.throws(() => service.read(), /JSON/);
+  fs.unlinkSync(stateFile);
+  assert.equal(service.read().runtime["original-target"].status, "blocked");
+  fs.writeFileSync(targetFile, JSON.stringify({ ...targets, targets: [{ ...targets.targets[0],
+    lastSync: { at: "2026-12-10T01:00:00Z", repository: "https://user:SYNTHETIC_SECRET@github.com/fixture/knowledge.git" },
+  }] }));
+  assert.throws(() => service.read(), /repository contains credentials/);
+  fs.writeFileSync(targetFile, JSON.stringify({ ...targets, targets: [...targets.targets, ...targets.targets] }));
+  assert.throws(() => service.read(), /duplicated/);
+  service.detach(client);
+  assert.equal(service.read().availability.status, "unavailable");
+});
+
+test("account panel reads bundled Help with original locale and request correlation, including read errors", async t => {
+  const { createAccountApplicationPanel } = require(path.join(dist, "runtime/account-application-panel"));
+  const messages = [];
+  const panel = createAccountApplicationPanel({
+    extensionPath, directory: __dirname, root: __dirname,
+    binding: { postMessage: message => messages.push(message), resource: filename => filename },
+    assertCurrent() {},
+    knowledge: async () => { throw new Error("Help must not read Knowledge."); },
+    system: async () => { throw new Error("Help must not enter native or system services."); },
+    services: {}, state: { get: (_key, fallback) => fallback },
+  });
+  t.after(() => panel.dispose());
+  for (const [language, expected, requestId] of [["en", "en", 21], ["zh-hans", "zh-hans", 22], ["../../package", "en", 23]]) {
+    messages.length = 0;
+    await panel.dispatch({ command: "helpGuide", language, requestId });
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].command, "helpGuide");
+    assert.equal(messages[0].data.language, expected);
+    assert.equal(messages[0].data.requestId, requestId);
+    assert.match(messages[0].data.content, /^# /);
+  }
+  const readFile = fs.promises.readFile;
+  t.after(() => { fs.promises.readFile = readFile; });
+  fs.promises.readFile = async (filename, ...args) => {
+    if (filename === path.join(extensionPath, "resources/help/en.md"))
+      throw new Error("Bundled Help read denied");
+    return readFile(filename, ...args);
+  };
+  messages.length = 0;
+  await panel.dispatch({ command: "helpGuide", language: "en", requestId: 24 });
+  assert(messages.some(message => message.command === "accountApplicationError"
+    && message.operation === "helpGuide" && message.error === "Bundled Help read denied"));
+  assert.deepEqual(messages.find(message => message.command === "helpGuide"),
+    { command: "helpGuide", data: { language: "en", requestId: 24, error: "Bundled Help read denied" } });
+});
+
 test("panel timing is bounded and Root-independent; provider discovery is real and credential-free", t => {
   const directory = path.resolve(__dirname, `.pd-${randomUUID().slice(0, 8)}`);
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -100,6 +184,13 @@ test("real account-owned canonical browser has a complete startup/navigation/ref
   await rpc(client, "system", { operation: "script-save", arguments: {
     path: "browser.sh", content: "echo ORIGINAL_SCRIPT\n", expectedDigest: "absent", create: true,
   } });
+  const syncDirectory = path.join(base, "native-profile", "github-sync");
+  fs.mkdirSync(syncDirectory, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(syncDirectory, "targets.json"), JSON.stringify({ schema: 1, targets: [{
+    id: "browser-sync", name: "Original browser Sync target", repository: "https://github.com/fixture/knowledge.git",
+    branch: "main", automation: { enabled: false, initialSyncCompleted: false, intervalMinutes: 5, syncOnChange: false },
+  }] }), { mode: 0o600 });
+  await rpc(client, "github-sync-source", { directory: syncDirectory });
   const status = await rpc(client, "status"), input = path.join(base, "browser-input.json"), output = path.join(base, "browser-proof.json");
   assert.equal(status.fullBusinessHostCutover, false);
   fs.writeFileSync(input, JSON.stringify({ connection: status.connection, output }));
@@ -112,7 +203,8 @@ test("real account-owned canonical browser has a complete startup/navigation/ref
   const proof = JSON.parse(fs.readFileSync(output, "utf8"));
   assert.deepEqual(proof.errors, []);
   for (const command of ["ready", "list", "detail", "noteFolderPins", "refreshKnowledgeFolder", "reload",
-    "saveNote", "saveSkill", "saveScript", "webviewStartupTiming", "webviewLibraryTiming", "listAiBackends", "aiSummary", "noteTodoRead"])
+    "saveNote", "saveSkill", "saveScript", "webviewStartupTiming", "webviewLibraryTiming", "listAiBackends", "aiSummary", "noteTodoRead",
+    "helpGuide", "githubSyncState", "githubSyncRuntimeSnapshot"])
     assert(proof.commands.includes(command), `Real browser did not exercise ${command}`);
   assert.equal(fs.readFileSync(path.join(root, "scripts/browser.sh"), "utf8"), "echo SOURCE_BROWSER_SCRIPT_SAVE\n");
   assert.match((await rpc(client, "knowledge", { operation: "note-get", arguments: { key: "browser-note" } })).value.content, /SOURCE_BROWSER_NOTE_SAVE/);

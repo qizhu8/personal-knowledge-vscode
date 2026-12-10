@@ -2,11 +2,13 @@ import * as path from "node:path";
 import { DiagnosticLog } from "./diagnostic-log";
 import { recordPerformanceMetrics } from "./performance-telemetry";
 import type { AiBackend } from "../ai/ai";
+import type { AccountGitHubSyncSnapshot } from "./account-github-sync-status";
 
 export function createAccountPanelServices(options: {
   directory: string;
   configuration: { get<T>(key: string, fallback: T): T };
   hasApiKey(): boolean;
+  githubSyncStatus?(): AccountGitHubSyncSnapshot;
 }) {
   const diagnostics = new DiagnosticLog(path.join(options.directory, "diagnostics", "panel"), 2000, 200);
   const number = (value: unknown, maximum: number, integer = false): number => {
@@ -16,6 +18,10 @@ export function createAccountPanelServices(options: {
   };
   const summaryUnavailable = "Script summary generation and cache inspection are not migrated to this account owner. Configured HTTP models remain available in account-owned Chat.";
   return {
+    githubSyncStatus() {
+      if (!options.githubSyncStatus) throw new Error("Original GitHub Sync status inspection is unavailable.");
+      return options.githubSyncStatus();
+    },
     record(message: Record<string, any>): void {
       const fields: Record<string, string | number> = {};
       const metrics: Record<string, { value: number }> = {};

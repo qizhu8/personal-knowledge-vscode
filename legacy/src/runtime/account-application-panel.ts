@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { renderPanelPage } from "../host/panel-renderer";
 import { renderEmbeddedActionPage } from "../host/action-renderer";
+import { readHelpGuide } from "../ui/help-guide";
 import type { SharedBrowserBinding, SharedBrowserClient } from "./shared-browser-server";
 import type { createAccountPanelServices } from "./account-panel-services";
 
@@ -61,7 +62,7 @@ export function createAccountApplicationPanel(options: {
       privateStorage: options.directory, cspSource: binding.cspSource || "'self'", version: "account-owned",
       language: "en", languageSetting: "en",
       applications: { disabledTabs: ["prompts", "packages", "agentSessions",
-        "servers", "chatroom", "portalConnections", "subscriptions", "githubSync", "backgroundTasks", "mcp", "userProfile", "skillRouter"],
+        "servers", "chatroom", "portalConnections", "subscriptions", "backgroundTasks", "mcp", "userProfile", "skillRouter"],
         visualization: false, knowledgeContentEditor: "inline",
         disabledMessage: "This application has not migrated to the account owner. No native Host relay is used." },
       resource: filename => {
@@ -82,6 +83,12 @@ export function createAccountApplicationPanel(options: {
           options.services.record(message); return;
         }
         options.assertCurrent();
+        if (command === "helpGuide") {
+          send({ command, data: { ...await readHelpGuide(options.extensionPath,
+            message.language === "zh-hans" ? "zh-hans" : "en"),
+            requestId: Number.isSafeInteger(message.requestId) ? message.requestId : 0 } });
+          return;
+        }
         if (command === "ready") {
           send({ command: "state", data: options.state.get("panelUiState", {}) });
           send({ command: "accountApplicationStatus", data: { root, owner: "account-node",
@@ -157,8 +164,13 @@ export function createAccountApplicationPanel(options: {
           send({ command: "developmentTaskProjectResult", data: { projectId, requestId: message.requestId, projection } }); return;
         }
         if (command === "githubSyncState") {
-          send({ command, data: { availability: { status: "unavailable",
-            reason: "GitHub Sync has not migrated to the account owner. No native Host relay is used." } } }); return;
+          send({ command, data: options.services.githubSyncStatus() }); return;
+        }
+        if (command === "githubSyncRuntimeSnapshot") {
+          const snapshot = options.services.githubSyncStatus();
+          if ("runtime" in snapshot) send({ command, data: snapshot.runtime });
+          else send({ command: "githubSyncState", data: snapshot });
+          return;
         }
         if (command === "refreshKnowledgeFolder" || command === "reload") {
           const area = command === "reload" ? activeTab : String(message.area || "");
@@ -290,12 +302,17 @@ export function createAccountApplicationPanel(options: {
       } catch (error) {
         const text = error instanceof Error ? error.message : "Account panel request failed.";
         send({ command: "accountApplicationError", operation: command, error: text });
-        if (command === "developmentTaskProject") send({ command: "developmentTaskProjectResult",
+        if (command === "helpGuide") send({ command, data: {
+          language: message.language === "zh-hans" ? "zh-hans" : "en",
+          requestId: Number.isSafeInteger(message.requestId) ? message.requestId : 0, error: text } });
+        else if (command === "developmentTaskProject") send({ command: "developmentTaskProjectResult",
           data: { projectId: message.projectId, requestId: message.requestId, error: text } });
         else if (command === "saveScript") send({ command: "scriptSaved", data: { error: text } });
         else if (command === "envCreate") send({ command: "envCreated", data: { ok: false, error: text } });
         else if (command === "envDelete") send({ command: "envDeleted", data: { ok: false, id: message.id, error: text } });
         else if (command === "envPackages") send({ command: "envPackages", data: { id: message.id, packages: [], error: text } });
+        else if (command.startsWith("githubSync")) send({ command: "githubSyncError",
+          data: { action: command, error: text } });
         else if (command.startsWith("project") || command.startsWith("recipe") || command.startsWith("thread"))
           send({ command: "projectError", data: { action: command, error: text } });
         else if (command === "actionWorkbenchDocument") send({ command, error: text, surface: message.surface });
